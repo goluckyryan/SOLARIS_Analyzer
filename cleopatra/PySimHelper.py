@@ -30,7 +30,7 @@ def LoadTxtToEditor(txtFileName):
 
 def RunSimulation():
   SaveTxtFromEditor()
-  bash_command = "../Cleopatra/SimTransfer reactionConfig.txt detectorGeo.txt 0 '' transfer.root"
+  bash_command = "../cleopatra/SimTransfer reactionConfig.txt detectorGeo.txt 0 '' transfer.root"
   process = subprocess.Popen(bash_command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
   output, error = process.communicate()
   if process.returncode != 0:

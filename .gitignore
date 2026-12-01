@@ -16,19 +16,20 @@ root_data
 *.txt
 *.csv
 *.dat
+!cleopatra/mass*.txt
 
-Cleopatra/ExtractXSec
-Cleopatra/ExtractXSecFromText
-Cleopatra/FindThetaCM
-Cleopatra/InFileCreator
-Cleopatra/Isotope
-Cleopatra/IsotopeShort
-Cleopatra/PlotSimulation
-Cleopatra/PlotTGraphTObjArray
-Cleopatra/SimAlpha
-Cleopatra/SimTransfer
-Cleopatra/SimTransfer_single
-Cleopatra/Cleopatra
+cleopatra/ExtractXSec
+cleopatra/ExtractXSecFromText
+cleopatra/FindThetaCM
+cleopatra/InFileCreator
+cleopatra/Isotope
+cleopatra/IsotopeShort
+cleopatra/PlotSimulation
+cleopatra/PlotTGraphTObjArray
+cleopatra/SimAlpha
+cleopatra/SimTransfer
+cleopatra/SimTransfer_single
+cleopatra/Cleopatra
 
 EventBuilder
 

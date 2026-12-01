@@ -14,20 +14,23 @@ fi
 
 export SOLARISANADIR
 
-echo "####### set global variable SOLARISANADIR = ${SOLARISANADIR}"
 
-export PATH=$PATH:$SOLARISANADIR/Armory:$SOLARISANADIR/Cleopatra
+export PATH=$PATH:$SOLARISANADIR/armory:$SOLARISANADIR/cleopatra
 
-echo "####### add ${SOLARISANADIR}/Armory into PATH"
-echo "####### add ${SOLARISANADIR}/Cleopatra into PATH"
-
+if [[ $- == *i* || -t 1 ]]; then
+  echo "####### set global variable SOLARISANADIR = ${SOLARISANADIR}"
+  echo "####### add ${SOLARISANADIR}/armory into PATH"
+  echo "####### add ${SOLARISANADIR}/cleopatra into PATH"
+fi
 
 ###########################
 
-echo "####### Define BASH Alias and Functions for SOLARIS"
-echo "           2Working = goto the working directory"
-echo "   ShowRunTimeStamp = show Run Timestamp"
-echo "        ShowRunSize = show Run Size"
+if [[ $- == *i* || -t 1 ]]; then
+  echo "####### Define BASH Alias and Functions for SOLARIS"
+  echo "           2Working = goto the working directory"
+  echo "   ShowRunTimeStamp = show Run Timestamp"
+  echo "        ShowRunSize = show Run Size"
+fi
 
 alias 2Working='cd ${SOLARISANADIR}/working'
 alias ShowRunTimeStamp='cat $SOLARISANADIR/data_raw/RunTimeStamp.dat'
