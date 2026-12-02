@@ -21,7 +21,20 @@
 #include <stdlib.h>  //atoi
 #include <algorithm>
 
-std::string massData="../cleopatra/mass20.txt";
+/// The mass table: $SOLARISANADIR/cleopatra/mass20.txt when SOLARISANADIR is set (SOLARIS.sh sets it),
+/// otherwise ../cleopatra/mass20.txt relative to the current folder (the old behaviour, right only when
+/// running from working/). Without this, a program started elsewhere printed "Unable to open" and then
+/// computed with garbage masses.
+inline std::string DefaultMassData(){
+  const char * ana = getenv("SOLARISANADIR");
+  if( ana && *ana ){
+    std::string path = std::string(ana) + "/cleopatra/mass20.txt";
+    std::ifstream f(path);
+    if( f.good() ) return path;
+  }
+  return "../cleopatra/mass20.txt";
+}
+std::string massData = DefaultMassData();
 
 // about the mass**.txt
 // Mass Excess = (ATOMIC MASS - A)*amu | e.g. n : (1.088664.91585E-6-1)*amu

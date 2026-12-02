@@ -18,9 +18,9 @@
 #include <TObjArray.h>
 #include <fstream>
 #include <TCutG.h>
-#include "../armory/AnalysisLib.h"
-#include "../armory/ClassDetGeo.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/AnalysisLib.h"
+#include "../cleopatra/ClassDetGeo.h"
+#include "../cleopatra/ClassReactionConfig.h"
 #include "../cleopatra/ClassIsotope.h"
 #include "../cleopatra/ClassTransfer.h"
 

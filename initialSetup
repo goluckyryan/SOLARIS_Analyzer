@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# initialSetup: prepare a machine (macOS or Linux) for SOLARIS_Analysis.
+#
+#   ./initialSetup            check the system, create .venv/, install requirements.txt, build, test
+#   ./initialSetup --check    only report what is there and what is missing
+#   ./initialSetup --dry-run  show every step it would take; changes nothing, needs no root
+#
+# It never calls sudo. A missing system package is reported with the one command to install it
+# (apt-get on Linux, brew on macOS) for you to run; then run ./initialSetup again.
+# Written for bash 3.2 (the macOS default) and BSD tools: keep it that way (greatPlan.md principle 6).
+
+set -u
+
+MODE=run
+for a in "$@"; do
+  case "$a" in
+    --check)   MODE=check ;;
+    --dry-run) MODE=dry ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $a (try --help)"; exit 2 ;;
+  esac
+done
+
+REPO=$(cd "$(dirname "$0")" && pwd -P)
+OS=$(uname -s)
+VENV="$REPO/.venv"
+
+if [ -t 1 ]; then R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; B=$'\033[1m'; N=$'\033[0m'; else R=; G=; Y=; B=; N=; fi
+ok()   { echo "  ${G}ok${N}    $*"; }
+warn() { echo "  ${Y}warn${N}  $*"; }
+bad()  { echo "  ${R}miss${N}  $*"; }
+step() { echo; echo "${B}== $*${N}"; }
+
+FATAL=0              # something without which nothing works
+TODO=""              # commands for you to run (one per line)
+todo() { TODO="$TODO$1
+"; }
+
+# version >= minimum, for "major.minor[.patch]" strings
+version_ge() {
+  awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, ".");
+    for (i = 1; i <= 3; i++) { if ((x[i]+0) > (y[i]+0)) exit 0; if ((x[i]+0) < (y[i]+0)) exit 1 } exit 0 }'
+}
+
+run() {
+  if [ "$MODE" = dry ]; then echo "  would run: $*"; return 0; fi
+  echo "  \$ $*"
+  "$@"
+}
+
+echo "${B}SOLARIS_Analysis setup${N}: $REPO  ($OS, mode: $MODE)"
+case "$OS" in
+  Linux|Darwin) ;;
+  *) echo "${R}Only macOS and Linux are supported, this is $OS.${N}"; exit 1 ;;
+esac
+
+#=============================================================== system checks
+step "System"
+
+# --- C++ compiler and make
+if command -v g++ >/dev/null 2>&1; then
+  ok "C++ compiler: $(g++ --version 2>/dev/null | head -1)"
+else
+  bad "C++ compiler (g++)"; FATAL=1
+  if [ "$OS" = Darwin ]; then todo "xcode-select --install"; else todo "sudo apt-get install -y g++ make"; fi
+fi
+if command -v make >/dev/null 2>&1; then ok "make"; else
+  bad "make"; FATAL=1
+  if [ "$OS" = Darwin ]; then todo "xcode-select --install"; else todo "sudo apt-get install -y make"; fi
+fi
+
+# --- Python >= 3.8 with venv
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+  PYV=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+  if python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then
+    ok "python3 $PYV with venv"
+  else
+    bad "python3 $PYV has no venv/ensurepip"; FATAL=1
+    if [ "$OS" = Darwin ]; then todo "brew install python"; else todo "sudo apt-get install -y python3-venv   # on some systems: python${PYV}-venv"; fi
+  fi
+else
+  bad "python3 >= 3.8"; FATAL=1
+  if [ "$OS" = Darwin ]; then todo "brew install python"; else todo "sudo apt-get install -y python3 python3-venv"; fi
+fi
+
+# --- ROOT >= 6.26 (no PROOF needed)
+if command -v root-config >/dev/null 2>&1; then
+  RV=$(root-config --version | tr '/' '.')
+  if version_ge "$RV" 6.26; then ok "ROOT $RV"; else bad "ROOT $RV is older than 6.26"; FATAL=1; fi
+else
+  bad "ROOT (root-config not found)"; FATAL=1
+  if [ "$OS" = Darwin ]; then todo "brew install root     # then: source \$(brew --prefix root)/bin/thisroot.sh";
+  else todo "# ROOT: install from https://root.cern/install (binaries or your package manager), then: source <root>/bin/thisroot.sh"; fi
+fi
+
+# --- GSL (SolBuilder trace fits, greatPlan.md Phase 3)
+if command -v gsl-config >/dev/null 2>&1; then
+  ok "GSL $(gsl-config --version)"
+else
+  warn "GSL not found (needed later by SolBuilder; the simulation does not need it)"
+  if [ "$OS" = Darwin ]; then todo "brew install gsl"; else todo "sudo apt-get install -y libgsl-dev"; fi
+fi
+
+# --- ptolemy (DWBA): the i386 binary on Linux, Docker on macOS
+if [ "$OS" = Darwin ]; then
+  if command -v docker >/dev/null 2>&1; then ok "docker (for cleopatra/ptolemy_mac)"; else
+    warn "docker not found: solaris dwba needs it on macOS (cleopatra/ptolemy_mac)"
+    todo "# Docker Desktop: https://www.docker.com/products/docker-desktop/"
+  fi
+else
+  "$REPO/cleopatra/ptolemy" </dev/null >/dev/null 2>&1
+  rc=$?
+  if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then
+    warn "cleopatra/ptolemy cannot run (i386 binary, status $rc): solaris dwba needs 32-bit support in the kernel"
+  else
+    ok "cleopatra/ptolemy runs"
+  fi
+fi
+
+if command -v git >/dev/null 2>&1; then ok "git"; else warn "git not found (tests/make_sim_ref.sh needs it)"; fi
+
+if [ -n "$TODO" ]; then
+  step "To install (run these yourself, then ./initialSetup again)"
+  printf '%s' "$TODO" | sed 's/^/  /'
+fi
+
+if [ "$MODE" = check ]; then
+  echo
+  if [ $FATAL -ne 0 ]; then echo "${R}Missing requirements (see above).${N}"; exit 1; fi
+  if [ -x "$VENV/bin/python" ]; then ok ".venv exists"; else warn ".venv not created yet (run ./initialSetup)"; fi
+  echo "${G}System requirements present.${N}"; exit 0
+fi
+
+if [ $FATAL -ne 0 ]; then
+  echo; echo "${R}Stopping: install the missing requirements above first.${N}"; exit 1
+fi
+
+#=============================================================== Python environment
+step "Python environment: $VENV"
+if [ -x "$VENV/bin/python" ]; then
+  ok ".venv exists ($("$VENV/bin/python" --version 2>&1))"
+else
+  run python3 -m venv "$VENV" || { echo "${R}could not create .venv${N}"; exit 1; }
+fi
+run "$VENV/bin/python" -m pip install --quiet --upgrade pip || warn "pip upgrade failed (continuing)"
+run "$VENV/bin/python" -m pip install --quiet -r "$REPO/requirements.txt" || {
+  echo "${R}pip install failed.${N} Behind a proxy: export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890"
+  exit 1; }
+
+#=============================================================== build
+step "Build (cleopatra)"
+run make -s -C "$REPO/cleopatra" || { echo "${R}build failed${N}"; exit 1; }
+
+#=============================================================== verify
+step "Verify"
+FAILED=0
+check() {   # check "description" command...
+  local what=$1; shift
+  if [ "$MODE" = dry ]; then echo "  would check: $what"; return; fi
+  if "$@" >/tmp/solaris_setup_$$.log 2>&1; then ok "$what"; else
+    bad "$what (output: /tmp/solaris_setup_$$.check.log)"; cp /tmp/solaris_setup_$$.log /tmp/solaris_setup_$$.check.log; FAILED=1; fi
+}
+export SOLARISANADIR="$REPO"
+PY="$VENV/bin/python"
+TMPD=$(mktemp -d /tmp/solaris_setup.XXXXXX)
+check "python packages import (pycatima, numpy, uproot)" "$PY" -c "import pycatima, numpy, uproot"
+check "solaris help"                    "$PY" "$REPO/armory/solaris" help
+check "solaris config check (working/config.jsonc)" "$PY" "$REPO/armory/solaris" config check "$REPO/working/config.jsonc"
+check "short simulation (working/config.jsonc, 20000 events)" \
+      "$PY" "$REPO/armory/solaris" sim "$REPO/working/config.jsonc" --events 20000 --no-plot --out "$TMPD/transfer.root"
+if [ -d "$REPO/tests" ]; then          # tests/ is local only (not in git); run it when it is there
+  check "tests/jsonc  (C++ and Python JSONC readers agree)"  "$PY" "$REPO/tests/jsonc/run_tests.py"
+  check "tests/config (config.jsonc rules, C++ = Python)"    "$PY" "$REPO/tests/config/run_tests.py"
+  check "tests/iaea   (fetch-iaea, offline)"                 "$PY" "$REPO/tests/iaea/run_tests.py"
+else
+  warn "no tests/ folder (it is not in git): skipping the test suites"
+fi
+rm -rf "$TMPD" /tmp/solaris_setup_$$.log
+
+#=============================================================== shell startup
+step "Shell"
+case "$(basename "${SHELL:-bash}")" in
+  zsh) RC="$HOME/.zshrc" ;;
+  *)   RC="$HOME/.bashrc"; [ "$OS" = Darwin ] && [ ! -f "$RC" ] && RC="$HOME/.bash_profile" ;;
+esac
+if [ -f "$RC" ] && grep -q "SOLARIS.sh" "$RC"; then
+  ok "$RC sources SOLARIS.sh"
+else
+  warn "add this line to $RC (puts armory/ and cleopatra/ on PATH, sets SOLARISANADIR):"
+  echo "        source $REPO/SOLARIS.sh"
+fi
+
+echo
+if [ "$MODE" = dry ]; then echo "${Y}--dry-run: nothing was changed.${N}"; exit 0; fi
+if [ $FAILED -ne 0 ]; then echo "${R}Setup finished with failures (see above).${N}"; exit 1; fi
+echo "${G}SOLARIS_Analysis is ready.${N} Try: solaris help"

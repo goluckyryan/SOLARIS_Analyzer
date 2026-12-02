@@ -10,10 +10,11 @@
 #include "TMacro.h"
 #include <stdlib.h>
 #include <vector>
+#include <algorithm>
 #include <fstream>
 #include <TObjArray.h>
 
-#include "../armory/ClassDetGeo.h"
+#include "../cleopatra/ClassConfig.h"
 #include "ClassTargetScattering.h"
 #include "ClassDecay.h"
 #include "ClassTransfer.h"
@@ -34,56 +35,92 @@ void PrintEZPlotPara(TransferReaction tran, HELIOS helios){
 }
 
 void Transfer(
-         std::string  basicConfig = "reactionConfig.txt", 
-         std::string   detGeoFile = "detectorGeo.txt", 
+         std::string   configFile = "config.jsonc",
          TString      ptolemyRoot = "DWBA.root",
-         TString     saveFileName = "transfer.root"){
+         TString     saveFileName = "transfer.root",
+         Long64_t            seed = -1){
 
-  //*############################################# Set Reaction
-
-  // std::vector<double> kbCM; /// momentum of b in CM frame
-  // TF1 * exDistribution = nullptr;
-
-  DetGeo detGeoConfig;
-  ReactionConfig reactionConfig;
-
-  detGeoConfig.LoadDetectorGeo(detGeoFile, false);
-  reactionConfig.LoadReactionConfig(basicConfig);
-
-  const unsigned short numDetGeo = detGeoConfig.array.size();
-  const unsigned short numReact  = reactionConfig.recoil.size();
-
-  if( numDetGeo != numReact ){
-    printf("\e[31m !!!!!! number of array is not equal to number of reaction.!!! \e[0m\n");
+  //*############################################# Load config.jsonc
+  Config cfg;
+  try{
+    cfg = Config::LoadFile(configFile);
+  }catch( const jsonc::Error & e ){
+    printf("\e[31m !!!!!! %s\e[0m\n", e.what());
     printf("Abort\n");
     return;
   }
+  cfg.Print();
 
-  unsigned short numTransfer = 0;
+  DetGeo & detGeoConfig = cfg.detGeo;
+  ReactionConfig & reactionConfig = cfg.reaction;
 
-  for( int i = 0; i < std::min(numDetGeo, numReact); i++){
-    if( detGeoConfig.array[i].enable ) numTransfer ++;
+  /// target energy loss / straggling is not implemented in this simulation yet (the code is
+  /// commented out and the SRIM tables are not in the repo); refuse rather than ignore the switch
+  if( reactionConfig.isTargetScattering ){
+    printf("\e[31m !!!!!! target.scattering = true is not implemented in SimTransfer yet; set it to false. Abort.\e[0m\n");
+    return;
+  }
+  const std::string & basicConfig = configFile;   /// for messages
+
+  /// seed : the argument when given (>= 0), else "simulation.seed" from config.jsonc
+  ///   0 = a different seed every run (TRandom3: clock/UUID), > 0 = that seed, reproducible
+  if( seed < 0 ) seed = reactionConfig.seed;
+  gRandom->SetSeed( (UInt_t) seed );
+  printf("----- random seed : %u%s\n", gRandom->GetSeed(), seed == 0 ? " (new every run)" : "");
+
+  //*############################################# Set Reaction
+
+  /// Every enabled reaction is tracked against every enabled array on its "side"; the light
+  /// particle is recorded on the first array its helix reaches (greatPlan.md §1.3). Reactions and
+  /// arrays are not paired.
+  const unsigned short numArray = detGeoConfig.array.size();
+  std::vector<HELIOS> heliosArr(numArray);   /// one per array; only enabled ones are set up
+  int firstArray = -1;
+  for( unsigned short a = 0; a < numArray; a++ ){
+    if( !detGeoConfig.array[a].enable ) continue;
+    heliosArr[a].SetDetectorGeometry(detGeoConfig, a);
+    if( firstArray < 0 ) firstArray = a;
   }
 
-  TransferReaction * transfer = new TransferReaction[numTransfer];  
+  std::vector<int> reactIdx;                 /// k -> index in config "reactions"
+  for( size_t i = 0; i < reactionConfig.recoil.size(); i++ ){
+    if( reactionConfig.recoil[i].enabled ) reactIdx.push_back(i);
+  }
+  const unsigned short numTransfer = reactIdx.size();
+
+  TransferReaction * transfer = new TransferReaction[numTransfer];
   Decay * decay = new Decay[numTransfer];
-  HELIOS * helios = new HELIOS[numTransfer];
+  std::vector<std::vector<int>> allowedArrays(numTransfer);   /// enabled arrays on the reaction's side
+
+  for( unsigned short k = 0 ; k < numTransfer; k++){
+    const int i = reactIdx[k];
+    transfer[k].SetReactionFromReactionConfigClass(reactionConfig, i);
+    if(transfer[k].GetRecoil().isDecay) {
+      decay[k].SetMotherDaugther(transfer[k].GetRecoil());
+    }
+    const std::string & side = reactionConfig.recoil[i].side;
+    for( unsigned short a = 0; a < numArray; a++ ){
+      const Array & arr = detGeoConfig.array[a];
+      if( !arr.enable ) continue;
+      if( side == "both" || (side == "upstream" && arr.firstPos < 0) || (side == "downstream" && arr.firstPos > 0) ) allowedArrays[k].push_back(a);
+    }
+    /// Config::Fill() guarantees at least one, but be explicit
+    if( allowedArrays[k].empty() ){ printf("\e[31m !!!!!! %s has no enabled array on side %s. Abort.\e[0m\n", reactionConfig.recoil[i].name.c_str(), side.c_str()); return; }
+  }
+
+  /// The nominal reaction per reaction: config beam energy, on axis. The real analysis can only
+  /// reconstruct with this, so ExCal uses it; the per-event (true) reaction gives ExCal_E.
+  TransferReaction * nominal = new TransferReaction[numTransfer];
+  for( unsigned short k = 0; k < numTransfer; k++ ) nominal[k].SetReactionFromReactionConfigClass(reactionConfig, reactIdx[k]);
+
+  /// beam effects that change what reconstruction can know (greatPlan.md §1.5)
+  const bool isBeamESpread = reactionConfig.beamEnergySigma != 0;
+  const bool isBeamOffset  = reactionConfig.beamX != 0 || reactionConfig.beamY != 0 ||
+                             reactionConfig.beamXSigma != 0 || reactionConfig.beamYSigma != 0;
 
   int count = 0;
-  for( unsigned short i = 0 ; i < numDetGeo; i++){
-    if( detGeoConfig.array[i].enable ){
-      transfer[count].SetReactionFromReactionConfigClass(reactionConfig, i);
-      if(transfer[count].GetRecoil().isDecay) {
-        decay[count].SetMotherDaugther(transfer[count].GetRecoil());
-      }
-      helios[count].SetDetectorGeometry(detGeoFile, i);
 
-      count ++;
-    }
-  }
-
-  printf("----- loading reaction setting from %s. \n", basicConfig.c_str());
-  printf("----- loading geometry setting from %s. \n", detGeoFile.c_str());
+  printf("----- loading setting from %s. \n", configFile.c_str());
  
   printf("\e[32m#################################### Reaction & HELIOS configuration\e[0m\n");   
 
@@ -98,6 +135,11 @@ void Transfer(
 
   bool *useDWBA = new bool[numTransfer];
   for( int i = 0; i < numTransfer; i++ ) useDWBA[i] = false;
+
+  /// dwbaFuncIndex[reaction][ExID] = index of that level's thetaCM TF1 in the DWBA file's
+  /// thetaCM_TF1 list. The list holds every DWBA calculation of every reaction in file order, so
+  /// a reaction's ExID is NOT an index into it once more than one reaction is in the DWBA file.
+  std::vector<std::vector<int>> dwbaFuncIndex(numTransfer);
   
   if( distFile->IsOpen() ) {
     printf("\e[32m#################################### Load DWBA input : %s  \e[0m\n", ptolemyRoot.Data());
@@ -126,6 +168,7 @@ void Transfer(
           if( temp[0] == '/' ) continue;
           std::vector<std::string> tempStr = AnalysisLib::SplitStr(temp, " ");
           dwbaExTemp[j].Add( atof(tempStr[0].c_str()), atof(tempStr[1].c_str()), 1.0, 0.00);
+          dwbaFuncIndex[j].push_back(i-1); /// ExList line i (line 0 is the header) <-> TF1 i-1
         }else{
           printf("    XXX Not found\n");
         }
@@ -152,32 +195,77 @@ void Transfer(
   }
 
   std::vector<bool> listOfTransfer(numTransfer, false);
-  
+  std::vector<int> activeTransfer; /// reactions with at least one Ex; the event loop draws from these only
+
   for( int i = 0; i < numTransfer; i++){
     if( transfer[i].GetExList()->ExList.size() > 0 ){
 
       listOfTransfer[i] = true;
+      activeTransfer.push_back(i);
 
       transfer[i].PrintReaction(false);
       transfer[i].GetExList()->Print();
-      helios[i].PrintGeometry();
+      printf("  tracked against array(s):");
+      for( int a : allowedArrays[i] ) printf(" %s", detGeoConfig.array[a].name.c_str());
+      printf("\n");
       transfer[i].CreateExDistribution();
       // PrintEZPlotPara(transfer[i], helios[i]);
     }else{
       printf(" Reaction : %s has no excited energy. Skipped. \n", transfer[i].GetReactionName().Data());
     }
   }
-  
+
+  if( activeTransfer.empty() ){
+    printf("\e[31m !!!!!! no reaction has any excited state. Nothing to simulate. Abort.\e[0m\n");
+    delete [] transfer; delete [] decay; delete [] useDWBA;
+    return;
+  }
+
+  /// how often each reaction is generated: "weight" in config.jsonc, a number or "DWBA"
+  /// (the reaction's integrated DWBA cross-section: sum of xsec * SF over its DWBA levels)
+  std::vector<double> cumWeight;
+  double totalWeight = 0;
+  printf("----- reaction weights\n");
+  for( int k : activeTransfer ){
+    const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
+    double w = rc.weight;
+    if( rc.weightFromDWBA ){
+      if( !useDWBA[k] ){
+        printf("\e[31m !!!!!! %s: \"weight\": \"DWBA\" but this reaction is not in the DWBA file (%s). Abort.\e[0m\n", rc.name.c_str(), ptolemyRoot.Data());
+        delete [] transfer; delete [] decay; delete [] useDWBA;
+        return;
+      }
+      w = 0;
+      for( const auto & lv : transfer[k].GetExList()->ExList ) w += lv.xsec * lv.SF;
+    }
+    if( !(w > 0) ){
+      printf("\e[31m !!!!!! %s: weight %g is not > 0. Abort.\e[0m\n", rc.name.c_str(), w);
+      delete [] transfer; delete [] decay; delete [] useDWBA;
+      return;
+    }
+    totalWeight += w;
+    cumWeight.push_back(totalWeight);
+    printf("   %-20s %s %10.4g\n", rc.name.c_str(), rc.weightFromDWBA ? "(DWBA)" : "      ", w);
+  }
+
   //*############################################# build tree
   printf("\e[32m#################################### building Tree in %s\e[0m\n", saveFileName.Data());
   TFile * saveFile = new TFile(saveFileName, "recreate");
   TTree * tree = new TTree("tree", "tree");
 
-  TMacro config(basicConfig.c_str());
-  TMacro detGeoTxt(detGeoFile.c_str());
-  config.SetName("ReactionConfig");
-  config.Write("reactionConfig");
-  detGeoTxt.Write("detGeo");
+  /// the config as written, so the output says exactly what produced it
+  TMacro configMacro;
+  {
+    std::stringstream ss(cfg.text);
+    std::string line;
+    while( std::getline(ss, line) ) configMacro.AddLine(line.c_str());
+  }
+  configMacro.SetName("config");
+  configMacro.Write("config");
+
+  TMacro seedMacro;
+  seedMacro.AddLine(Form("%u", gRandom->GetSeed()));
+  seedMacro.Write("randomSeed");
 
   if( distList != NULL ) distList->Write("DWBA", 1);
   if( dwbaExList != NULL ) {
@@ -193,7 +281,7 @@ void Transfer(
     std::vector<EnergyLevel> tempExList = transfer[i].GetExList()->ExList;
     for( size_t j = 0; j < tempExList.size(); j++){
       allExList.AddLine(Form("%9.5f     %9.5f  %3.1f  %5.3f", tempExList[j].Ex, tempExList[j].xsec, tempExList[j].SF, tempExList[j].sigma));
-      exIDReactIDList.AddLine(Form("%ld   %d", j, i));
+      exIDReactIDList.AddLine(Form("%ld   %d", j, reactIdx[i]));
     }
   }
 
@@ -203,7 +291,7 @@ void Transfer(
   TMacro hitMeaning;
   hitMeaning.AddLine("======================= meaning of Hit\n"); 
   for( int code = -15 ; code <= 1; code ++ ){
-    hitMeaning.AddLine( Form( "%4d = %s", code, helios[0].AcceptanceCodeToMsg(code).Data() ));
+    hitMeaning.AddLine( Form( "%4d = %s", code, heliosArr[firstArray].AcceptanceCodeToMsg(code).Data() ));
   }
   hitMeaning.AddLine(" other = unknown\n");
   hitMeaning.AddLine("===========================================\n");  
@@ -212,8 +300,11 @@ void Transfer(
   int hit; /// the output of Helios.CalHit
   tree->Branch("hit", &hit, "hit/I");
 
-  int rID; /// reaction ID
-  tree->Branch("rID", &rID, "reactionID/I");
+  int rID;     /// internal reaction index k (transfer[], decay[], ...)
+  int rIDout;  /// written to the tree: the reaction's index in config.jsonc "reactions"
+  tree->Branch("rID", &rIDout, "reactionID/I");
+  int arrayID; /// index in config.jsonc "detectors.arrays" of the array hit, -1 = none
+  tree->Branch("arrayID", &arrayID, "arrayID/I");
   
   double thetab, phib, Tb;
   double thetaB, phiB, TB;
@@ -249,9 +340,31 @@ void Transfer(
   tree->Branch("ExID", &ExID, "ExID/I");
   tree->Branch("Ex",     &Ex, "Ex/D");
 
+  /// Ex and thetaCM reconstructed from (e, z), in up to four flavours (digios Transfer.h):
+  ///   ExCal      nominal beam energy, vertex on axis   <-- what the real analysis can do
+  ///   ExCal_E    true event-by-event beam energy, on axis           (only with an energy spread)
+  ///   ExCal_XY   nominal beam energy, true vertex (beam spot)       (only with a beam offset/spot)
+  ///   ExCal_EXY  true beam energy and true vertex                   (only with both)
+  /// ExCal vs ExCal_E is the Ex resolution lost to the beam-energy spread; ExCal vs ExCal_XY the
+  /// resolution lost to the beam spot.
   double ExCal, thetaCMCal;
+  double ExCal_E = TMath::QuietNaN(), thetaCMCal_E = TMath::QuietNaN();
+  double ExCal_XY = TMath::QuietNaN(), thetaCMCal_XY = TMath::QuietNaN();
+  double ExCal_EXY = TMath::QuietNaN(), thetaCMCal_EXY = TMath::QuietNaN();
   tree->Branch("ExCal",           &ExCal, "ExCal/D");
   tree->Branch("thetaCMCal", &thetaCMCal, "thetaCMCal/D");
+  if( isBeamESpread ){
+    tree->Branch("ExCal_E",           &ExCal_E, "ExCal_E/D");
+    tree->Branch("thetaCMCal_E", &thetaCMCal_E, "thetaCMCal_E/D");
+  }
+  if( isBeamOffset ){
+    tree->Branch("ExCal_XY",           &ExCal_XY, "ExCal_XY/D");
+    tree->Branch("thetaCMCal_XY", &thetaCMCal_XY, "thetaCMCal_XY/D");
+    if( isBeamESpread ){
+      tree->Branch("ExCal_EXY",           &ExCal_EXY, "ExCal_EXY/D");
+      tree->Branch("thetaCMCal_EXY", &thetaCMCal_EXY, "thetaCMCal_EXY/D");
+    }
+  }
   
   // double TbLoss; /// energy loss of particle-b from target scattering
   // double KEAnew; ///beam energy after target scattering
@@ -297,7 +410,7 @@ void Transfer(
   bool isAnyElum1 = false;
   for( int i = 0; i < numTransfer; i++ ){
     if( !listOfTransfer[i] ) continue;
-    isAnyElum1 |=  (helios[i].GetAuxGeometry().elumPos1 != 0); 
+    isAnyElum1 |=  (heliosArr[firstArray].GetAuxGeometry().elumPos1 != 0); 
   }
   if( isAnyElum1 ) {
     tree->Branch("xElum1",     &xElum1, "xElum1/D");
@@ -309,7 +422,7 @@ void Transfer(
   bool isAnyElum2 = false;
   for( int i = 0; i < numTransfer; i++ ){
     if( !listOfTransfer[i] ) continue;
-    isAnyElum2 |=  (helios[i].GetAuxGeometry().elumPos2 != 0); 
+    isAnyElum2 |=  (heliosArr[firstArray].GetAuxGeometry().elumPos2 != 0); 
   }
   if( isAnyElum2 ) {
     tree->Branch("xElum2",     &xElum2, "xElum2/D");
@@ -322,7 +435,7 @@ void Transfer(
   bool isAnyRecoil1 = false;
   for( int i = 0; i < numTransfer; i++ ){
     if( !listOfTransfer[i] ) continue;
-    isAnyRecoil1 |=  (helios[i].GetAuxGeometry().detPos1 != 0); 
+    isAnyRecoil1 |=  (heliosArr[firstArray].GetAuxGeometry().detPos1 != 0); 
   }
   if( isAnyRecoil1 != 0 ){
     tree->Branch("xRecoil1",     &xRecoil1, "xRecoil1/D");
@@ -334,7 +447,7 @@ void Transfer(
   bool isAnyRecoil2 = false;
   for( int i = 0; i < numTransfer; i++ ){
     if( !listOfTransfer[i] ) continue;
-    isAnyRecoil2 |=  (helios[i].GetAuxGeometry().detPos2 != 0); 
+    isAnyRecoil2 |=  (heliosArr[firstArray].GetAuxGeometry().detPos2 != 0); 
   }
   if( isAnyRecoil2 != 0 ){
     tree->Branch("xRecoil2",     &xRecoil2, "xRecoil2/D");
@@ -346,7 +459,7 @@ void Transfer(
   TMacro listOfReaction;
   for( int i = 0; i < numTransfer ; i++){
     if( !listOfTransfer[i] ) continue;
-    listOfReaction.AddLine(Form("%2d | %s", i, transfer[i].GetReactionName_Latex().Data()));
+    listOfReaction.AddLine(Form("%2d | %s", reactIdx[i], transfer[i].GetReactionName_Latex().Data()));
   }
 
   listOfReaction.Write("ListOfReactions");
@@ -363,7 +476,7 @@ void Transfer(
     double mb = transfer[i].GetMass_b();
     double betaRect = transfer[i].GetReactionBeta();
     double gamma = transfer[i].GetReactionGamma();
-    double slope = transfer[i].GetEZSlope(helios[0].GetBField()); /// MeV/mm
+    double slope = transfer[i].GetEZSlope(detGeoConfig.Bfield); /// MeV/mm
 
     name.Form("g%d", i);     
     gx[i] = new TF1(name, "([0]*TMath::Sqrt([1]+[2]*x*x)+[5]*x)/([3]) - [4]", -1000, 1000);      
@@ -407,12 +520,12 @@ void Transfer(
     double mb = transfer[i].GetMass_b();
     double betaRect = transfer[i].GetReactionBeta();
     double gamma = transfer[i].GetReactionGamma();
-    double slope = transfer[i].GetEZSlope(helios[0].GetBField()); /// MeV/mm
+    double slope = transfer[i].GetEZSlope(detGeoConfig.Bfield); /// MeV/mm
 
     for( size_t j = 0 ; j < transfer[i].GetExList()->ExList.size(); j++){
       double Ex = transfer[i].GetExList()->ExList[j].Ex;
       double kbCM = transfer[i].CalkCM(Ex);
-      double a = helios[i].GetDetRadius();
+      double a = heliosArr[allowedArrays[i][0]].GetDetRadius();   /// the first array the reaction can reach
       double q = TMath::Sqrt(mb*mb + kbCM * kbCM );
       px.clear();
       py.clear();
@@ -497,6 +610,14 @@ void Transfer(
   double KEA = reactionConfig.beamEnergy;
   double theta = reactionConfig.beamTheta;
   double  phi = 0.0;
+  double vertexX = reactionConfig.beamX;   /// reaction vertex = beam position, mm
+  double vertexY = reactionConfig.beamY;
+  tree->Branch("beamKEA",     &KEA, "beamKEA/D");
+  tree->Branch("beamTheta", &theta, "beamTheta/D");
+  if( isBeamOffset ){
+    tree->Branch("beamX", &vertexX, "beamX/D");
+    tree->Branch("beamY", &vertexY, "beamY/D");
+  }
   
   TF1 * angDist = nullptr;
 
@@ -507,8 +628,21 @@ void Transfer(
     if( !reactionConfig.isRedo ) redoFlag = false;
     do{
 
-      rID = gRandom->Integer( numTransfer );
-      if( !listOfTransfer[rID] ) continue;
+      /// Draw only among reactions that have levels. The old code drew from all and `continue`d
+      /// on a skipped one, which jumps to while(redoFlag) and, without redo, filled the tree
+      /// with the previous event's values. With every reaction active this is the same draw.
+      /// Weighted draw. With equal weights it consumes one Rndm() and picks the same reaction as
+      /// the old uniform gRandom->Integer(n), so the random sequence is unchanged.
+      {
+        double u = gRandom->Rndm() * totalWeight;
+        size_t pick = std::lower_bound(cumWeight.begin(), cumWeight.end(), u) - cumWeight.begin();
+        if( pick >= cumWeight.size() ) pick = cumWeight.size() - 1;
+        rID = activeTransfer[pick];
+      }
+      rIDout = reactIdx[rID];
+      ExCal_E = ExCal_XY = ExCal_EXY = TMath::QuietNaN();
+      thetaCMCal_E = thetaCMCal_XY = thetaCMCal_EXY = TMath::QuietNaN();
+      int A = allowedArrays[rID][0];  /// the array whose values go to the tree
       
       //==== Set Ex of B
       ExID = transfer[rID].GetRandomExID();
@@ -524,6 +658,11 @@ void Transfer(
       if( reactionConfig.beamThetaSigma != 0 ){
         theta = gRandom->Gaus(reactionConfig.beamTheta, reactionConfig.beamThetaSigma);
       }
+      /// beam spot: the vertex of this event. No draw without a spot width, so the random
+      /// sequence is unchanged when the spot is off.
+      if( reactionConfig.beamXSigma > 0 ) vertexX = gRandom->Gaus(reactionConfig.beamX, reactionConfig.beamXSigma);
+      if( reactionConfig.beamYSigma > 0 ) vertexY = gRandom->Gaus(reactionConfig.beamY, reactionConfig.beamYSigma);
+      if( isBeamOffset ) for( int a : allowedArrays[rID] ) heliosArr[a].SetBeamPosition(vertexX, vertexY);
   
       //==== for taregt scattering
       transfer[rID].SetIncidentEnergyAngle(KEA, theta, 0.);
@@ -544,7 +683,7 @@ void Transfer(
 
       //==== Calculate thetaCM, phiCM
       if( distFile->IsOpen() && useDWBA[rID] ){
-        angDist = (TF1 *) distList->At(ExID);
+        angDist = (TF1 *) distList->At( dwbaFuncIndex[rID][ExID] );
         thetaCM = angDist->GetRandom() / 180. * TMath::Pi();
       }else{
         thetaCM = TMath::ACos(2 * gRandom->Rndm() - 1) ; 
@@ -604,19 +743,34 @@ void Transfer(
     
     if( Tb > 0  || TB > 0 ){
 
-      helios[rID].CalArrayHit(Pb);
-      helios[rID].CalRecoilHit(PB);
-      hit = 2;
-      while( hit > 1 ){  hit = helios[rID].CheckDetAcceptance(); } /// while hit > 1, goto next loop;
+      /// track the light particle against every array the reaction may reach; it is recorded on
+      /// the first one it hits (earliest time). Without a hit, report the array on the side it
+      /// went to (the sign of its momentum along z), else the first allowed one.
+      int best = -1;
+      double bestT = 1e300;
+      int reportA = -1;
+      std::vector<int> codes(numArray, 0);
+      for( int a : allowedArrays[rID] ){
+        HELIOS & h = heliosArr[a];
+        h.CalArrayHit(Pb);
+        h.CalRecoilHit(PB);
+        int code = 2;
+        while( code > 1 ){ code = h.CheckDetAcceptance(); } /// while code > 1, goto next loop
+        codes[a] = code;
+        if( code == 1 && h.GetTrajectory_b().t < bestT ){ bestT = h.GetTrajectory_b().t; best = a; }
+        if( reportA < 0 && (detGeoConfig.array[a].firstPos > 0) == (Pb.Pz() > 0) ) reportA = a;
+      }
+      A = best >= 0 ? best : (reportA >= 0 ? reportA : allowedArrays[rID][0]);
+      hit = codes[A];
       
-      trajectory orb_b = helios[rID].GetTrajectory_b();
-      trajectory orb_B = helios[rID].GetTrajectory_B();
+      trajectory orb_b = heliosArr[A].GetTrajectory_b();
+      trajectory orb_B = heliosArr[A].GetTrajectory_B();
       
-      e = helios[rID].GetEnergy() + gRandom->Gaus(0, helios[rID].GetArrayGeometry().eSigma );
+      e = heliosArr[A].GetEnergy() + gRandom->Gaus(0, heliosArr[A].GetArrayGeometry().eSigma );
 
-      double ranX = gRandom->Gaus(0, helios[rID].GetArrayGeometry().zSigma);
+      double ranX = gRandom->Gaus(0, heliosArr[A].GetArrayGeometry().zSigma);
       z = orb_b.z + ranX;
-      detX = helios[rID].GetDetX() + ranX;
+      detX = heliosArr[A].GetDetX() + ranX;
  
       z0 = orb_b.z0;
       t = orb_b.t;
@@ -630,17 +784,17 @@ void Transfer(
       yArray = orb_b.y;
       
       //ELUM
-      double elumPos1 = helios[rID].GetAuxGeometry().elumPos1;
+      double elumPos1 = heliosArr[A].GetAuxGeometry().elumPos1;
       if( elumPos1 != 0 ){
-        xElum1   = helios[rID].GetXPos(elumPos1);
-        yElum1   = helios[rID].GetYPos(elumPos1);
-        rhoElum1 = helios[rID].GetR   (elumPos1);
+        xElum1   = heliosArr[A].GetXPos(elumPos1);
+        yElum1   = heliosArr[A].GetYPos(elumPos1);
+        rhoElum1 = heliosArr[A].GetR   (elumPos1);
       }
-      double elumPos2 = helios[rID].GetAuxGeometry().elumPos2;
+      double elumPos2 = heliosArr[A].GetAuxGeometry().elumPos2;
       if( elumPos2 ){
-        xElum2   = helios[rID].GetXPos(elumPos2);
-        yElum2   = helios[rID].GetYPos(elumPos2);
-        rhoElum2 = helios[rID].GetR   (elumPos2);
+        xElum2   = heliosArr[A].GetXPos(elumPos2);
+        yElum2   = heliosArr[A].GetYPos(elumPos2);
+        rhoElum2 = heliosArr[A].GetR   (elumPos2);
       }
 
       //Recoil
@@ -651,22 +805,38 @@ void Transfer(
       rhoB = orb_B.rho;
 
       //other recoil detectors
-      double recoilPos1 = helios[rID].GetAuxGeometry().detPos1;
+      double recoilPos1 = heliosArr[A].GetAuxGeometry().detPos1;
       if ( recoilPos1 != 0 ){
-        xRecoil1   = helios[rID].GetRecoilXPos(recoilPos1);
-        yRecoil1   = helios[rID].GetRecoilYPos(recoilPos1);
-        rhoRecoil1 = helios[rID].GetRecoilR   (recoilPos1);
+        xRecoil1   = heliosArr[A].GetRecoilXPos(recoilPos1);
+        yRecoil1   = heliosArr[A].GetRecoilYPos(recoilPos1);
+        rhoRecoil1 = heliosArr[A].GetRecoilR   (recoilPos1);
       }
-      double recoilPos2 = helios[rID].GetAuxGeometry().detPos2;
+      double recoilPos2 = heliosArr[A].GetAuxGeometry().detPos2;
       if ( recoilPos2 != 0 ){
-        xRecoil2   = helios[rID].GetRecoilXPos(recoilPos2);
-        yRecoil2   = helios[rID].GetRecoilYPos(recoilPos2);
-        rhoRecoil2 = helios[rID].GetRecoilR   (recoilPos2);
+        xRecoil2   = heliosArr[A].GetRecoilXPos(recoilPos2);
+        yRecoil2   = heliosArr[A].GetRecoilYPos(recoilPos2);
+        rhoRecoil2 = heliosArr[A].GetRecoilR   (recoilPos2);
       }
       
-      std::pair<double,double> ExThetaCM = transfer[rID].CalExThetaCM(e, z, helios[rID].GetBField(), helios[rID].GetDetRadius());
-      ExCal = ExThetaCM.first;
-      thetaCMCal = ExThetaCM.second;
+      {
+        const double B  = heliosArr[A].GetBField();
+        const double aR = heliosArr[A].GetDetRadius();
+        const int   row = heliosArr[A].GetNumberOfDetectorsInSamePos();
+        std::pair<double,double> r = nominal[rID].CalExThetaCM(e, z, B, aR);
+        ExCal = r.first; thetaCMCal = r.second;
+        if( isBeamESpread ){
+          r = transfer[rID].CalExThetaCM(e, z, B, aR);
+          ExCal_E = r.first; thetaCMCal_E = r.second;
+        }
+        if( isBeamOffset ){
+          r = nominal[rID].CalExThetaCM(e, z, B, aR, detRowID, row, vertexX, vertexY);
+          ExCal_XY = r.first; thetaCMCal_XY = r.second;
+          if( isBeamESpread ){
+            r = transfer[rID].CalExThetaCM(e, z, B, aR, detRowID, row, vertexX, vertexY);
+            ExCal_EXY = r.first; thetaCMCal_EXY = r.second;
+          }
+        }
+      }
 
       //change thetaCM into deg
       thetaCM = thetaCM * TMath::RadToDeg();
@@ -678,9 +848,9 @@ void Transfer(
           
           Td = Pd.E() - Pd.M();
           
-          helios[rID].CalRecoilHit(Pd);
+          heliosArr[A].CalRecoilHit(Pd);
           
-          trajectory orb_d = helios[rID].GetTrajectory_B();
+          trajectory orb_d = heliosArr[A].GetTrajectory_B();
           rhoRecoil_d = orb_d.R;
           xRecoil_d = orb_d.x;
           yRecoil_d = orb_d.y;
@@ -696,6 +866,7 @@ void Transfer(
       hit = -404;
     }
 
+    arrayID = (hit == 1) ? A : -1;
     if( hit == 1)  count ++;
 
     if( reactionConfig.isRedo ){
@@ -740,8 +911,8 @@ void Transfer(
   //gROOT->ProcessLine(".q");
 
   delete [] transfer;
+  delete [] nominal;
   delete [] decay;
-  delete [] helios;
   delete [] useDWBA;
 
   distFile->Close();
@@ -761,36 +932,36 @@ int main (int argc, char *argv[]) {
   printf("==========     Simulate Transfer reaction in HELIOS    ==========\n");
   printf("=================================================================\n");
   
-  if(argc == 2 || argc > 6 ) { 
-    printf("Usage: ./Transfer [1] [2] [3] [4] [5]\n");
+  if( argc > 6 || (argc == 2 && (std::string(argv[1]) == "-h" || std::string(argv[1]) == "--help")) ) {
+    printf("Usage: ./SimTransfer [1] [2] [3] [4] [5]\n");
     printf("       default file name \n");
-    printf("   [1] reactionConfig.txt (input) reaction Setting \n");
-    printf("   [2] detectorGeo.txt    (input) detector Setting \n");
-    printf("   [3] DWBA.root          (input) thetaCM distribution from DWBA \n");  
-    printf("   [4] transfer.root      (output) rootFile name for output \n");
-    printf("   [5] 1                  (input) 0 = no plot, 1 = plot \n");
+    printf("   [1] config.jsonc       (input) the experiment: field, beam, target, detectors, reactions\n");
+    printf("   [2] DWBA.root          (input) thetaCM distribution from DWBA \n");
+    printf("   [3] transfer.root      (output) rootFile name for output \n");
+    printf("   [4] 1                  (input) 0 = no plot, 1 = plot \n");
+    printf("   [5] seed               (input) random seed; default: \"simulation.seed\" in config.jsonc\n");
 
     printf("-----------------------------------------------------------------\n");
     printf(" When DWBA.root provided.\n");
     printf(" The excitation energies from the DWBA are used.\n");
-    printf(" And the excitation energies in reactionConfig.txt will be ignored\n");
+    printf(" And the levels in config.jsonc are ignored for the reactions it matches\n");
     printf("=================================================================\n");
     return 0 ; 
   }
 
-  std::string  basicConfig = "reactionConfig.txt";
-  std::string   detGeoFile = "detectorGeo.txt";
+  std::string   configFile = "config.jsonc";
   TString      ptolemyRoot = "DWBA.root"; // when no file, use isotropic distribution of thetaCM
   TString     saveFileName = "transfer.root";
   bool           isPlot = true;
-   
-  if( argc >= 2) basicConfig = argv[1];  
-  if( argc >= 3) detGeoFile = argv[2];  
-  if( argc >= 4) ptolemyRoot = argv[3];
-  if( argc >= 5) saveFileName = argv[4];
-  if( argc >= 6) isPlot = atoi(argv[5]);
-  
-  Transfer( basicConfig, detGeoFile, ptolemyRoot, saveFileName);
+  Long64_t         seed = -1;             // -1 = take it from config.jsonc
+
+  if( argc >= 2) configFile = argv[1];
+  if( argc >= 3) ptolemyRoot = argv[2];
+  if( argc >= 4) saveFileName = argv[3];
+  if( argc >= 5) isPlot = atoi(argv[4]);
+  if( argc >= 6) seed = atoll(argv[5]);
+
+  Transfer( configFile, ptolemyRoot, saveFileName, seed);
 
   //run cleopatra/SimChecker.C
   if( isPlot ){

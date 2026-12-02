@@ -1,0 +1,541 @@
+#ifndef ClassConfig_H
+#define ClassConfig_H
+
+/// working/config.jsonc: one experiment = magnet, beam, target, the fixed detector setup, and the
+/// reactions measured with it (greatPlan.md §1.3). working/config.jsonc has every key explained.
+///
+///   Config cfg = Config::LoadFile("config.jsonc");   // throws jsonc::Error with file and key path
+///   cfg.detGeo    -> DetGeo         (field, detectors)
+///   cfg.reaction  -> ReactionConfig (beam, target, reactions, simulation)
+///   cfg.text      -> the file as written, to store in output files
+///
+/// Validation is strict, because the file is edited by hand: an unknown key is an error (with a
+/// "did you mean" for typos), every value is type-checked, isotopes must exist in the mass table,
+/// and the cross-checks of §1.3 (unique names, detector-ID ranges, side, weight) are enforced.
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "Jsonc.h"
+#include "ClassDetGeo.h"
+#include "ClassReactionConfig.h"
+
+namespace configcheck {
+
+using jsonc::json;
+
+/// edit distance, for "did you mean" on unknown keys
+inline size_t EditDistance(const std::string & a, const std::string & b){
+  std::vector<size_t> prev(b.size() + 1), cur(b.size() + 1);
+  for( size_t j = 0; j <= b.size(); j++ ) prev[j] = j;
+  for( size_t i = 1; i <= a.size(); i++ ){
+    cur[0] = i;
+    for( size_t j = 1; j <= b.size(); j++ ){
+      size_t sub = prev[j-1] + (tolower(a[i-1]) == tolower(b[j-1]) ? 0 : 1);
+      cur[j] = std::min({ prev[j] + 1, cur[j-1] + 1, sub });
+    }
+    std::swap(prev, cur);
+  }
+  return prev[b.size()];
+}
+
+/// One JSON object being read: typed getters record which keys were used, Done() rejects the rest.
+/// Every error names the source file and the key path, e.g. "detectors.arrays[1] (downstream).rowDet".
+class Obj {
+public:
+  Obj(const json & j, const std::string & path, const std::string & source) : j_(j), path_(path), src_(source) {
+    if( !j_.is_object() ) Fail(path_.empty() ? "the file must contain one { } object" : "must be an object { }");
+  }
+
+  [[noreturn]] void Fail(const std::string & msg) const { throw jsonc::Error(src_, 0, 0, (path_.empty() ? "" : path_ + ": ") + msg); }
+  [[noreturn]] void FailKey(const std::string & key, const std::string & msg) const {
+    throw jsonc::Error(src_, 0, 0, Key(key) + ": " + msg);
+  }
+  std::string Key(const std::string & key) const { return path_.empty() ? key : path_ + "." + key; }
+
+  bool Has(const std::string & key) const { return j_.contains(key); }
+  void Known(const std::string & key){ used_.insert(key); }   /// an optional key that is absent is fine
+
+  const json & Raw(const std::string & key){
+    used_.insert(key);
+    if( !j_.contains(key) ) FailKey(key, "missing (required)");
+    return j_.at(key);
+  }
+
+  double Num(const std::string & key){
+    const json & v = Raw(key);
+    if( !v.is_number() ) FailKey(key, "must be a number");
+    return v.get<double>();
+  }
+  double Num(const std::string & key, double def){ return Has(key) ? Num(key) : (used_.insert(key), def); }
+
+  long long Int(const std::string & key){
+    const json & v = Raw(key);
+    if( !v.is_number_integer() ) FailKey(key, "must be a whole number");
+    return v.get<long long>();
+  }
+  long long Int(const std::string & key, long long def){ return Has(key) ? Int(key) : (used_.insert(key), def); }
+
+  bool Bool(const std::string & key){
+    const json & v = Raw(key);
+    if( !v.is_boolean() ) FailKey(key, "must be true or false");
+    return v.get<bool>();
+  }
+  bool Bool(const std::string & key, bool def){ return Has(key) ? Bool(key) : (used_.insert(key), def); }
+
+  std::string Str(const std::string & key){
+    const json & v = Raw(key);
+    if( !v.is_string() ) FailKey(key, "must be a string \"...\"");
+    return v.get<std::string>();
+  }
+  std::string Str(const std::string & key, const std::string & def){ return Has(key) ? Str(key) : (used_.insert(key), def); }
+
+  std::string OneOf(const std::string & key, const std::vector<std::string> & allowed, const std::string & def = ""){
+    std::string v = def.empty() ? Str(key) : Str(key, def);
+    for( const auto & a : allowed ) if( v == a ) return v;
+    std::string list; for( const auto & a : allowed ) list += (list.empty() ? "\"" : ", \"") + a + "\"";
+    FailKey(key, "is \"" + v + "\", must be one of " + list);
+  }
+
+  Obj Sub(const std::string & key){ return Obj(Raw(key), Key(key), src_); }
+
+  const json & Array(const std::string & key){
+    const json & v = Raw(key);
+    if( !v.is_array() ) FailKey(key, "must be a list [ ]");
+    return v;
+  }
+
+  std::vector<double> NumList(const std::string & key){
+    const json & v = Array(key);
+    std::vector<double> out;
+    for( size_t i = 0; i < v.size(); i++ ){
+      if( !v[i].is_number() ) FailKey(key, "entry " + std::to_string(i) + " must be a number");
+      out.push_back(v[i].get<double>());
+    }
+    return out;
+  }
+
+  /// every key present must have been read; otherwise it is a typo or a key that does not exist
+  void Done() const {
+    for( auto it = j_.begin(); it != j_.end(); ++it ){
+      if( used_.count(it.key()) ) continue;
+      std::string best; size_t bestD = 1000;
+      for( const auto & u : used_ ){ size_t d = EditDistance(it.key(), u); if( d < bestD ){ bestD = d; best = u; } }
+      std::string hint = (bestD <= 3 && !best.empty()) ? " (did you mean \"" + best + "\"?)" : "";
+      FailKey(it.key(), "unknown key" + hint);
+    }
+  }
+
+  const std::string & Path() const { return path_; }
+  const std::string & Source() const { return src_; }
+
+private:
+  const json & j_;
+  std::string path_, src_;
+  std::set<std::string> used_;
+};
+
+/// The mass table that Isotope reads. Isotope's default is "../cleopatra/mass20.txt" relative to the
+/// CURRENT folder, and a failed open is only printed, after which the lookup returns garbage. So find
+/// it explicitly ($SOLARISANADIR first) and point Isotope at it, or stop.
+inline std::string FindMassTable(const std::string & source){
+  std::vector<std::string> candidates;
+  const char * ana = getenv("SOLARISANADIR");
+  if( ana && *ana ) candidates.push_back(std::string(ana) + "/cleopatra/mass20.txt");
+  candidates.push_back("../cleopatra/mass20.txt");
+  for( const auto & c : candidates ){
+    std::ifstream f(c);
+    if( f.good() ) return c;
+  }
+  std::string tried; for( const auto & c : candidates ) tried += "\n    " + c;
+  throw jsonc::Error(source, 0, 0, "cannot find the mass table mass20.txt; tried:" + tried + "\n  (source SOLARIS.sh to set SOLARISANADIR)");
+}
+
+/// look an isotope up; a name the mass table does not know is an error, not garbage
+inline Isotope LookUp(const std::string & name, Obj & where, const std::string & key){
+  Isotope iso;
+  iso.A = 0; iso.Z = -1; iso.Mass = -404; iso.BEA = -404; iso.Name = "";
+  iso.SetIsoByName(name);
+  if( !(iso.Mass > 0) || iso.A <= 0 || iso.Z < 0 || iso.Z > iso.A ) where.FailKey(key, "\"" + name + "\" is not in the mass table");
+  /// re-resolve by (A, Z): that path gives the canonical name ("d", not "2H"), the same one
+  /// TransferReaction uses, so reaction names match e.g. the DWBA file's "32Si(d,p)33Si"
+  Isotope canon;
+  canon.Mass = -404; canon.Name = "";
+  canon.SetIso(iso.A, iso.Z);
+  if( !(canon.Mass > 0) ) where.FailKey(key, "\"" + name + "\" is not in the mass table");
+  return canon;
+}
+
+inline Isotope LookUpAZ(int A, int Z, Obj & where, const std::string & what){
+  Isotope iso;
+  iso.Mass = -404; iso.BEA = -404; iso.Name = "";
+  if( A > 0 && Z >= 0 && Z <= A ) iso.SetIso(A, Z);
+  if( !(iso.Mass > 0) ) where.Fail(what + " (A = " + std::to_string(A) + ", Z = " + std::to_string(Z) + ") is not in the mass table");
+  return iso;
+}
+
+inline void Require(bool ok, Obj & o, const std::string & key, const std::string & msg){ if( !ok ) o.FailKey(key, msg); }
+
+} // namespace configcheck
+
+
+class Config {
+public:
+  std::string source;      /// file name (or a label), used in messages
+  std::string text;        /// the file as written
+  DetGeo detGeo;
+  ReactionConfig reaction;
+
+  static Config LoadFile(const std::string & path){
+    std::ifstream in(path, std::ios::binary);
+    if( !in ) throw jsonc::Error(path, 0, 0, "cannot open file");
+    std::stringstream buffer; buffer << in.rdbuf();
+    return LoadText(buffer.str(), path);
+  }
+
+  static Config LoadText(const std::string & text, const std::string & source){
+    Config c;
+    c.source = source;
+    c.text = text;
+    c.Fill(jsonc::Parse(text, source));
+    return c;
+  }
+
+  /// from the "config" TMacro that SimTransfer stores in transfer.root
+  static Config LoadMacro(TMacro * macro, const std::string & source){
+    if( macro == nullptr ) throw jsonc::Error(source, 0, 0, "no \"config\" object (file made by an old SimTransfer?)");
+    std::string text;
+    TList * lines = macro->GetListOfLines();
+    for( int i = 0; i < lines->GetSize(); i++ ){ text += lines->At(i)->GetName(); text += "\n"; }
+    return LoadText(text, source);
+  }
+
+  /// the reactions' names, e.g. "32Si(d,p)33Si", indexed like reaction.recoil
+  std::vector<std::string> ReactionNames() const {
+    std::vector<std::string> n; for( const auto & r : reaction.recoil ) n.push_back(r.name); return n;
+  }
+
+  void Print() const;
+
+private:
+  void Fill(const jsonc::json & root);
+};
+
+inline void Config::Fill(const jsonc::json & root){
+  using namespace configcheck;
+  massData = FindMassTable(source);     /// Isotope's global default path
+
+  Obj top(root, "", source);
+  if( top.Str("type") != "config" ) top.FailKey("type", "is \"" + top.Str("type") + "\", this program needs a \"config\" file");
+
+  //================================================ field
+  {
+    Obj f = top.Sub("field");
+    detGeo.Bfield = f.Num("B_T");
+    Require(detGeo.Bfield != 0, f, "B_T", "must not be 0");
+    detGeo.BfieldSign = detGeo.Bfield > 0 ? 1 : -1;
+    detGeo.bore = f.Num("bore_mm");
+    Require(detGeo.bore > 0, f, "bore_mm", "must be > 0");
+    f.Done();
+  }
+
+  //================================================ beam
+  ReactionConfig & R = reaction;
+  {
+    Obj b = top.Sub("beam");
+    R.beam = LookUp(b.Str("isotope"), b, "isotope");
+    R.beamA = R.beam.A; R.beamZ = R.beam.Z;
+    R.beamEx          = b.Num("Ex_MeV", 0);
+    R.beamEnergy      = b.Num("E_MeVu");
+    R.beamEnergySigma = b.Num("E_sigma_MeVu", 0);
+    R.beamTheta       = b.Num("theta_mrad", 0);
+    R.beamThetaSigma  = b.Num("theta_sigma_mrad", 0);
+    R.beamX           = b.Num("x_mm", 0);
+    R.beamXSigma      = b.Num("x_sigma_mm", 0);
+    R.beamY           = b.Num("y_mm", 0);
+    R.beamYSigma      = b.Num("y_sigma_mm", 0);
+    Require(R.beamEnergy > 0, b, "E_MeVu", "must be > 0");
+    Require(R.beamEx >= 0, b, "Ex_MeV", "must be >= 0");
+    for( const char * k : {"E_sigma_MeVu", "theta_sigma_mrad", "x_sigma_mm", "y_sigma_mm"} ){
+      Require(b.Num(k, 0) >= 0, b, k, "must be >= 0");
+    }
+    b.Done();
+  }
+
+  //================================================ target
+  {
+    Obj t = top.Sub("target");
+    R.target = LookUp(t.Str("isotope"), t, "isotope");
+    R.targetA = R.target.A; R.targetZ = R.target.Z;
+    R.targetDensity      = t.Num("density_gcm3");
+    R.targetThickness    = t.Num("thickness_cm");
+    R.isTargetScattering = t.Bool("scattering", false);
+    R.beamStoppingPowerFile = t.Str("beamStopping", "");
+    Require(R.targetDensity > 0, t, "density_gcm3", "must be > 0");
+    Require(R.targetThickness >= 0, t, "thickness_cm", "must be >= 0");
+    t.Done();
+  }
+
+  //================================================ detectors
+  {
+    Obj d = top.Sub("detectors");
+
+    /// the one recoil detector and the extra planes, shared by all arrays
+    Auxillary shared;
+    {
+      Obj r = d.Sub("recoil");
+      shared.detPos      = r.Num("pos_mm");
+      shared.innerRadius = r.Num("innerR_mm");
+      shared.outerRadius = r.Num("outerR_mm");
+      shared.isCoincident = r.Bool("requireCoincidence", false);
+      Require(shared.innerRadius >= 0, r, "innerR_mm", "must be >= 0");
+      Require(shared.outerRadius > shared.innerRadius, r, "outerR_mm", "must be larger than innerR_mm");
+      r.Done();
+    }
+    /// extra recoil planes (tree branches only): { "enabled": bool, "pos_mm": [up to 2 z positions] }.
+    /// The positions are checked even when disabled, so switching it on later cannot hit a stale typo.
+    if( d.Has("extraRecoil") ){
+      Obj x = d.Sub("extraRecoil");
+      bool on = x.Bool("enabled");
+      std::vector<double> z = x.NumList("pos_mm");
+      Require(z.size() <= 2, x, "pos_mm", "at most 2 planes are supported");
+      for( double v : z ) Require(v != 0, x, "pos_mm", "a plane at 0 mm is not allowed");
+      if( on ){
+        Require(!z.empty(), x, "pos_mm", "is empty, but \"enabled\" is true");
+        if( z.size() > 0 ) shared.detPos1 = z[0];
+        if( z.size() > 1 ) shared.detPos2 = z[1];
+      }
+      x.Done();
+    }else{
+      d.Known("extraRecoil");
+    }
+
+    /// elum (luminosity detector): { "enabled": bool, "type": "stub" | "S1" }.
+    /// Its geometry is not implemented yet, so an enabled elum is refused rather than ignored.
+    if( d.Has("elum") ){
+      Obj e = d.Sub("elum");
+      bool on = e.Bool("enabled");
+      e.OneOf("type", {"stub", "S1"});
+      if( on ) e.FailKey("enabled", "elum is not implemented yet in the simulation (geometry per type still to be added); set \"enabled\": false");
+      e.Done();
+    }else{
+      d.Known("elum");
+    }
+
+    const jsonc::json & arr = d.Array("arrays");
+    if( arr.empty() ) d.FailKey("arrays", "needs at least one array");
+
+    std::set<std::string> names;
+    for( size_t i = 0; i < arr.size(); i++ ){
+      std::string label = "arrays[" + std::to_string(i) + "]";
+      if( arr[i].is_object() && arr[i].contains("name") && arr[i]["name"].is_string() ) label += " (" + arr[i]["name"].get<std::string>() + ")";
+      Obj a(arr[i], d.Key(label), source);
+
+      Array A;
+      A.name = a.Str("name");
+      Require(!A.name.empty(), a, "name", "must not be empty");
+      Require(names.insert(A.name).second, a, "name", "\"" + A.name + "\" is used by another array");
+      A.enable      = a.Bool("enabled", true);
+      long long fid = a.Int("firstDetID");
+      Require(fid >= 0, a, "firstDetID", "must be >= 0");
+      A.firstDetID  = (int) fid;
+      A.firstPos    = a.Num("firstPos_mm");
+      Require(A.firstPos != 0, a, "firstPos_mm", "must not be 0 (its sign says upstream < 0 or downstream > 0)");
+      A.pos         = a.NumList("relPos_mm");
+      Require(!A.pos.empty(), a, "relPos_mm", "needs at least one position");
+      for( size_t k = 1; k < A.pos.size(); k++ ) Require(A.pos[k] > A.pos[k-1], a, "relPos_mm", "must be increasing");
+      long long row = a.Int("rowDet");
+      Require(row >= 1, a, "rowDet", "must be >= 1");
+      A.rowDet      = (int) row;
+      A.detPerpDist = a.Num("distanceFromAxis_mm");
+      A.detWidth    = a.Num("width_mm");
+      A.detLength   = a.Num("length_mm");
+      A.blocker     = a.Num("blockerLength_mm", 0);
+      A.detFaceOut  = a.OneOf("facing", {"out", "in"}) == "out";
+      A.eSigma      = a.Num("eSigma_MeV", 0);
+      A.zSigma      = a.Num("zSigma_mm", 0);
+      Require(A.detPerpDist > 0, a, "distanceFromAxis_mm", "must be > 0");
+      Require(A.detWidth > 0,    a, "width_mm", "must be > 0");
+      Require(A.detLength > 0,   a, "length_mm", "must be > 0");
+      Require(A.blocker >= 0,    a, "blockerLength_mm", "must be >= 0");
+      Require(A.eSigma >= 0,     a, "eSigma_MeV", "must be >= 0");
+      Require(A.zSigma >= 0,     a, "zSigma_mm", "must be >= 0");
+      a.Done();
+
+      detGeo.array.push_back(A);
+      detGeo.aux.push_back(shared);   /// HELIOS still reads one aux per array; all are the same detector
+    }
+    d.Done();
+    detGeo.Finalize();
+
+    /// detector-ID ranges are hardware: they must not overlap, enabled or not
+    for( size_t i = 0; i < detGeo.array.size(); i++ ){
+      for( size_t k = i + 1; k < detGeo.array.size(); k++ ){
+        const Array & a = detGeo.array[i]; const Array & b = detGeo.array[k];
+        int a0 = a.firstDetID, a1 = a.firstDetID + a.numDet, b0 = b.firstDetID, b1 = b.firstDetID + b.numDet;
+        if( a0 < b1 && b0 < a1 ){
+          d.Fail("detector IDs of \"" + a.name + "\" [" + std::to_string(a0) + ".." + std::to_string(a1 - 1) + "] and \"" + b.name +
+                 "\" [" + std::to_string(b0) + ".." + std::to_string(b1 - 1) + "] overlap (check firstDetID, rowDet, relPos_mm)");
+        }
+      }
+    }
+  }
+
+  //================================================ reactions
+  {
+    const jsonc::json & list = top.Array("reactions");
+    if( list.empty() ) top.FailKey("reactions", "needs at least one reaction");
+
+    int nNumberWeight = 0, nDWBAWeight = 0;
+    std::set<std::string> seenNames;
+
+    for( size_t i = 0; i < list.size(); i++ ){
+      Obj r(list[i], "reactions[" + std::to_string(i) + "]", source);
+      Recoil rec;
+      ExcitedEnergies ex;
+
+      rec.light  = LookUp(r.Str("light"), r, "light");
+      rec.lightA = rec.light.A; rec.lightZ = rec.light.Z;
+      rec.heavyA = R.beamA + R.targetA - rec.lightA;
+      rec.heavyZ = R.beamZ + R.targetZ - rec.lightZ;
+      Isotope heavy = LookUpAZ(rec.heavyA, rec.heavyZ, r, "the heavy recoil, beam + target - light,");
+      rec.name   = R.beam.Name + "(" + R.target.Name + "," + rec.light.Name + ")" + heavy.Name;
+
+      rec.enabled = r.Bool("enabled", true);
+      rec.side    = r.OneOf("side", {"both", "upstream", "downstream"}, "both");
+
+      if( r.Has("weight") && r.Raw("weight").is_string() ){
+        if( r.Str("weight") != "DWBA" ) r.FailKey("weight", "must be a number or \"DWBA\"");
+        rec.weightFromDWBA = true;
+        rec.weight = 0;
+      }else{
+        rec.weight = r.Num("weight", 1.0);
+        Require(rec.weight > 0, r, "weight", "must be > 0 (use \"enabled\": false to switch a reaction off)");
+      }
+
+      if( r.Has("stopping") ){
+        Obj s = r.Sub("stopping");
+        rec.lightStoppingPowerFile = s.Str("light", "");
+        rec.heavyStoppingPowerFile = s.Str("heavy", "");
+        s.Done();
+      }else{
+        r.Known("stopping");
+      }
+
+      if( r.Has("decay") ){
+        Obj dc = r.Sub("decay");
+        rec.isDecay = dc.Bool("enabled", false);
+        long long dA = dc.Int("A"), dZ = dc.Int("Z");
+        Require(dA > 0 && dZ >= 0 && dZ <= dA, dc, "A", "A/Z of the decay nucleus are not valid");
+        rec.decayA = (unsigned short) dA; rec.decayZ = (unsigned short) dZ;
+        if( rec.isDecay ) LookUpAZ(rec.decayA, rec.decayZ, dc, "the decay nucleus");
+        dc.Done();
+      }else{
+        r.Known("decay");
+      }
+
+      /// levels: rows [Ex, xsec, SF, sigma]
+      static const jsonc::json noLevels = jsonc::json::array();
+      const jsonc::json * lvp = &noLevels;
+      if( r.Has("levels") ) lvp = &r.Array("levels"); else r.Known("levels");
+      const jsonc::json & lv = *lvp;
+      for( size_t k = 0; k < lv.size(); k++ ){
+        const std::string where = "levels[" + std::to_string(k) + "]";
+        if( !lv[k].is_array() || lv[k].size() != 4 ) r.FailKey(where, "must be a row [Ex, xsec, SF, sigma]");
+        double v[4];
+        for( int m = 0; m < 4; m++ ){
+          if( !lv[k][m].is_number() ) r.FailKey(where, "all four entries [Ex, xsec, SF, sigma] must be numbers");
+          v[m] = lv[k][m].get<double>();
+          if( v[m] < 0 ) r.FailKey(where, "entries must be >= 0");
+        }
+        ex.Add(v[0], v[1], v[2], v[3]);
+      }
+
+      /// iaea: used by `solaris config fetch-iaea` (Python) to add rows; checked here, not used
+      if( r.Has("iaea") ){
+        Obj ia = r.Sub("iaea");
+        ia.OneOf("filter", {"+", "-", "known", "+all", "-all", "all"});
+        Require(ia.Num("maxEx") > 0, ia, "maxEx", "must be > 0");
+        Require(ia.Num("sigma", 0) >= 0, ia, "sigma", "must be >= 0");
+        ia.Done();
+      }else{
+        r.Known("iaea");
+      }
+
+      if( rec.enabled && ex.ExList.empty() ){
+        r.Fail(rec.name + " has no levels (add rows to \"levels\", or fill them from IAEA with `solaris config fetch-iaea`)");
+      }
+      r.Done();
+
+      if( rec.enabled ){
+        /// the same physics listed twice would double its yield silently
+        std::string key = rec.name + (rec.isDecay ? " decay " + std::to_string(rec.decayA) + "," + std::to_string(rec.decayZ) : "");
+        if( !seenNames.insert(key).second ) r.Fail(rec.name + " is listed twice (switch one off with \"enabled\": false)");
+
+        /// the reaction's side must have an enabled array
+        bool found = false;
+        for( const auto & A : detGeo.array ){
+          if( !A.enable ) continue;
+          if( rec.side == "both" || (rec.side == "upstream" && A.firstPos < 0) || (rec.side == "downstream" && A.firstPos > 0) ) found = true;
+        }
+        if( !found ) r.FailKey("side", "\"" + rec.side + "\": no enabled array on that side for " + rec.name);
+
+        if( rec.weightFromDWBA ) nDWBAWeight++; else nNumberWeight++;
+      }
+
+      R.recoil.push_back(rec);
+      R.exList.push_back(ex);
+    }
+
+    if( nDWBAWeight > 0 && nNumberWeight > 0 ){
+      top.FailKey("reactions", "\"weight\": either all enabled reactions use \"DWBA\" or none (a number and a cross-section are not comparable)");
+    }
+  }
+
+  //================================================ simulation
+  {
+    Obj s = top.Sub("simulation");
+    long long n = s.Int("events");
+    Require(n > 0 && n <= 2000000000LL, s, "events", "must be between 1 and 2e9");
+    R.numEvents = (int) n;
+    R.isRedo    = s.Bool("redoUntilHit", false);
+    R.seed      = s.Int("seed", 0);
+    Require(R.seed >= 0, s, "seed", "must be >= 0 (0 = a new seed every run)");
+    s.Done();
+  }
+
+  top.Done();
+}
+
+inline void Config::Print() const {
+  printf("===================================== %s\n", source.c_str());
+  printf(" field   : B = %.3f T, bore = %.1f mm\n", detGeo.Bfield, detGeo.bore);
+  printf(" beam    : %s, Ex = %.3f MeV, %.3f +- %.3f MeV/u, theta %.2f +- %.2f mrad, spot (%.2f +- %.2f, %.2f +- %.2f) mm\n",
+         reaction.beam.Name.c_str(), reaction.beamEx, reaction.beamEnergy, reaction.beamEnergySigma,
+         reaction.beamTheta, reaction.beamThetaSigma, reaction.beamX, reaction.beamXSigma, reaction.beamY, reaction.beamYSigma);
+  printf(" target  : %s, %.4g g/cm3 x %.4g cm, scattering %s\n", reaction.target.Name.c_str(),
+         reaction.targetDensity, reaction.targetThickness, reaction.isTargetScattering ? "on" : "off");
+  for( const auto & A : detGeo.array ){
+    printf(" array   : %-12s %-8s %s, detID %3d-%3d, %d x %d, z %8.2f .. %8.2f mm\n", A.name.c_str(), A.enable ? "enabled" : "off",
+           A.firstPos < 0 ? "upstream  " : "downstream", A.firstDetID, A.firstDetID + A.numDet - 1, A.rowDet, A.colDet, A.zMin, A.zMax);
+  }
+  if( !detGeo.aux.empty() ){
+    const Auxillary & x = detGeo.aux[0];
+    printf(" recoil  : z = %.1f mm, r = %.1f - %.1f mm%s\n", x.detPos, x.innerRadius, x.outerRadius, x.isCoincident ? ", coincidence required" : "");
+  }
+  for( size_t i = 0; i < reaction.recoil.size(); i++ ){
+    const Recoil & r = reaction.recoil[i];
+    std::string weight = r.weightFromDWBA ? "DWBA" : std::to_string(r.weight);
+    std::string decay  = r.isDecay ? ", decay -> A=" + std::to_string(r.decayA) + " Z=" + std::to_string(r.decayZ) : "";
+    printf(" reaction: %-18s %-8s side %-10s weight %s, %zu level(s)%s\n", r.name.c_str(), r.enabled ? "enabled" : "off", r.side.c_str(),
+           weight.c_str(), reaction.exList[i].ExList.size(), decay.c_str());
+  }
+  printf(" simulate: %d events, redo until hit %s, seed %lld\n", reaction.numEvents, reaction.isRedo ? "yes" : "no", reaction.seed);
+}
+
+#endif

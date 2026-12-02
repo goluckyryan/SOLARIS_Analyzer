@@ -26,7 +26,7 @@
 #include <TMacro.h>
 #include <TF1.h>
 #include <TObjArray.h>
-#include "../armory/AnalysisLib.h"
+#include "../cleopatra/AnalysisLib.h"
 
 using namespace std;
 

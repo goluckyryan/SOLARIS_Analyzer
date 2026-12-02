@@ -11,7 +11,17 @@
 #include <TClonesArray.h>
 #include <TF1.h>
 #include <TStopwatch.h>
-#include <TProofOutputFile.h>
+#include <TLeaf.h>
+
+/// PROOF was removed from recent ROOT releases (e.g. 6.40 has no PROOF headers or libraries).
+/// Without it the sort runs serially; parallel mode is refused at run time.
+#if __has_include(<TProofOutputFile.h>)
+  #include <TProofOutputFile.h>
+  #define GENERALSORT_HAS_PROOF 1
+#else
+  #define GENERALSORT_HAS_PROOF 0
+  class TProofOutputFile;
+#endif
 
 //^######################################### Skip list for trace fitting
 //TODO
@@ -60,17 +70,37 @@ public :
 
 // Fixed size dimensions of array or collections stored in the TTree if any.
 
+  /// Input buffer sizes. They MUST match the writer, SOLARIS_DAQ/Aux/EventBuilder.cpp:
+  ///   MAX_MULTI     : the builder's maximum hits per event. Arrays here are filled up to `multi`,
+  ///                   so a smaller size overflows on a big event.
+  ///   MAX_TRACE_LEN : the builder's trace row length. ROOT fills `trace` with the READER's row
+  ///                   stride, so any other value shifts every trace after the first onto the wrong
+  ///                   hit, silently. Init() checks it against the file and disables traces if not.
+  ///   MAX_TRACE_MULTI : rows allocated here for traces (the builder's 50000 x 5000 would be 1 GB).
+  ///                   An event with more hits keeps its energies; only its traces are skipped.
+  static const int MAX_MULTI       = 50000;
+  static const int MAX_TRACE_LEN   = 5000;
+  static const int MAX_TRACE_MULTI = 256;
+
   // Declaration of leaf types
   ULong64_t       evID;
   UInt_t          multi;
-  UShort_t        bd[100];   //[multi]
-  UShort_t        ch[100];   //[multi]
-  UShort_t        e[100];   //[multi]
-  ULong64_t       e_t[100];   //[multi]
-  UShort_t        lowFlag[100]; //[multi]
-  UShort_t        highFlag[100]; //[multi]
-  Int_t           tl[100];   //[multi]
-  Int_t           trace[100][2500];   //[multi]
+  UShort_t        bd[MAX_MULTI];   //[multi]
+  UShort_t        ch[MAX_MULTI];   //[multi]
+  UShort_t        e[MAX_MULTI];   //[multi]
+  ULong64_t       e_t[MAX_MULTI];   //[multi]
+  UShort_t        lowFlag[MAX_MULTI]; //[multi]
+  UShort_t        highFlag[MAX_MULTI]; //[multi]
+  Int_t           tl[MAX_MULTI];   //[multi]
+  Int_t           trace[MAX_TRACE_MULTI][MAX_TRACE_LEN];   //[multi]
+
+  /// bookkeeping of what had to be skipped, printed at the end
+  Long64_t nEventTooBig;     /// multi > MAX_MULTI: event not written
+  Long64_t nTraceSkipped;    /// multi > MAX_TRACE_MULTI: event written without traces
+  Long64_t nHitBadBdCh;      /// board/channel outside the mapping
+  Long64_t nHitBadDetID;     /// detID with no detector type, or slot >= detNum of its type
+  int  Slot(int detID, int & detType); /// -1 if detID has no valid array slot
+  void PrintSkipSummary();
 
   // List of branches
   TBranch        *b_evID;   //!
@@ -108,6 +138,10 @@ public :
     teT = nullptr;
     teR = nullptr;
 
+    nEventTooBig = 0;
+    nTraceSkipped = 0;
+    nHitBadBdCh = 0;
+    nHitBadDetID = 0;
   }
   virtual ~GeneralSort() { }
   virtual Int_t   Version() const { return 2; }
@@ -172,8 +206,10 @@ void GeneralSort::SetUpTree(){
   printf("%s\n", __func__);
 
   if( isParallel){
+#if GENERALSORT_HAS_PROOF
     proofFile = new TProofOutputFile(saveFileName, "M");
     saveFile = proofFile->OpenFile("RECREATE");
+#endif
   }else{
     saveFile = new TFile(saveFileName,"RECREATE");
   }
@@ -249,6 +285,12 @@ void GeneralSort::DecodeOption(){
     traceMethod = ((TObjString*) tokens->At(0))->String().Atoi();
     saveFileName = ((TObjString*) tokens->At(1))->String();
     isParallel = ((TObjString*) tokens->At(2))->String().Atoi();
+#if !GENERALSORT_HAS_PROOF
+    if( isParallel ){
+      printf("\033[1;31m !!! this ROOT has no PROOF: running serially\033[m\n");
+      isParallel = false;
+    }
+#endif
   }else{
     traceMethod = -1;
     saveFileName = "temp.root";
@@ -285,8 +327,17 @@ void GeneralSort::Init(TTree *tree){
   }else{
     printf(" ++++++++ Found Trace.\n");
     isTraceExist = true;
-    fChain->SetBranchAddress("traceLen", tl, &b_tl);
-    fChain->SetBranchAddress("trace", trace, &b_trace);
+
+    /// The on-disk row length of trace[multi][N] must equal MAX_TRACE_LEN (see the class comment).
+    TLeaf * traceLeaf = fChain->GetLeaf("trace");
+    int fileTraceLen = traceLeaf ? traceLeaf->GetLenStatic() : -1;
+    if( fileTraceLen != MAX_TRACE_LEN ){
+      printf("\033[1;31m !!! trace row length in file = %d, GeneralSort expects %d. Traces DISABLED for this run.\033[m\n", fileTraceLen, MAX_TRACE_LEN);
+      isTraceExist = false;
+    }else{
+      fChain->SetBranchAddress("traceLen", tl, &b_tl);
+      fChain->SetBranchAddress("trace", trace, &b_trace);
+    }
   }
 
   NumEntries = fChain->GetEntries();
@@ -306,6 +357,26 @@ void GeneralSort::Init(TTree *tree){
 
 Bool_t GeneralSort::Notify(){
   return kTRUE;
+}
+
+/// The detector's index in its type's array, or -1 when there is none. eE[detType] has
+/// detNum[detType] entries, but the index is detID - (start of the type's ID block); the two
+/// agree only while each type is numbered contiguously from its block start, so check it.
+int GeneralSort::Slot(int detID, int & detType){
+  detType = mapping::FindDetTypeIndex(detID);
+  if( detType < 0 ) return -1;
+  int slot = detID - (detType == 0 ? 0 : mapping::detMaxID[detType-1]);
+  if( slot < 0 || slot >= mapping::detNum[detType] ) return -1;
+  return slot;
+}
+
+void GeneralSort::PrintSkipSummary(){
+  if( nEventTooBig + nTraceSkipped + nHitBadBdCh + nHitBadDetID == 0 ) return;
+  printf("\033[1;31m ===== skipped while sorting:\033[m\n");
+  if( nEventTooBig  ) printf("   events with multi > %d (not written)        : %lld\n", MAX_MULTI, nEventTooBig);
+  if( nTraceSkipped ) printf("   events with multi > %d (written, no traces)   : %lld\n", MAX_TRACE_MULTI, nTraceSkipped);
+  if( nHitBadBdCh   ) printf("   hits with board/channel outside the mapping : %lld\n", nHitBadBdCh);
+  if( nHitBadDetID  ) printf("   hits whose detID has no array slot          : %lld\n", nHitBadDetID);
 }
 
 void GeneralSort::PrintTraceMethod(){

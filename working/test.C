@@ -1,5 +1,5 @@
-#include "../armory/ClassDetGeo.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/ClassDetGeo.h"
+#include "../cleopatra/ClassReactionConfig.h"
 #include "../armory/ClassCorrParas.h"
 #include "../cleopatra/ClassHelios.h"
 #include "../cleopatra/ClassTransfer.h"

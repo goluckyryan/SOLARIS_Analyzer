@@ -1,0 +1,15 @@
+# Python packages for SOLARIS_Analysis, installed into .venv/ by ./initialSetup
+#   (by hand: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt)
+#
+# The solaris core (help, config check, config fetch-iaea, sim, dwba) needs none of these; it uses
+# the Python standard library only. Lower bounds, not pins, so current versions install on macOS
+# and Linux alike.
+
+# --- run time
+pycatima>=1.98        # stopping power, range, straggling (CATIMA, GSI): `solaris stopping`
+
+# --- tests
+numpy>=1.20           # tests/compare_sim.py
+uproot>=5.0           # tests/compare_sim.py reads transfer.root without ROOT
+
+# --- GUI: PyQt6 and matplotlib are added when SolSim (greatPlan.md S6) lands

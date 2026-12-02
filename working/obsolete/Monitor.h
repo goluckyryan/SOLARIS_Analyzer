@@ -12,9 +12,9 @@
 #include <TCutG.h>
 
 #include "Mapping.h"
-#include "../armory/AnalysisLib.h"
-#include "../armory/ClassDetGeo.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/AnalysisLib.h"
+#include "../cleopatra/ClassDetGeo.h"
+#include "../cleopatra/ClassReactionConfig.h"
 #include "../armory/ClassCorrParas.h"
 #include "../cleopatra/ClassTransfer.h"
 

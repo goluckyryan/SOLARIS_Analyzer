@@ -17,8 +17,8 @@
 #include "../cleopatra/InFileCreator.h"
 #include "../cleopatra/ExtractXSec.h"
 #include "../cleopatra/PlotTGraphTObjArray.h"
-#include "../armory/AutoFit.C"
-#include "../armory/AnalysisLib.h"
+#include "../cleopatra/AutoFit.C"
+#include "../cleopatra/AnalysisLib.h"
 #include "../cleopatra/SimChecker.C"
 
 #include <iostream>
@@ -87,7 +87,7 @@ MyMainFrame::MyMainFrame(const TGWindow *p,UInt_t w,UInt_t h) {
    TGVerticalFrame *hframe2 = new TGVerticalFrame(fMain,600,1000 );
    hframe->AddFrame(hframe2,new TGLayoutHints( kLHintsExpandX | kLHintsExpandY, 2,2,2,2));
 
-   fileName = "../working/detectorGeo.txt";
+   fileName = "../working/config.jsonc";
    
    TGHorizontalFrame *hframe00 = new TGHorizontalFrame(hframe2,600,600 );
    hframe2->AddFrame(hframe00, new TGLayoutHints(kLHintsCenterX | kLHintsExpandX , 2,2,2,2));
@@ -130,19 +130,12 @@ MyMainFrame::MyMainFrame(const TGWindow *p,UInt_t w,UInt_t h) {
       TGGroupFrame * simFrame = new TGGroupFrame(hframe1, "Kinematics Simulation", kVerticalFrame);
       hframe1->AddFrame(simFrame, new  TGLayoutHints(kLHintsCenterX, 5,5,3,4));
 
-      TGTextButton *openDet = new TGTextButton(simFrame, "detector Geo.");
+      TGTextButton *openDet = new TGTextButton(simFrame, "config.jsonc");
       openDet->SetWidth(150);
       openDet->SetHeight(20);
       openDet->ChangeOptions( openDet->GetOptions() | kFixedSize );
       openDet->Connect("Clicked()","MyMainFrame",this, "OpenFile(=0)");
       simFrame->AddFrame(openDet,new  TGLayoutHints(kLHintsRight, 5,5,3,4));
-      
-      TGTextButton *openRec = new TGTextButton(simFrame, "reaction Config");
-      openRec->SetWidth(150);
-      openRec->SetHeight(20);
-      openRec->ChangeOptions( openRec->GetOptions() | kFixedSize );
-      openRec->Connect("Clicked()","MyMainFrame",this, "OpenFile(=1)");
-      simFrame->AddFrame(openRec,new  TGLayoutHints(kLHintsRight, 5,5,3,4));
 
       withDWBA = new TGCheckButton(simFrame, "Sim with DWBA");
       withDWBA->SetWidth(140);
@@ -354,15 +347,14 @@ void MyMainFrame::OpenFile(int ID){
   
   TString oldFileName = fileName;
 
-  if ( ID == 0 ) fileName = "../working/detectorGeo.txt";
+  if ( ID == 0 ) fileName = "../working/config.jsonc";
 
-  if ( ID == 1 ) fileName = "../working/reactionConfig.txt";
   if ( ID == 3 ) fileName = "../working/DWBA";
   if ( ID == 5 ) fileName = "../working/DWBA.in";
   if ( ID == 6 ) fileName = "../working/DWBA.out";
   if ( ID == 7 ) fileName = "../working/DWBA.Xsec.txt";    
 
-  if ( ID == 4 ) fileName = "../working/SimCheckerConfig.txt";
+  if ( ID == 4 ) fileName = "../working/simChecker.jsonc";
   if ( ID == 8 ) fileName = isoFileName;
   
   //test if file exist
@@ -466,27 +458,17 @@ void MyMainFrame::Command(int ID) {
   
   if( ID == 1 ){
 
-    string       basicConfig = "reactionConfig.txt";
-    string  heliosDetGeoFile = "detectorGeo.txt";
+    string        configFile = "config.jsonc";
     TString      ptolemyRoot = ""; // when no file, use isotropic distribution of thetaCM
     TString     saveFileName = "transfer.root";
-    
-    if( withDWBA->GetState() ) {
-       ptolemyRoot = "DWBA.root";
-    }
 
-    basicConfig = "reactionConfig.txt";
-    heliosDetGeoFile = "detectorGeo.txt";
-    ptolemyRoot = ""; // when no file, use isotropic distribution of thetaCM
-    saveFileName = "transfer.root";
-    
     if( withDWBA->GetState() ) {
       ptolemyRoot = "DWBA.root";
     }
 
     statusLabel->SetText("Running simulation.......");
     
-    Transfer( basicConfig, heliosDetGeoFile, ptolemyRoot, saveFileName);
+    Transfer( configFile, ptolemyRoot, saveFileName);
     
     statusLabel->SetText("Plotting simulation.......");
 

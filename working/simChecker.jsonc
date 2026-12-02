@@ -1,0 +1,32 @@
+// ============================================================================================
+//  SimChecker plot settings (working/simChecker.jsonc) — how the simulation output is shown.
+//  One canvas per reaction. Read by cleopatra/SimChecker.C (and by SimTransfer at the end).
+//
+//  Plot names:
+//    pEZ            e vs z                     pRecoilXY       recoil detector x-y
+//    pThetaCM       thetaCM per level          pExCal          reconstructed Ex
+//    pArrayXY       array x-y                  pInfo           reaction, field, gate
+//    pElum1XY       elum-1 x-y                 pRecoilXY1/2    extra recoil plane x-y
+//    pTDiffZ        t(array) - t(recoil) vs z  pRecoilRThetaCM recoil r vs thetaCM
+//    pRecoilRZ      recoil r vs z              pEElum1R        elum-1 energy vs r
+//    pRecoilRTR     recoil r vs recoil energy  pThetaCM_Z      thetaCM vs z
+//    pElum1RThetaCM elum-1 r vs thetaCM        pBeamXY         reaction vertex (beam spot)
+//    pExCalBudget   Ex resolution budget       pEmpty          nothing
+// ============================================================================================
+{
+  "type": "simChecker",
+
+  "canvas": [                                // rows of pads, left to right
+    [ "pEZ",      "pExCal",    "pArrayXY", "pTDiffZ"    ],
+    [ "pThetaCM", "pRecoilXY", "pInfo",    "pThetaCM_Z" ],
+  ],
+
+  "gate": "hit == 1 && loop <= 1 && thetaCM > 10",   // TTree cut applied to every pad
+  // other gates that have been useful:
+  //   "hit == 1 && loop <= 1 && thetaCM > 10 && detRowID == 0"
+  //   "hit == 1 && loop <= 1"
+  //   "15 < rhoElum1 && rhoElum1 < 50 && rhoElum2 > 60"
+
+  "elumMax_mm": 60,                          // axis range of the elum plots
+  "thetaCMMax_deg": 50,                      // axis range of the thetaCM plots
+}

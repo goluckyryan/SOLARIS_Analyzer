@@ -46,7 +46,7 @@ sudo cmake --build . --target install -j <number_of_threads>
 
 # Analysis & Simulation
 
-The armory/AnalysisLib.h constains many small but handy functions.
+The cleopatra/AnalysisLib.h constains many small but handy functions.
 
 All class headers are started with Class*.h
 

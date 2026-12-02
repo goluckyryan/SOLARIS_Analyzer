@@ -13,9 +13,9 @@
 #include <vector>
 #include <fstream>
 
-#include "../armory/AnalysisLib.h"
-#include "../armory/ClassDetGeo.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/AnalysisLib.h"
+#include "../cleopatra/ClassDetGeo.h"
+#include "../cleopatra/ClassReactionConfig.h"
 
 //=======================================================
 //#######################################################
@@ -78,11 +78,13 @@ public:
 
   HELIOS();
   HELIOS(std::string detGeoFile, unsigned short ID);
+  HELIOS(const DetGeo & geo, unsigned short ID);
   ~HELIOS();
   
   void SetCoincidentWithRecoil(bool TorF){ this->isCoincidentWithRecoil = TorF;}
   bool GetCoincidentWithRecoil(){return this->isCoincidentWithRecoil;}
   bool SetDetectorGeometry(std::string filename, unsigned short ID);
+  bool SetDetectorGeometry(const DetGeo & geo, unsigned short ID);   /// e.g. Config::detGeo
   void SetBeamPosition(double x, double y) { xOff = x; yOff = y;}
   
   void OverrideMagneticField(double BField);
@@ -181,6 +183,11 @@ HELIOS::HELIOS(std::string detGeoFile, unsigned short ID){
   SetDetectorGeometry(detGeoFile, ID);
 }
 
+HELIOS::HELIOS(const DetGeo & geo, unsigned short ID){
+  Clear();
+  SetDetectorGeometry(geo, ID);
+}
+
 HELIOS::~HELIOS(){
   
 }
@@ -246,6 +253,20 @@ bool HELIOS::SetDetectorGeometry(std::string filename, unsigned short ID){
   }
   
   return isDetReady;  
+}
+
+bool HELIOS::SetDetectorGeometry(const DetGeo & geo, unsigned short ID){
+  if( ID >= geo.array.size() ){
+    printf("detector geometry has %zu arrays, asked for %u.\n", geo.array.size(), ID);
+    isDetReady = false;
+    return false;
+  }
+  detGeo = geo;
+  array = detGeo.array[ID];
+  aux = detGeo.aux[ID];
+  isCoincidentWithRecoil = detGeo.aux[ID].isCoincident;
+  isDetReady = true;
+  return true;
 }
 
 void HELIOS::PrintGeometry() const{
@@ -488,7 +509,7 @@ int HELIOS::CalArrayHit(TLorentzVector Pb, bool debug){
          dMin = dd;
          orbitb.effLoop = zPossible[i]/orbitb.z0;
          orbitb.loop = TMath::Ceil(orbitb.effLoop);
-         orbitb.detRowID = (12+dID[i])%4;
+         orbitb.detRowID = ((dID[i] % array.rowDet) + array.rowDet) % array.rowDet;  /// was (12+dID)%4: right only for rowDet = 4
          orbitb.t = orbitb.t0 * orbitb.effLoop;
          
          double phiD = TMath::TwoPi()/array.rowDet * dID[i] ;

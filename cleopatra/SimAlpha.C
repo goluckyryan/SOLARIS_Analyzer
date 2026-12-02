@@ -1,4 +1,5 @@
 #include "../cleopatra/ClassHelios.h"
+#include "../cleopatra/ClassConfig.h"
 #include "TROOT.h"
 #include "TBenchmark.h"
 #include "TLorentzVector.h"
@@ -18,11 +19,20 @@
 
 const double ma = 3727.3792; // alpha mass
 
-void alpha( int numEvent = 100000){
+void alpha( int numEvent = 100000, std::string configFile = "config.jsonc", std::string arrayName = ""){
 
   //================================================= User Setting
-  std::string heliosDetGeoFile = "detectorGeo.txt";
-  int geoID = 0;
+  /// the array to simulate: arrayName in config.jsonc, or the first enabled array when empty
+  Config cfg;
+  try{ cfg = Config::LoadFile(configFile); }
+  catch( const jsonc::Error & e ){ printf("\e[31m !!!!!! %s\e[0m\n", e.what()); return; }
+  int geoID = -1;
+  for( size_t i = 0; i < cfg.detGeo.array.size(); i++ ){
+    const Array & a = cfg.detGeo.array[i];
+    if( arrayName.empty() ? a.enable : a.name == arrayName ){ geoID = i; break; }
+  }
+  if( geoID < 0 ){ printf("\e[31m !!!!!! no array \"%s\" in %s\e[0m\n", arrayName.empty() ? "(enabled)" : arrayName.c_str(), configFile.c_str()); return; }
+  printf("----- array \"%s\" from %s\n", cfg.detGeo.array[geoID].name.c_str(), configFile.c_str());
  
   //std::vector<double> energy = {3.18, 5.16, 5.49, 5.81};
   std::vector<double> energy = {5.34, 5.42, 5.68, 6.05, 6.23, 6.77, 8.78}; //228Th
@@ -65,7 +75,7 @@ void alpha( int numEvent = 100000){
   // helios.SetCoincidentWithRecoil(isCoincidentWithRecoil);
   // printf("========== energy resol.: %f MeV\n", eSigma);
   // printf("=========== pos-Z resol.: %f mm \n", zSigma);
-  helios.SetDetectorGeometry(heliosDetGeoFile, geoID);
+  helios.SetDetectorGeometry(cfg.detGeo, geoID);
   helios.PrintGeometry();
   
   //====================== build tree

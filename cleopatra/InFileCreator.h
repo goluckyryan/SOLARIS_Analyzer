@@ -28,7 +28,7 @@
 #include <vector>
 #include "../cleopatra/ClassIsotope.h" // for geting Z
 #include "potentials.h"
-#include "../armory/AnalysisLib.h"
+#include "../cleopatra/AnalysisLib.h"
 
 using namespace std;
 

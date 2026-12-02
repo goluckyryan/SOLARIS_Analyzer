@@ -2,8 +2,7 @@
  * 
  *  This is FindThetaCM.h, To calculate the thetaCM convrage for each detector
  *  
- *  This required two inout files: basicReactionConfig.txt
- *                                 detectorGeo.txt
+ *  Input: config.jsonc (one reaction and one array from it)
  * 
  *-------------------------------------------------------
  *  created by Ryan (Tsz Leung) Tang, Nov-18, 2018
@@ -18,22 +17,43 @@
 #include "TGraph.h"
 #include "../cleopatra/ClassHelios.h"
 #include "../cleopatra/ClassTransfer.h"
+#include "../cleopatra/ClassConfig.h"
 
-void FindThetaCM(double Ex, int nDivision=1, double XRATION = 0.95, 
-            std::string reactionConfigFileName="reactionConfig.txt",  
-            std::string detGeoFileName = "detectorGeo.txt", unsigned short ID = 0){
-
+/// reactionID : index in "reactions" of config.jsonc (0 = the first)
+/// arrayName  : an array of "detectors.arrays"; empty = the first enabled array on the reaction's side
+void FindThetaCM(double Ex, int nDivision=1, double XRATION = 0.95,
+            std::string configFile = "config.jsonc", unsigned short reactionID = 0, std::string arrayName = ""){
 
   ///========================================================= load files
+  Config cfg;
+  try{ cfg = Config::LoadFile(configFile); }
+  catch( const jsonc::Error & e ){ printf("\e[31m !!!!!! %s\e[0m\n", e.what()); return; }
 
-  TransferReaction reaction(reactionConfigFileName, ID);
+  if( reactionID >= cfg.reaction.recoil.size() ){
+    printf("\e[31m !!!!!! %s has %zu reactions, asked for reaction %u\e[0m\n", configFile.c_str(), cfg.reaction.recoil.size(), reactionID);
+    return;
+  }
+  const std::string side = cfg.reaction.recoil[reactionID].side;
+  int arrayID = -1;
+  for( size_t i = 0; i < cfg.detGeo.array.size(); i++ ){
+    const Array & a = cfg.detGeo.array[i];
+    bool onSide = side == "both" || (side == "upstream" && a.firstPos < 0) || (side == "downstream" && a.firstPos > 0);
+    if( arrayName.empty() ? (a.enable && onSide) : a.name == arrayName ){ arrayID = i; break; }
+  }
+  if( arrayID < 0 ){
+    printf("\e[31m !!!!!! no array \"%s\" in %s\e[0m\n", arrayName.empty() ? ("enabled, " + side).c_str() : arrayName.c_str(), configFile.c_str());
+    return;
+  }
+  printf("----- reaction %s, array \"%s\"\n", cfg.reaction.recoil[reactionID].name.c_str(), cfg.detGeo.array[arrayID].name.c_str());
+
+  TransferReaction reaction(cfg.reaction, reactionID);
   reaction.SetExB(Ex);  
   reaction.CalReactionConstant();
   reaction.PrintReaction(false);
   ReactionConfig reConfig = reaction.GetRectionConfig();
   Recoil recoil = reaction.GetRecoil();
 
-  HELIOS helios(detGeoFileName, ID);
+  HELIOS helios(cfg.detGeo, arrayID);
   helios.PrintGeometry();
   DetGeo detGeo = helios.GetDetectorGeometry();
   Array array = helios.GetArrayGeometry();

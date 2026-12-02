@@ -4,7 +4,7 @@
 #include "TVector3.h"
 
 #include "../cleopatra/ClassIsotope.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/ClassReactionConfig.h"
 
 //=======================================================
 //#######################################################

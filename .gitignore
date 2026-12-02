@@ -14,9 +14,13 @@ root_data
 *.in
 *.out
 *.txt
+!requirements.txt
 *.csv
 *.dat
-!cleopatra/mass*.txt
+
+
+tests/
+working/iaea/
 
 cleopatra/ExtractXSec
 cleopatra/ExtractXSecFromText
@@ -35,3 +39,9 @@ EventBuilder
 
 __pycache__
 *.DS_Store
+
+# Python environment made by ./initialSetup
+.venv/
+
+# Ignore all mass*.txt files in cleopatra except for those in the cleopatra directory itself
+!cleopatra/mass*.txt

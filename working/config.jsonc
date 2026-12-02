@@ -1,0 +1,145 @@
+// ============================================================================================
+//  SOLARIS experiment config  (working/config.jsonc)
+//
+//  One file = one experiment: the magnet, the beam, the target, the detectors that are installed
+//  (fixed for the experiment), and the reactions measured with them (any number, all at once).
+//
+//  JSONC = JSON + comments (// and /* */) + trailing commas are allowed.
+//  Units are in the key names (_mm, _T, _MeVu, ...). An unknown or misspelled key is an error,
+//  so a typo can never be silently ignored. Order of entries in a list never matters.
+//  Check a file with any program that reads it, e.g. SimTransfer; errors name the key.
+// ============================================================================================
+{
+  "type": "config",                          // always "config" for this file
+
+  //------------------------------------------------------------------ magnet
+  "field": {
+    "B_T": -3.00,                            // field in tesla; the sign is the field direction
+    "bore_mm": 462.5                        // bore diameter
+  },
+
+  //------------------------------------------------------------------ beam
+  "beam": {
+    "isotope": "32Si",                       // mass table name, e.g. "32Si", "d", "p", "3He", "a"
+    "Ex_MeV": 0.0,                           // excitation energy of the beam
+    "E_MeVu": 8.8,       "E_sigma_MeVu": 0.0,      // energy per nucleon and its spread (1 sigma)
+    "theta_mrad": 0.0,   "theta_sigma_mrad": 0.0,  // beam angle and its spread (emittance)
+    "x_mm": 0.0,         "x_sigma_mm": 0.0,        // beam spot: centre and width (1 sigma) in x
+    "y_mm": 0.0,         "y_sigma_mm": 0.0        //            centre and width (1 sigma) in y
+  },
+
+  //------------------------------------------------------------------ target
+  "target": {
+    "isotope": "d",
+    "density_gcm3": 0.913,
+    "thickness_cm": 2.2e-4,
+    "scattering": false,                     // energy loss / straggling in the target (simulation)
+    "beamStopping": "../SRIM/20F_in_CD2.txt"// SRIM table for the beam in the target
+  },
+
+  //------------------------------------------------------------------ detectors (installed)
+  "detectors": {
+
+    "arrays": [                              // one entry per array; "enabled": false = not installed now
+      {
+        "name": "upstream",                  // any name, unique
+        "enabled": true,
+        "firstDetID": 0,                     // Mapping.h detIDs of this array: firstDetID ..
+                                             //   firstDetID + rowDet * (number of relPos_mm) - 1
+        "firstPos_mm": -121,                 // position of the array edge nearest the target;
+                                             //   < 0 = upstream, > 0 = downstream
+        "relPos_mm": [0.0, 58.6, 117.9, 176.8, 235.8, 294.0],  // detector positions along the axis,
+                                             //   relative to firstPos_mm, increasing
+        "rowDet": 4,                         // detectors around the axis at each position
+        "distanceFromAxis_mm": 11.5,
+        "width_mm": 10.0,
+        "length_mm": 50,
+        "blockerLength_mm": 0,
+        "facing": "out",                     // "out" or "in"
+        "eSigma_MeV": 0.03,                  // energy resolution (simulation)
+        "zSigma_mm": 1.0                    // position resolution along z (simulation)
+      },
+      {
+        "name": "downstream",
+        "enabled": false,
+        "firstDetID": 24,
+        "firstPos_mm": 500,
+        "relPos_mm": [0.0, 58.6, 117.9, 176.8, 235.8, 290.0],
+        "rowDet": 6,
+        "distanceFromAxis_mm": 11.5,
+        "width_mm": 10.0,
+        "length_mm": 50,
+        "blockerLength_mm": 0,
+        "facing": "out",
+        "eSigma_MeV": 0.03,
+        "zSigma_mm": 1.0
+      }
+    ],
+
+    "recoil": {                              // the recoil detector (one, shared by all arrays)
+      "pos_mm": 1000,
+      "innerR_mm": 10.0,
+      "outerR_mm": 40.2,
+      "requireCoincidence": false           // simulation: count an array hit only with a recoil hit
+    },
+
+    "extraRecoil": {                         // extra recoil planes (simulation: tree branches only)
+      "enabled": false,
+      "pos_mm": [1000, 1300]                 // up to 2 planes, z in mm
+    },
+    "elum": {                                // luminosity detector
+      "enabled": false,                      //TODO geometry per type not implemented yet: must stay false
+      "type": "stub"                         // "stub" or "S1"
+    }
+  },
+
+  //------------------------------------------------------------------ reactions
+  //  Every reaction is measured with all the detectors above. The heavy recoil is computed:
+  //  heavy = beam + target - light. The recoil cut that selects a reaction in real data is set in
+  //  Monitor.C, not here.
+  "reactions": [
+    {
+      "light": "p",                          // the light particle
+      "enabled": true,
+      "side": "both",                        // "both" | "upstream" | "downstream": where it may be detected
+      "weight": 1.0,                         // how often it is generated relative to the other
+                                             //   reactions: a number, or "DWBA" (integrated DWBA
+                                             //   cross-section; then every reaction must use "DWBA")
+      "stopping": {                          // SRIM tables, used when target "scattering" is on
+        "light": "../SRIM/3H_in_CD2.txt",
+        "heavy": "../SRIM/19F_in_CD2.txt"
+      },
+      "decay": { "enabled": false, "A": 32, "Z": 14 },   // decay of the heavy recoil to (A, Z)
+      "levels": [                            // states of the heavy recoil, one row each:
+        //  Ex[MeV]  xsec   SF    sigma[MeV]
+        [ 0.000,    1.0,   1.0,  0.01 ]
+      ],
+      "iaea": {                              // optional: `solaris config fetch-iaea` writes the matching
+                                             //   IAEA levels into "levels" (rows tagged // IAEA)
+        "filter": "+",                       //   "+", "-", "known", "+all", "-all", "all"
+        "maxEx": 10,                         //   up to this Ex [MeV]
+        "sigma": 0.01                       //   sigma given to the added rows
+      }
+    },
+    {
+      "light": "3He",
+      "enabled": false,
+      "side": "downstream",
+      "weight": 1.0,
+      "stopping": { "light": "../SRIM/3H_in_CD2.txt", "heavy": "../SRIM/19F_in_CD2.txt" },
+      "decay": { "enabled": false, "A": 32, "Z": 14 },
+      "levels": [
+        [ 0.000, 1.0, 1.0, 0.01 ],
+        [ 1.000, 1.0, 1.0, 0.01 ],
+        [ 2.000, 1.0, 1.0, 0.01 ]
+      ]
+    }
+  ],
+
+  //------------------------------------------------------------------ simulation
+  "simulation": {
+    "events": 1000000,
+    "redoUntilHit": false,                   // regenerate each event until it hits an array
+    "seed": 0                               // 0 = a new random seed every run; > 0 = reproducible
+  }
+}

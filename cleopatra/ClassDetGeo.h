@@ -15,6 +15,8 @@
 
 struct Array{
 
+  std::string name = "";  /// config.jsonc: the array's name, e.g. "upstream"
+  int firstDetID = -1;    /// config.jsonc: Mapping.h detIDs firstDetID .. firstDetID + numDet - 1
   bool enable;
 
   double detPerpDist;    /// distance from axis
@@ -125,6 +127,15 @@ public:
   std::vector<Auxillary> aux;
 
   void Print( int printArray = 0) ; // 0 = no print, -1 = print all, 1 = print only enabled
+  void Finalize();                   // derived quantities after array[] / aux[] are filled
+
+  /// config.jsonc: the array whose detID range [firstDetID, firstDetID + numDet) holds detID, or -1
+  short GetArrayIDByDetID(int detID) const {
+    for( size_t i = 0; i < array.size(); i++ ){
+      if( array[i].firstDetID >= 0 && array[i].firstDetID <= detID && detID < array[i].firstDetID + array[i].numDet ) return i;
+    }
+    return -1;
+  }
 
   short GetArrayID(int id){
     int detCount = 0;
@@ -223,11 +234,21 @@ inline bool DetGeo::LoadDetectorGeo(TMacro * macro, bool verbose){
     detLine ++;
   }
 
+  Finalize();
+
+  if( verbose ) Print(false); 
+
+  return true;
+
+}
+
+/// absolute detector positions, the z-range of the enabled arrays, and numGeo
+inline void DetGeo::Finalize(){
   zMin =  99999;
   zMax = -99999;
   numGeo = 0;
 
-  for( int i = 0; i < detFlag; i ++ ){
+  for( size_t i = 0; i < array.size(); i ++ ){
     array[i].DeduceAbsolutePos();
     if (array[i].enable ) {
       numGeo ++;
@@ -237,11 +258,6 @@ inline bool DetGeo::LoadDetectorGeo(TMacro * macro, bool verbose){
       if( zmin < zMin ) zMin = zmin;
     }
   }
-
-  if( verbose ) Print(false); 
-
-  return true;
-
 }
 
 inline void DetGeo::Print(int printArray){

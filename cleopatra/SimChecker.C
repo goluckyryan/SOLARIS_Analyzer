@@ -18,18 +18,17 @@
 #include <TObjArray.h>
 #include <fstream>
 #include <TCutG.h>
-#include "../armory/AnalysisLib.h"
-#include "../armory/ClassDetGeo.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/AnalysisLib.h"
+#include "../cleopatra/ClassConfig.h"
 #include "../cleopatra/ClassIsotope.h"
 #include "../cleopatra/ClassTransfer.h"
 #include "../cleopatra/ClassSimPlotter.h"
 #include <vector>
 
-plotID StringToPlotID(TString str);
+plotID StringToPlotID(TString str, bool * ok = nullptr);
 
 void SimChecker(TString filename = "transfer.root",
-                TString configFile = "../working/SimCheckerConfig.txt",
+                TString configFile = "../working/simChecker.jsonc",
                 Int_t padSize = 500,
                 bool outputCanvas = false){
 
@@ -46,13 +45,20 @@ void SimChecker(TString filename = "transfer.root",
 
   printf(">>>>> %d reactions found.\n", numReact);
 
+  /// each line: "<index in config.jsonc reactions> | <LaTeX name>"; the tree's rID is that index
   std::vector<std::string> reactionList(numReact);
+  std::vector<int> reactionIndex(numReact);
   for( int i = 0; i < numReact; i++ ){
     std::string haha = ListOfReactions->GetListOfLines()->At(i)->GetName();
     std::vector<std::string> kaka = AnalysisLib::SplitStr(haha, "|");
+    reactionIndex[i] = atoi(kaka[0].c_str());
     reactionList[i]= kaka[1];
   }
-  
+  auto PositionOf = [&](int configIndex){
+    for( int i = 0; i < numReact; i++ ) if( reactionIndex[i] == configIndex ) return i;
+    return -1;
+  };
+
   std::vector<ExcitedEnergies> reactEx(numReact); //2-D array [i][j] = i-reaction, j-Ex
   TMacro * AllExList = (TMacro *) file->FindObjectAny("AllExList");
 
@@ -66,7 +72,8 @@ void SimChecker(TString filename = "transfer.root",
     std::string dudu = AllExList->GetListOfLines()->At(i)->GetName();
     std::vector<std::string> dada = AnalysisLib::SplitStr(dudu, " ");
     
-    short rID = atoi(kaka[1].c_str());
+    short rID = PositionOf(atoi(kaka[1].c_str()));
+    if( rID < 0 ) continue;
     reactEx[rID].Add(atof(dada[0].c_str()), 
                      atof(dada[1].c_str()), 
                      atof(dada[2].c_str()),
@@ -78,10 +85,26 @@ void SimChecker(TString filename = "transfer.root",
     reactEx[i].Print();
   }
 
-  //*================== detGeoID
-  TMacro * detGeotxt = (TMacro *) file->FindObjectAny("detGeo");
-  DetGeo detGeo(detGeotxt);
+  //*================== the config that made this file
+  Config cfg;
+  try{
+    cfg = Config::LoadMacro((TMacro *) file->FindObjectAny("config"), std::string(filename.Data()) + ":config");
+  }catch( const jsonc::Error & e ){
+    printf("\e[31m !!!!!! %s\e[0m\n", e.what());
+    return;
+  }
+  DetGeo detGeo = cfg.detGeo;
   detGeo.Print(true);
+
+  /// the arrays each reaction can reach: enabled and on its "side" (as in SimTransfer)
+  std::vector<std::vector<int>> reactArrays(numReact);
+  for( int i = 0; i < numReact; i++ ){
+    const std::string & side = cfg.reaction.recoil[reactionIndex[i]].side;
+    for( size_t a = 0; a < detGeo.array.size(); a++ ){
+      const Array & arr = detGeo.array[a];
+      if( arr.enable && (side == "both" || (side == "upstream" && arr.firstPos < 0) || (side == "downstream" && arr.firstPos > 0)) ) reactArrays[i].push_back(a);
+    }
+  }
 
   //*================== Get EZ-curve
   TObjArray * ezList = (TObjArray *) file->FindObjectAny("EZCurve");
@@ -96,8 +119,13 @@ void SimChecker(TString filename = "transfer.root",
   
   int count = 0;
   for( int i = 0; i < numReact; i++ ){
-    zRange[i][0] = detGeo.array[i].zMin-50;
-    zRange[i][1] = detGeo.array[i].zMax+50;
+    /// z-range over all the arrays the reaction can reach
+    zRange[i][0] =  1e9;
+    zRange[i][1] = -1e9;
+    for( int a : reactArrays[i] ){
+      zRange[i][0] = TMath::Min(zRange[i][0], detGeo.array[a].zMin - 50);
+      zRange[i][1] = TMath::Max(zRange[i][1], detGeo.array[a].zMax + 50);
+    }
 
     eMax[i] = -1;
     for( size_t j = 0; j < reactEx[i].ExList.size() ; j ++){
@@ -115,63 +143,44 @@ void SimChecker(TString filename = "transfer.root",
   //   printf(" %d | eMax : %.2f, zRange : %.2f, %.2f \n", i, eMax[i], zRange[i][0], zRange[i][1]);
   // }
 
-  // //^################################################
-  TMacro * config = new TMacro(configFile);
-  int numLine = config->GetListOfLines()->GetSize();
-
+  //^################################################ plot settings: simChecker.jsonc
   TString gate;
   std::vector<plotID> padPlotID;
-
   float elumMax = 60;
-  float thetaCMMax = 60; //TODO add thetaCM curves in transfer, so that it can be determinated automatically
-
+  float thetaCMMax = 60;
   int rowCount = 0;
   int colCount = 0;
+  try{
+    jsonc::json root = jsonc::ParseFile(configFile.Data());
+    configcheck::Obj top(root, "", configFile.Data());
+    if( top.Str("type") != "simChecker" ) top.FailKey("type", "is \"" + top.Str("type") + "\", SimChecker needs a \"simChecker\" file");
 
-  bool startCanvasConfig = false;
-  bool startGateConfig = false;
-  bool startExtra = false;
-  for( int i = 0; i < numLine ; i++){
-    std::string haha = config->GetListOfLines()->At(i)->GetName();
-    std::vector<std::string> dudu = AnalysisLib::SplitStr(haha, ",");
-    TString lala = haha;
-    lala.Remove(3);
-    if( (lala == "   " || lala == "// " || lala == "//=") && dudu.size() == 0) continue;
-    if( lala == "//#" ) break;
-    if( lala == "//*" ) {
-      startCanvasConfig = true;
-      // rowCount ++;
-      continue;
+    const jsonc::json & canvas = top.Array("canvas");
+    if( canvas.empty() ) top.FailKey("canvas", "needs at least one row");
+    for( size_t r = 0; r < canvas.size(); r++ ){
+      if( !canvas[r].is_array() || canvas[r].empty() ) top.FailKey("canvas[" + std::to_string(r) + "]", "must be a non-empty row [ \"pEZ\", ... ]");
+      if( (int) canvas[r].size() > colCount ) colCount = canvas[r].size();
     }
-    if( lala == "//^" ) {
-      startCanvasConfig = false;
-      startGateConfig = true;
-      continue;
-    }
-    if( lala == "//@" ) {
-      startGateConfig = false;
-      startExtra = true;
-    }
-
-    if( startCanvasConfig ){
-      rowCount ++;
-      // printf("|%s|\n", haha.c_str());
-      if( dudu.size() > colCount ) colCount = dudu.size();
-
-      for( size_t k = 0; k < dudu.size() ; k++){
-        padPlotID.push_back(StringToPlotID(dudu[k]));
+    rowCount = canvas.size();
+    for( size_t r = 0; r < canvas.size(); r++ ){
+      for( int c = 0; c < colCount; c++ ){
+        if( c >= (int) canvas[r].size() ){ padPlotID.push_back(plotID::pEmpty); continue; }  /// short rows are padded
+        const jsonc::json & name = canvas[r][c];
+        std::string where = "canvas[" + std::to_string(r) + "][" + std::to_string(c) + "]";
+        if( !name.is_string() ) top.FailKey(where, "must be a plot name string");
+        bool ok = true;
+        plotID id = StringToPlotID(name.get<std::string>().c_str(), &ok);
+        if( !ok ) top.FailKey(where, "\"" + name.get<std::string>() + "\" is not a plot name (see the list at the top of the file)");
+        padPlotID.push_back(id);
       }
     }
-
-    if( startGateConfig ){
-      gate = haha;
-    }
-
-    if( startExtra ){
-      if( dudu[0] == "elum_Max" ) elumMax = atof(dudu[2].c_str());
-      if( dudu[0] == "thetaCM_Max" ) thetaCMMax = atof(dudu[2].c_str());
-    }
-
+    gate       = top.Str("gate", "hit == 1").c_str();
+    elumMax    = top.Num("elumMax_mm", 60);
+    thetaCMMax = top.Num("thetaCMMax_deg", 60);
+    top.Done();
+  }catch( const jsonc::Error & e ){
+    printf("\e[31m !!!!!! %s\e[0m\n", e.what());
+    return;
   }
 
   gStyle->SetOptStat("");
@@ -201,7 +210,7 @@ void SimChecker(TString filename = "transfer.root",
   Plotter ** plotter = new Plotter*[numReact];
   
   for( int i = 0; i < numReact; i++){
-    plotter[i] = new Plotter(tree, i, reactionList[i], detGeo, reactEx[i], gate, padPlotID);
+    plotter[i] = new Plotter(tree, reactionIndex[i], reactionList[i], detGeo, reactArrays[i], reactEx[i], gate, padPlotID);
     plotter[i]->SetRanges(zRange[i][0], zRange[i][1], eMax[i], elumMax, thetaCMMax);
     plotter[i]->SetCanvas(colCount, rowCount, 500, padPlotID);
     plotter[i]->Plot();
@@ -213,8 +222,9 @@ void SimChecker(TString filename = "transfer.root",
 }
 
 
-plotID StringToPlotID(TString str){
-   
+plotID StringToPlotID(TString str, bool * ok){
+  if( ok ) *ok = true;
+
   if( str == "pEZ")              return plotID::pEZ;              /// 0
   if( str == "pRecoilXY")        return plotID::pRecoilXY;        /// 1
   if( str == "pThetaCM" )        return plotID::pThetaCM;         /// 2
@@ -231,7 +241,10 @@ plotID StringToPlotID(TString str){
   if( str == "pRecoilRTR" )      return plotID::pRecoilRTR;       /// 13
   if( str == "pThetaCM_Z" )      return plotID::pThetaCM_Z;       /// 14
   if( str == "pElum1RThetaCM" )  return plotID::pElum1RThetaCM;   /// 15
-  if( str == "pEmpty" )          return plotID::pEmpty ;          /// 16
-  
+  if( str == "pBeamXY" )         return plotID::pBeamXY;          /// 16
+  if( str == "pExCalBudget" )    return plotID::pExCalBudget;     /// 17
+  if( str == "pEmpty" )          return plotID::pEmpty ;          /// 18
+
+  if( ok ) *ok = false;
   return plotID::pEmpty;
 }

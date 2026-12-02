@@ -10,8 +10,8 @@
 #include <TLegend.h>
 #include <TLine.h>
 #include <TLatex.h>
-#include "../armory/ClassDetGeo.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/ClassDetGeo.h"
+#include "../cleopatra/ClassReactionConfig.h"
 #include "../cleopatra/ClassIsotope.h"
 
 enum plotID { pEZ,               /// 0
@@ -30,11 +30,13 @@ enum plotID { pEZ,               /// 0
               pElum1XY,          /// 13
               pEElum1R,          /// 14
               pElum1RThetaCM,    /// 15
-              pEmpty };          /// 16
+              pBeamXY,           /// 16 reaction vertex (beam spot)
+              pExCalBudget,      /// 17 Ex resolution budget: ExCal(_E,_XY,_EXY) - Ex
+              pEmpty };          /// 18
 
 class Plotter{
 public:
-  Plotter(TTree * tree, short reactionID, std::string reactionName, DetGeo detGeo, ExcitedEnergies exList, TString gate, std::vector<plotID> padPlotID);
+  Plotter(TTree * tree, short reactionID, std::string reactionName, DetGeo detGeo, std::vector<int> arrays, ExcitedEnergies exList, TString gate, std::vector<plotID> padPlotID);
   ~Plotter();
 
   void SetRanges(double zMin, double zMax, double eMax, double elumMax, double thetaCM_Max){
@@ -65,6 +67,9 @@ private:
 
   TTree * tree;
   DetGeo detGeo;
+  std::vector<int> arrays;   /// indices in detGeo.array that this reaction can reach
+  double maxPerpDist;        /// largest detector distance among them, for the array x-y range
+  std::string arrayNames;    /// e.g. "upstream @ -121 mm, downstream @ 500 mm"
   std::string reactionName;
   short rID;
   ExcitedEnergies exList;
@@ -105,7 +110,7 @@ private:
 
 }; 
 
-Plotter::Plotter(TTree * tree, short reactionID, std::string reactionName, DetGeo detGeo, ExcitedEnergies exList, TString gate, std::vector<plotID> padPlotID){
+Plotter::Plotter(TTree * tree, short reactionID, std::string reactionName, DetGeo detGeo, std::vector<int> arrays, ExcitedEnergies exList, TString gate, std::vector<plotID> padPlotID){
   this->tree = tree;
   this->rID = reactionID;
   this->reactionName = reactionName;
@@ -113,9 +118,17 @@ Plotter::Plotter(TTree * tree, short reactionID, std::string reactionName, DetGe
   numEx = this->exList.ExList.size();
 
   this->detGeo = detGeo;
+  this->arrays = arrays;
+  maxPerpDist = 0;
+  arrayNames = "";
+  for( int a : arrays ){
+    maxPerpDist = TMath::Max(maxPerpDist, detGeo.array[a].detPerpDist);
+    arrayNames += (arrayNames.empty() ? "" : ", ") + detGeo.array[a].name + Form(" @ %.0f mm", detGeo.array[a].firstPos);
+  }
 
-  this->recoilOut = detGeo.aux[rID].outerRadius;
-  this->recoilIn = detGeo.aux[rID].innerRadius;
+  /// the recoil detector and the extra planes are one shared set (aux[] holds the same in every entry)
+  this->recoilOut = detGeo.aux[0].outerRadius;
+  this->recoilIn = detGeo.aux[0].innerRadius;
 
   this->gate = gate;
   this->gateTrue = gate + Form(" && rID == %d", rID);
@@ -188,7 +201,7 @@ inline void Plotter::Plot(){
     //&======================================= 0 
     if( pID == pEZ){
       hez = new TH2F(Form("hez%d",rID), //need unqie name in root.
-                     Form("e-z [gated] @ %5.0f mm; z [mm]; e [MeV]", detGeo.array[rID].firstPos), 
+                     Form("e-z [gated] %s; z [mm]; e [MeV]", arrayNames.c_str()), 
                      400, zRange[0], zRange[1], 
                      400, 0, eMax);
 
@@ -198,7 +211,7 @@ inline void Plotter::Plot(){
     //&======================================= 1
     if( pID == pRecoilXY  ){
       heavyXY = new TH2F(Form("heavyXY%d",rID), 
-                           Form("RecoilXY [gated] @ %4.0f mm; X [mm]; Y [mm]", detGeo.aux[rID].detPos ), 
+                           Form("RecoilXY [gated] @ %4.0f mm; X [mm]; Y [mm]", detGeo.aux[0].detPos ), 
                            400, -recoilOut, recoilOut, 
                            400, -recoilOut, recoilOut);
       tree->Draw(Form("yRecoil:xRecoil>>heavyXY%d", rID), gateTrue, "colz");
@@ -297,8 +310,8 @@ inline void Plotter::Plot(){
 
       hArrayXY = new TH2F(Form("hArrayXY%d", rID), 
                               "Array-XY [gated]; X [mm]; Y [mm]", 
-                              400, -detGeo.array[rID].detPerpDist*1.5, detGeo.array[rID].detPerpDist*1.5, 
-                              400, -detGeo.array[rID].detPerpDist*1.5, detGeo.array[rID].detPerpDist*1.5);
+                              400, -maxPerpDist*1.5, maxPerpDist*1.5, 
+                              400, -maxPerpDist*1.5, maxPerpDist*1.5);
       tree->Draw(Form("yArray:xArray>>hArrayXY%d", rID), gateTrue, "colz");
     }
 
@@ -335,7 +348,7 @@ inline void Plotter::Plot(){
     //&======================================= 6
     if( pID == pElum1XY ){
       hElum1XY = new TH2F(Form("hElum1XY%d", rID), 
-                                Form("Elum-1 XY [gated] @ %.0f mm ; X [mm]; Y [mm]", detGeo.aux[rID].elumPos1),  
+                                Form("Elum-1 XY [gated] @ %.0f mm ; X [mm]; Y [mm]", detGeo.aux[0].elumPos1),  
                                 400, -elumMax, elumMax, 
                                 400, -elumMax, elumMax);
       tree->Draw(Form("yElum1:xElum1>>hElum1XY%d", rID), gateTrue, "colz");
@@ -351,19 +364,19 @@ inline void Plotter::Plot(){
     //&======================================= 7
     if( pID == pRecoilXY1       ){
       TH2F * hRecoilXY1 = new TH2F(Form("hRecoilXY1-%d", rID), 
-                                   Form("RecoilXY-1 [gated] @ %4.0f mm; X [mm]; Y [mm]", detGeo.aux[rID].detPos1 ), 
-                                   400, -detGeo.aux[rID].outerRadius, detGeo.aux[rID].outerRadius, 
-                                   400, -detGeo.aux[rID].outerRadius, detGeo.aux[rID].outerRadius);
+                                   Form("RecoilXY-1 [gated] @ %4.0f mm; X [mm]; Y [mm]", detGeo.aux[0].detPos1 ), 
+                                   400, -detGeo.aux[0].outerRadius, detGeo.aux[0].outerRadius, 
+                                   400, -detGeo.aux[0].outerRadius, detGeo.aux[0].outerRadius);
       tree->Draw(Form("yRecoil1:xRecoil1>>hRecoilXY1-%d", rID), gateTrue, "colz");
     }
 
     //&======================================= 8
     if( pID == pRecoilXY2       ){
-      hRecoilXY2 = new TH2F(Form("hRecoilXY2=%d", rID),
-                                   Form("RecoilXY-2 [gated] @ %4.0f mm; X [mm]; Y [mm]", detGeo.aux[rID].detPos2 ), 
-                                  400, -detGeo.aux[rID].outerRadius, detGeo.aux[rID].outerRadius, 
-                                  400, -detGeo.aux[rID].outerRadius, detGeo.aux[rID].outerRadius);
-      tree->Draw(Form("yRecoil2:xRecoil2>>hRecoilXY2-%d", rID), gate, "colz");
+      hRecoilXY2 = new TH2F(Form("hRecoilXY2-%d", rID),
+                                   Form("RecoilXY-2 [gated] @ %4.0f mm; X [mm]; Y [mm]", detGeo.aux[0].detPos2 ), 
+                                  400, -detGeo.aux[0].outerRadius, detGeo.aux[0].outerRadius, 
+                                  400, -detGeo.aux[0].outerRadius, detGeo.aux[0].outerRadius);
+      tree->Draw(Form("yRecoil2:xRecoil2>>hRecoilXY2-%d", rID), gateTrue, "colz");
     }
 
     //&======================================= 9
@@ -381,7 +394,7 @@ inline void Plotter::Plot(){
       hRecoilRThetaCM = new TH2F(Form("hRecoilRThetaCM%d", rID), 
                                  "RecoilR - thetaCM [gated]; thetaCM [deg]; RecoilR [mm]", 
                                  400, 0, 60, 
-                                 400, 0, detGeo.aux[rID].outerRadius);
+                                 400, 0, detGeo.aux[0].outerRadius);
       tree->Draw(Form("rhoRecoil:thetaCM>>hRecoilRThetaCM%d", rID), gateTrue, "colz");
     }
 
@@ -390,7 +403,7 @@ inline void Plotter::Plot(){
       hRecoilRZ = new TH2F(Form("hRecoilRZ%d", rID), 
                            "RecoilR - Z [gated]; z [mm]; RecoilR [mm]",  
                            400, zRange[0], zRange[1], 
-                           400,0, detGeo.aux[rID].outerRadius);
+                           400,0, detGeo.aux[0].outerRadius);
       tree->Draw(Form("rhoRecoil:z>>hRecoilRZ%d", rID), gateTrue, "colz");
     }
 
@@ -409,7 +422,7 @@ inline void Plotter::Plot(){
       hRecoilRTR = new TH2F(Form("hRecoilRTR%d", rID), 
                             "RecoilR - recoilE [gated]; recoil Energy [MeV]; RecoilR [mm]", 
                             500, recoilERange[0], recoilERange[1], 
-                            500, 0, detGeo.aux[rID].outerRadius);
+                            500, 0, detGeo.aux[0].outerRadius);
       tree->Draw(Form("rhoRecoil:TB>>hRecoilRTR%d", rID), gateTrue, "colz");
     }
 
@@ -478,6 +491,46 @@ inline void Plotter::Plot(){
 
       delete htemp;
 
+    }
+
+    //&======================================= beam spot
+    if( pID == pBeamXY ){
+      if( tree->GetBranch("beamX") == nullptr ){
+        TLatex text; text.SetNDC(); text.SetTextFont(82); text.SetTextSize(0.06);
+        text.DrawLatex(0.05, 0.5, "beam on axis, no spot");
+        text.DrawLatex(0.05, 0.4, "(beam x_mm, y_mm, *_sigma_mm = 0)");
+      }else{
+        TH2F * h = new TH2F(Form("hBeamXY%d", rID), "reaction vertex (beam spot) [gated]; x [mm]; y [mm]", 200, -10, 10, 200, -10, 10);
+        tree->Draw(Form("beamY:beamX>>hBeamXY%d", rID), gateTrue, "colz");
+        h->SetDirectory(0);
+      }
+    }
+
+    //&======================================= Ex resolution budget
+    if( pID == pExCalBudget ){
+      /// residual (reconstructed - true Ex) for each reconstruction that exists in the tree;
+      /// the legend gives its sigma: what each beam effect costs in Ex resolution
+      const char * names[4]  = {"ExCal", "ExCal_E", "ExCal_XY", "ExCal_EXY"};
+      const char * labels[4] = {"nominal (analysis)", "true beam E", "true vertex", "true E + vertex"};
+      const int colors[4] = {kBlack, kBlue, kRed, kGreen+2};
+      TLegend * legend = new TLegend(0.55, 0.65, 0.99, 0.9);
+      double yMax = 0;
+      std::vector<TH1F*> hs;
+      for( int k = 0; k < 4; k++ ){
+        if( tree->GetBranch(names[k]) == nullptr ) continue;
+        TH1F * h = new TH1F(Form("hBudget%d_%d", rID, k), "Ex resolution budget [gated]; Ex_{rec} - Ex [MeV]; count", 200, -0.5, 0.5);
+        tree->Draw(Form("%s - Ex>>hBudget%d_%d", names[k], rID, k), gateTrue, "goff");
+        h->SetLineColor(colors[k]);
+        h->SetDirectory(0);
+        legend->AddEntry(h, Form("%s: #sigma = %.0f keV", labels[k], h->GetStdDev() * 1000), "l");
+        yMax = TMath::Max(yMax, h->GetMaximum());
+        hs.push_back(h);
+      }
+      for( size_t k = 0; k < hs.size(); k++ ){
+        hs[k]->SetMaximum(yMax * 1.2);
+        hs[k]->Draw(k == 0 ? "" : "same");
+      }
+      legend->Draw();
     }
 
   }///===== end of pad loop

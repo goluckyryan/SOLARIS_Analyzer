@@ -687,8 +687,8 @@ void Monitor::Terminate(){
   
   // gROOT->ProcessLine(".L ../armory/Monitor_Util.C"); //TODO some pointer is empty
   // printf("============================================ loaded Monitor_Utils.C\n");
-  //gROOT->ProcessLine(".L ../armory/AutoFit.C");
-  //printf("============================================ loaded armory/AutoFit.C\n");
+  //gROOT->ProcessLine(".L ../cleopatra/AutoFit.C");
+  //printf("============================================ loaded cleopatra/AutoFit.C\n");
   // gROOT->ProcessLine(".L ../armory/RDTCutCreator.C");
   // printf("============================================ loaded armory/RDTCutCreator.C\n");
   // gROOT->ProcessLine(".L ../armory/Check_rdtGate.C");

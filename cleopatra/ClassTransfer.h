@@ -4,8 +4,8 @@
 #include "utility"
 
 #include "ClassIsotope.h"
-#include "../armory/AnalysisLib.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/AnalysisLib.h"
+#include "../cleopatra/ClassReactionConfig.h"
 
 #include "TLorentzVector.h"
 #include "TMath.h"
@@ -75,7 +75,13 @@ public:
 
   double CalkCM(double ExB); //momentum at CM frame
   void CalReactionConstant();
-  std::pair<double, double> CalExThetaCM(double e, double z, double Bfield, double a); 
+  /// Ex and thetaCM from the light particle's e and z (Newton solve of the helix).
+  /// detRowID, rowDet, vertexX, vertexY: the hit detector's azimuthal index, the number of
+  /// detectors around the axis, and the reaction vertex (beam position) in mm. With the defaults
+  /// the vertex is on the axis. Must match HELIOS::CalArrayHit (from digios, commit 8624a37).
+  std::pair<double, double> CalExThetaCM(double e, double z, double Bfield, double a,
+                                         int detRowID = 0, int rowDet = 0,
+                                         double vertexX = 0, double vertexY = 0);
   void Event(double thetaCM_rad, double phiCM_rad);
   
   double GetMomentumbCM()   {return p;}
@@ -292,8 +298,9 @@ void TransferReaction::SetReactionFromReactionConfigClass(ReactionConfig reactCo
 
   SetExA(config.beamEx);
 
-  if( ID > config.recoil.size() ){
+  if( ID >= config.recoil.size() ){
     printf("Reaction Config only has %zu recoil settings. input is %u. Abort.\n", config.recoil.size(), ID);
+    isReady = false;
     return;
   }
 
@@ -317,8 +324,9 @@ void TransferReaction::SetReactionFromFile(std::string configFile, unsigned shor
 
     SetExA(config.beamEx);
 
-    if( ID > config.recoil.size() ){
+    if( ID >= config.recoil.size() ){
       printf("Reaction Config only has %zu recoil settings. input is %u. Abort.\n", config.recoil.size(), ID);
+      isReady = false;
       return;
     }
 
@@ -347,8 +355,9 @@ void TransferReaction::SetReactionFromTMacro(TMacro configMacro, unsigned short 
 
     SetExA(config.beamEx);
 
-    if( ID > config.recoil.size() ){
+    if( ID >= config.recoil.size() ){
       printf("Reaction Config only has %zu recoil settings. input is %u. Abort.\n", config.recoil.size(), ID);
+      isReady = false;
       return;
     }
 
@@ -516,7 +525,9 @@ void TransferReaction::Event(double thetaCM_rad, double phiCM_rad){
    
 }
 
-std::pair<double, double> TransferReaction::CalExThetaCM(double e, double z, double Bfield, double perpDist){
+std::pair<double, double> TransferReaction::CalExThetaCM(double e, double z, double Bfield, double perpDist,
+                                                         int detRowID, int rowDet,
+                                                         double vertexX, double vertexY){
 
   double Ex = TMath::QuietNaN();
   double thetaCM = TMath::QuietNaN();
@@ -526,7 +537,13 @@ std::pair<double, double> TransferReaction::CalExThetaCM(double e, double z, dou
   double y = e + mass;
   double slope = 299.792458 * recoil.lightZ * abs(Bfield) / TMath::TwoPi() * beta / 1000.; // MeV/mm;
   double alpha = slope/beta;
-  double G =  alpha * gamma * beta * perpDist ;
+  /// effective detector distance seen from an off-axis vertex (same as HELIOS::CalArrayHit)
+  double aEff = perpDist;
+  if( rowDet > 0 && (vertexX != 0 || vertexY != 0) ){
+    double phiD = TMath::TwoPi() / rowDet * detRowID;
+    aEff = perpDist - (vertexX * TMath::Cos(phiD) + vertexY * TMath::Sin(phiD));
+  }
+  double G =  alpha * gamma * beta * aEff ;
   double Z = alpha * gamma * beta * z;
   double H = TMath::Sqrt(TMath::Power(gamma * beta,2) * (y*y - mass * mass) ) ;
   double Et = Etot;

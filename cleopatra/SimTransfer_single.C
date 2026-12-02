@@ -13,7 +13,7 @@
 #include <fstream>
 #include <TObjArray.h>
 
-#include "../armory/ClassDetGeo.h"
+#include "../cleopatra/ClassDetGeo.h"
 #include "ClassTargetScattering.h"
 #include "ClassDecay.h"
 #include "ClassTransfer.h"

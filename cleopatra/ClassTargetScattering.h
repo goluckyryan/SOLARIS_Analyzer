@@ -5,7 +5,7 @@
 #include <fstream>
 #include <string>
 
-#include "../armory/AnalysisLib.h"
+#include "../cleopatra/AnalysisLib.h"
 
 //=======================================================
 //#######################################################

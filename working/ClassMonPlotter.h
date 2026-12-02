@@ -1,8 +1,8 @@
 #ifndef ClassMonitorPlotter_H
 #define ClassMonitorPlotter_H
 
-#include "../armory/ClassDetGeo.h"
-#include "../armory/ClassReactionConfig.h"
+#include "../cleopatra/ClassDetGeo.h"
+#include "../cleopatra/ClassReactionConfig.h"
 #include "../cleopatra/ClassTransfer.h"
 #include "../cleopatra/ClassIsotope.h"
 

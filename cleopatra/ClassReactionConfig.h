@@ -16,6 +16,12 @@
 
 struct Recoil {
 
+  std::string name = "";        /// config.jsonc: e.g. "32Si(d,p)33Si", generated from the isotopes
+  bool enabled = true;          /// config.jsonc: "enabled"
+  std::string side = "both";    /// config.jsonc: "both" | "upstream" | "downstream"
+  double weight = 1.0;          /// config.jsonc: relative yield in the simulation
+  bool weightFromDWBA = false;  /// config.jsonc: "weight": "DWBA" -> integrated DWBA cross-section
+
   Isotope light;
   unsigned short lightA, lightZ; 
   unsigned short heavyA, heavyZ; 
@@ -97,6 +103,8 @@ public:
   float beamThetaSigma;     ///beam-emittance_in_mrad
   float beamX;              ///x_offset_of_Beam_in_mm
   float beamY;              ///y_offset_of_Beam_in_mm
+  float beamXSigma = 0;     ///config.jsonc: beam spot width in x, mm
+  float beamYSigma = 0;     ///config.jsonc: beam spot width in y, mm
 
   Isotope target;
   unsigned short targetA, targetZ;     
@@ -110,6 +118,7 @@ public:
 
   int numEvents;            ///number_of_Event_being_generated
   bool isRedo;         ///isReDo
+  long long seed = -1;      ///config.jsonc: random seed (<0 ROOT default, 0 new each run, >0 fixed)
 
   void SetReactionSimple(int beamA, int beamZ,
                          int targetA, int targetZ,
@@ -200,7 +209,7 @@ inline bool ReactionConfig::LoadReactionConfig(TMacro * macro){
         beamA = beam.A;
         beamZ = beam.Z;
       }
-      if( recoilLine == 1 ) beamEx          = atoi(str[0].c_str());
+      if( recoilLine == 1 ) beamEx          = atof(str[0].c_str());
       if( recoilLine == 2 ) beamEnergy      = atof(str[0].c_str());
       if( recoilLine == 3 ) beamEnergySigma = atof(str[0].c_str());
       if( recoilLine == 4 ) beamTheta       = atof(str[0].c_str());
@@ -258,29 +267,29 @@ inline bool ReactionConfig::LoadReactionConfig(TMacro * macro){
 
                 if(str[1] == "+" && dondon[2].find('+') != std::string::npos  ){
                   // printf(" only comfim + states\n");
-                  exList[ID].Add( atoi(dondon[1].c_str())/1000., 1.0, 1.0, atoi(str[3].c_str()));
+                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
                 }
                 if(str[1] == "-" && dondon[2].find('-') != std::string::npos  ){
                   // printf(" only comfim - states\n");
-                  exList[ID].Add( atoi(dondon[1].c_str())/1000., 1.0, 1.0, atoi(str[3].c_str()));
+                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
                 }
                 if( str[1] == "known"  ){
                   // printf(" All comfim state\n");
-                  exList[ID].Add( atoi(dondon[1].c_str())/1000., 1.0, 1.0, atoi(str[3].c_str()));
+                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
                 }
 
               }else{
                 if(str[1] == "+all" && dondon[2].find('+') != std::string::npos  ){
                   // printf(" All state : %s\n", str[1].c_str());
-                  exList[ID].Add( atoi(dondon[1].c_str())/1000., 1.0, 1.0, atoi(str[3].c_str()));
+                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
                 }
                 if(str[1] == "-all" && dondon[2].find('-') != std::string::npos  ){
                   // printf(" All state : %s\n", str[1].c_str());
-                  exList[ID].Add( atoi(dondon[1].c_str())/1000., 1.0, 1.0, atoi(str[3].c_str()));
+                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
                 }
                 if( str[1] == "all" ){
                   // printf(" All state \n");
-                  exList[ID].Add( atoi(dondon[1].c_str())/1000., 1.0, 1.0, atoi(str[3].c_str()));
+                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
                 }
 
               }
@@ -290,7 +299,7 @@ inline bool ReactionConfig::LoadReactionConfig(TMacro * macro){
             exList[ID].Add( 0, 1.0, 1.0, 0.01);
           }
         }else{
-          exList[ID].Add( atoi(str[0].c_str()), atoi(str[1].c_str()), atoi(str[2].c_str()), atoi(str[3].c_str()));
+          exList[ID].Add( atof(str[0].c_str()), atof(str[1].c_str()), atof(str[2].c_str()), atof(str[3].c_str()));
         }
       }
 

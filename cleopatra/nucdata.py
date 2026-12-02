@@ -1,0 +1,218 @@
+"""Nuclear data for the SOLARIS tools: the mass table and IAEA excited levels.
+
+    import nucdata
+    mt = nucdata.MassTable()                      # cleopatra/mass20.txt (AME2020)
+    A, Z = mt.lookup("32Si")                      # same names as cleopatra/ClassIsotope.h; None if unknown
+    mt.name(33, 14)                               # "33Si"   (1H/2H/3H/4He -> "p"/"d"/"t"/"a")
+    levels = nucdata.iaea_levels(33, 14, mt, cache="working/iaea")   # IAEA LiveChart levels, cached
+
+Standard library only. The mass-table rules mirror ClassIsotope.h so the C++ and Python tools agree on
+which isotope names exist. Replaces cleopatra/nuclear_data.py, WebSimHelper/getEx.py and isotopeLib.py
+for the level lookup (greatPlan.md S1).
+"""
+import csv
+import io
+import os
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+__all__ = ["MassTable", "Level", "iaea_levels", "filter_levels", "IAEAError", "cache_dir"]
+
+_HERE = Path(__file__).resolve().parent
+
+
+class MassTable:
+    """AME mass table in the fixed-width format ClassIsotope.h reads.
+
+    Rules kept identical to ClassIsotope.h:
+      - lines 37 .. 3594 (1-based) hold the data; Z in columns [10,15), A in [15,20), symbol in [20,22)
+      - names: "p", "d", "t", "a" mean 1H, 2H, 3H, 4He; "n" is the neutron; otherwise "<A><Symbol>"
+        (the symbol is what follows the last digit, case-sensitive, e.g. "32Si", "3He")
+      - the canonical name of (A, Z) is A + symbol, with 1H/2H/3H/4He written p/d/t/a
+    """
+
+    FIRST_LINE, LAST_LINE = 37, 3594
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else self.find()
+        self.by_az = {}        # (A, Z) -> symbol
+        self.by_asym = {}      # (A, symbol) -> Z
+        with open(self.path, encoding="latin-1") as f:
+            for n, line in enumerate(f, start=1):
+                if n < self.FIRST_LINE:
+                    continue
+                if n > self.LAST_LINE:
+                    break
+                try:
+                    Z = int(line[10:15])
+                    A = int(line[15:20])
+                except ValueError:
+                    continue
+                sym = line[20:22].strip()
+                self.by_az[(A, Z)] = sym
+                self.by_asym[(A, sym)] = Z
+
+    @staticmethod
+    def find():
+        """$SOLARISANADIR/cleopatra/mass20.txt, else next to this file, else ../cleopatra (as ClassConfig.h)."""
+        candidates = []
+        ana = os.environ.get("SOLARISANADIR")
+        if ana:
+            candidates.append(Path(ana) / "cleopatra" / "mass20.txt")
+        candidates.append(_HERE.parent / "cleopatra" / "mass20.txt")
+        candidates.append(Path("../cleopatra/mass20.txt"))
+        for c in candidates:
+            if c.is_file():
+                return c
+        raise FileNotFoundError("cannot find the mass table mass20.txt; tried: " + ", ".join(map(str, candidates)))
+
+    def lookup(self, name):
+        """(A, Z) for an isotope name, or None if the mass table does not have it."""
+        if name == "n":
+            return (1, 0) if (1, 0) in self.by_az else None
+        name = {"p": "1H", "d": "2H", "t": "3H", "a": "4He"}.get(name, name)
+        last_digit = -1
+        for i, ch in enumerate(name):
+            if ch.isdigit():
+                last_digit = i
+        if last_digit < 0:
+            return None
+        try:
+            A = int(name[:last_digit + 1])
+        except ValueError:
+            return None
+        sym = name[last_digit + 1:]
+        Z = self.by_asym.get((A, sym))
+        return None if Z is None else (A, Z)
+
+    def has(self, A, Z):
+        return (A, Z) in self.by_az
+
+    def symbol(self, Z):
+        for (a, z), s in self.by_az.items():
+            if z == Z:
+                return s
+        return None
+
+    def name(self, A, Z):
+        """Canonical name, as TransferReaction prints it: "33Si", "d", "3He", ..."""
+        sym = self.by_az.get((A, Z))
+        if sym is None:
+            return None
+        n = f"{A}{sym}"
+        return {"1H": "p", "2H": "d", "3H": "t", "4He": "a"}.get(n, n)
+
+
+class Level:
+    """One level from IAEA: energy in keV, Jpi as IAEA writes it (e.g. "5/2+", "(3/2)+", "1/2- 3/2-")."""
+
+    def __init__(self, energy_keV, jp, unc_keV=""):
+        self.energy_keV = energy_keV
+        self.jp = jp
+        self.unc_keV = unc_keV
+
+    @property
+    def Ex(self):
+        return self.energy_keV / 1000.0
+
+    @property
+    def firm(self):
+        """A firm (not tentative) assignment: no parentheses (the rule the old C++ parser used)."""
+        return bool(self.jp) and "(" not in self.jp and ")" not in self.jp
+
+    def __repr__(self):
+        return f"Level({self.energy_keV} keV, {self.jp!r})"
+
+
+def filter_levels(levels, flt, maxEx_MeV):
+    """Levels with Ex <= maxEx that pass the filter:
+       "+"     firm positive parity       "+all"  positive parity, firm or tentative
+       "-"     firm negative parity       "-all"  negative parity, firm or tentative
+       "known" any firm assignment        "all"   every level, even without Jpi
+    """
+    out = []
+    for lv in levels:
+        if lv.Ex > maxEx_MeV:
+            continue
+        jp = lv.jp
+        ok = {"+": lv.firm and "+" in jp,
+              "-": lv.firm and "-" in jp,
+              "known": lv.firm,
+              "+all": "+" in jp,
+              "-all": "-" in jp,
+              "all": True}[flt]
+        if ok:
+            out.append(lv)
+    return out
+
+
+class IAEAError(RuntimeError):
+    pass
+
+
+LIVECHART = "https://nds.iaea.org/relnsd/v0/data?fields=levels&nuclides="
+USER_AGENT = "SOLARIS-analysis-tools/1.0"   # generic client name; LiveChart refuses requests without one
+
+
+def cache_dir(config_path=None):
+    """Where IAEA answers are kept: $SOLARIS_IAEA_CACHE if set, else an "iaea" folder next to the config
+    file (working/config.jsonc -> working/iaea, so the cache travels with the experiment branch), else
+    $SOLARISANADIR/working/iaea."""
+    d = os.environ.get("SOLARIS_IAEA_CACHE")
+    if d:
+        return Path(d)
+    if config_path is not None:
+        return Path(config_path).resolve().parent / "iaea"
+    ana = os.environ.get("SOLARISANADIR")
+    return (Path(ana) if ana else _HERE.parent) / "working" / "iaea"
+
+
+def iaea_levels(A, Z, mt, refresh=False, offline=False, timeout=30, cache=None, info=None):
+    """All levels of (A, Z) from IAEA LiveChart, as a list of Level, sorted by energy.
+
+    The cache is read FIRST: <cache>/levels_<A><sym>.csv (cache defaults to cache_dir()). IAEA is only
+    contacted when that file is missing, or with refresh=True; offline=True never touches the network.
+    An http(s)_proxy in the environment is used. If info is a dict, it gets "path" (the cache file) and
+    "fetched" (True if it came from IAEA this time). Levels with an energy shift (energies relative to
+    an unknown level, "X+...") are left out, since their Ex is not known.
+    """
+    sym = mt.symbol(Z)
+    if sym is None:
+        raise IAEAError(f"no element with Z = {Z} in the mass table")
+    nuclide = f"{A}{sym}".lower()
+    path = Path(cache or cache_dir()) / f"levels_{nuclide}.csv"
+    if info is not None:
+        info["path"], info["fetched"] = path, False
+
+    if path.is_file() and not refresh:
+        text = path.read_text(encoding="utf-8")
+    elif offline:
+        raise IAEAError(f"{nuclide}: not in the cache ({path}) and --offline was given")
+    else:
+        req = urllib.request.Request(LIVECHART + nuclide, headers={"User-Agent": USER_AGENT})
+        try:
+            text = urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8")
+        except (urllib.error.URLError, OSError) as e:
+            raise IAEAError(f"{nuclide}: cannot reach IAEA LiveChart ({e}). Behind a proxy, set https_proxy, e.g. "
+                            f"export https_proxy=http://127.0.0.1:7890") from None
+        if not text.strip() or not text.lstrip().startswith("z,"):
+            raise IAEAError(f"{nuclide}: unexpected answer from IAEA LiveChart: {text[:120]!r}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+        if info is not None:
+            info["fetched"] = True
+
+    levels = []
+    for row in csv.DictReader(io.StringIO(text)):
+        if (row.get("energy_shift") or "").strip():
+            continue
+        try:
+            e = float(row["energy"])
+        except (KeyError, ValueError):
+            continue
+        levels.append(Level(e, (row.get("jp") or "").strip(), (row.get("unc_e") or "").strip()))
+    levels.sort(key=lambda lv: lv.energy_keV)
+    return levels
