@@ -192,7 +192,7 @@ def xsec_from_text(txt, echo=_say):
     return root
 
 
-EXTRACT = {"ratio": 1, "xsec": 2, "rutherford": 3}   # ExtractXSec's flag (as SimHelper's "Xsec." / "Ratio to Ruth." / "Rutherford")
+EXTRACT = {"ratio": 1, "xsec": 2, "rutherford": 3}   # ExtractXSec's flag: cross-section / ratio to Rutherford / Rutherford
 # The flag changes only the elastic blocks; transfer blocks are always the cross-section (mb/sr), and SimTransfer
 # uses transfer channels only, so a DWBA.root made with any mode simulates the same.
 

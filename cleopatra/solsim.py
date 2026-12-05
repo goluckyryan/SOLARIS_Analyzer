@@ -779,12 +779,46 @@ class KinematicsTab(QtWidgets.QWidget):
         self.redraw_timer = QtCore.QTimer(self, singleShot=True, interval=300)
         self.redraw_timer.timeout.connect(self.redraw)
 
-        bottom = QtWidgets.QWidget()
-        bl = QtWidgets.QVBoxLayout(bottom)
+        lv_page = QtWidgets.QWidget()
+        bl = QtWidgets.QVBoxLayout(lv_page)
         bl.setContentsMargins(0, 0, 0, 0)
         bl.addLayout(lv)
         bl.addWidget(self.lbl_lv)
         bl.addWidget(self.table, 1)
+
+        # ---- thetaCM per detector (heliosmatics' thetaCM calculator), for the design and the reaction above
+        self.cmb_dex = QtWidgets.QComboBox(editable=True)
+        self.cmb_dex.setToolTip("Ex [MeV]: pick a level of the table or type any value")
+        self.cmb_dex.setMinimumWidth(110)
+        self.cmb_dex.lineEdit().editingFinished.connect(self._fill_dets)
+        self.cmb_dex.activated.connect(lambda _: self._fill_dets())
+        self.sp_thgate = QtWidgets.QDoubleSpinBox(minimum=0, maximum=90, value=10, decimals=1, singleStep=1, suffix="°")
+        self.sp_thgate.setToolTip("thetaCM gate: only thetaCM above this (as the simChecker gate thetaCM > 10)")
+        self.sp_xgate = QtWidgets.QDoubleSpinBox(minimum=1, maximum=100, value=95, decimals=0, singleStep=5, suffix=" %")
+        self.sp_xgate.setToolTip("X gate: the central part of each detector used (cuts (100 - X)/2 % at each end)")
+        for w in (self.sp_thgate, self.sp_xgate):
+            w.valueChanged.connect(lambda _: self._fill_dets())
+        dh = QtWidgets.QHBoxLayout()
+        for w in [QtWidgets.QLabel("Ex"), self.cmb_dex, QtWidgets.QLabel("   θCM gate >"), self.sp_thgate,
+                  QtWidgets.QLabel("   X gate"), self.sp_xgate]:
+            dh.addWidget(w)
+        dh.addStretch(1)
+        self.det_table = QtWidgets.QTableWidget()
+        self.det_table.setHorizontalHeader(RichHeader(Qt.Orientation.Horizontal, self.det_table))
+        self.det_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.lbl_det = QtWidgets.QLabel()
+        det_page = QtWidgets.QWidget()
+        dl = QtWidgets.QVBoxLayout(det_page)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.addLayout(dh)
+        dl.addWidget(self.lbl_det)
+        dl.addWidget(self.det_table, 1)
+        self._det_ctx = None                         # (K, arrays) of the last redraw
+
+        bottom = QtWidgets.QTabWidget()
+        bottom.addTab(lv_page, "Levels")
+        bottom.addTab(det_page, "θCM per detector")
+        self.bottom_tabs = bottom
         vsplit = QtWidgets.QSplitter(Qt.Orientation.Vertical)
         vsplit.addWidget(self.plot)
         vsplit.addWidget(bottom)
@@ -1567,7 +1601,63 @@ class KinematicsTab(QtWidgets.QWidget):
                 self.table.setItem(r, n0 + c, it)
         self.table.resizeColumnsToContents()
         self.table.blockSignals(False)
+        # thetaCM per detector: the Ex list follows the levels, the typed / picked Ex is kept
+        cur = self.cmb_dex.currentText()
+        self.cmb_dex.blockSignals(True)
+        self.cmb_dex.clear()
+        self.cmb_dex.addItems([f"{L[0]:g}" for L in rows])
+        self.cmb_dex.setCurrentText(cur if cur else (f"{rows[0][0]:g}" if rows else "0"))
+        self.cmb_dex.blockSignals(False)
+        self._det_ctx = (K, arrays)
+        self._fill_dets()
         self._update_status()
+
+    DET_COLS = [("array", ""), ("ID", "detector position index"),
+                ("z<sub>1</sub> [mm]", "detector start (gated: the X gate cut off)"),
+                ("z<sub>2</sub> [mm]", "detector end (gated)"),
+                ("θ<sub>1</sub> [deg]", "thetaCM range that hits the gated detector, above the thetaCM gate"),
+                ("θ<sub>2</sub> [deg]", ""), ("θ<sub>avg</sub> [deg]", "(θ1 + θ2) / 2"), ("Δθ [deg]", "|θ2 − θ1|"),
+                ("sin(θ<sub>avg</sub>) Δθ", "solid-angle factor [rad]: dσ/dΩ = N / (2π sin(θ) Δθ · luminosity · eff.)")]
+
+    def _fill_dets(self):
+        """The thetaCM-per-detector table (heliosmatics' thetaCM calculator) for the Ex in the box."""
+        t = self.det_table
+        if self._det_ctx is None:
+            return
+        K, arrays = self._det_ctx
+        try:
+            Ex = float(self.cmb_dex.currentText())
+        except ValueError:
+            self.lbl_det.setText('<span style="color:#ec4647">Ex: not a number</span>')
+            return
+        rows = []
+        if Ex > K.max_Ex():
+            self.lbl_det.setText(f'<span style="color:#ec4647">Ex = {Ex:g} MeV is above the kinematic limit '
+                                 f'({K.max_Ex():.3f} MeV)</span>')
+        else:
+            self.lbl_det.setText("")
+            for A in arrays:
+                for i, d in enumerate(kinematics.detector_thetacm(K, Ex, A, self.sp_xgate.value(), self.sp_thgate.value())):
+                    rows.append((A.name, i) + d)
+        t.clear()
+        t.setColumnCount(len(self.DET_COLS))
+        t.setHorizontalHeaderLabels([h for h, _ in self.DET_COLS])
+        for c, (_, tip) in enumerate(self.DET_COLS):
+            if tip:
+                t.horizontalHeaderItem(c).setToolTip(tip)
+        t.setRowCount(len(rows))
+        for r, (name, i, z1, z2, g1, g2, t1, t2, avg, d, sd) in enumerate(rows):
+            ok = np.isfinite(t1)
+            vals = [name, str(i), f"{z1:.1f} ({g1:.1f})", f"{z2:.1f} ({g2:.1f})"] + \
+                   ([f"{t1:.2f}", f"{t2:.2f}", f"{avg:.2f}", f"{d:.2f}", f"{sd:.3e}"] if ok else ["—"] * 5)
+            for c, v in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(v)
+                if c >= 2:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if not ok and c >= 4:
+                    it.setToolTip("not reached at this Ex above the thetaCM gate")
+                t.setItem(r, c, it)
+        t.resizeColumnsToContents()
 
 
 # ================================================================= Simulate tab
@@ -3898,6 +3988,177 @@ class LevelsTab(QtWidgets.QWidget):
 
 
 # ================================================================= main window
+class BeamYieldTab(QtWidgets.QWidget):
+    """Beam current converter (enA / pnA / pps) and yield / beam-time estimate (as the former WebSimHelper miscCal page)."""
+    PPS_PER_PNA = 6.24150907e9                    # particles per second in 1 pnA
+    NA = 6.02214076e23
+    U_MEV = 931.49410242                          # atomic mass unit [MeV]
+    ME_MEV = 0.51099895
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cfg = None
+
+        def num(value, tip, lo=0.0, hi=1e30):
+            e = QtWidgets.QLineEdit(f"{value:g}")
+            e.setToolTip(tip)
+            v = QtGui.QDoubleValidator(lo, hi, 12, e)
+            v.setNotation(QtGui.QDoubleValidator.Notation.ScientificNotation)
+            e.setValidator(v)
+            e.setMaximumWidth(140)
+            return e
+
+        # ---- beam current
+        self.ed_q = num(10, "charge state of the beam ions", 1, 200)
+        self.ed_att = num(1, "attenuation factor (pps after the attenuator = pps / attenuation)", 1e-12)
+        self.ed_enA = num(10, "electrical current [enA]; Enter converts")
+        self.ed_pnA = num(1, "particle current [pnA] = enA / charge state; Enter converts")
+        self.ed_pps = num(6.2415e9, "particles per second = pnA x 6.2415e9; Enter converts")
+        self.lbl_att = QtWidgets.QLabel()
+        self.ed_enA.editingFinished.connect(lambda: self.convert("enA"))
+        self.ed_pnA.editingFinished.connect(lambda: self.convert("pnA"))
+        self.ed_pps.editingFinished.connect(lambda: self.convert("pps"))
+        self.ed_q.editingFinished.connect(lambda: self.convert("enA"))
+        self.ed_att.editingFinished.connect(lambda: self.convert("enA"))
+        gb = QtWidgets.QGroupBox("Beam current")
+        f = QtWidgets.QFormLayout(gb)
+        f.addRow("charge state", self.ed_q)
+        f.addRow("attenuation", self.ed_att)
+        f.addRow("enA", self.ed_enA)
+        f.addRow("pnA", self.ed_pnA)
+        f.addRow("pps", self.ed_pps)
+        f.addRow("pps after attenuation", self.lbl_att)
+
+        # ---- yield
+        self.ed_xs = num(10, "integrated cross-section of the state [mb] (e.g. the DWBA tab's total xsec)")
+        self.ed_bpps = num(1e5, "beam intensity on target [pps]")
+        b_pps = QtWidgets.QPushButton("← from beam current")
+        b_pps.setToolTip("the attenuated pps of the beam current box")
+        b_pps.clicked.connect(self._pps_from_beam)
+        self.ed_thk = num(100, "target thickness [µg/cm²]")
+        self.ed_mol = num(16.0, "molar mass of the target material [g/mol] (CD2: 16.03)")
+        self.ed_nper = num(2, "target nuclei per molecule (CD2 for (d,p): 2)")
+        self.ed_sf = num(1, "spectroscopic factor (scales the DWBA cross-section)")
+        self.ed_eff = num(100, "detection efficiency [%]: the fraction of the reaction's events that hit the array "
+                               "(Sim Result: pHitID, code 1)", 0, 100)
+        self.ed_cnt = num(100, "counts wanted in the peak")
+        b_cfg = QtWidgets.QPushButton("Target from config")
+        b_cfg.setToolTip("thickness = density x thickness_cm, molar mass of the compound, and the number of target\n"
+                         "isotopes in it, from config.jsonc (Setup tab)")
+        b_cfg.clicked.connect(self.from_config)
+        self.lbl_n = QtWidgets.QLabel()
+        self.lbl_y = QtWidgets.QLabel()
+        self.lbl_err = QtWidgets.QLabel()
+        self.lbl_t = QtWidgets.QLabel()
+        for e in (self.ed_xs, self.ed_bpps, self.ed_thk, self.ed_mol, self.ed_nper, self.ed_sf, self.ed_eff, self.ed_cnt):
+            e.editingFinished.connect(self.compute_yield)
+        gy = QtWidgets.QGroupBox("Yield and beam time")
+        g = QtWidgets.QFormLayout(gy)
+        g.addRow("cross-section [mb]", self.ed_xs)
+        h = QtWidgets.QHBoxLayout()
+        h.addWidget(self.ed_bpps)
+        h.addWidget(b_pps)
+        h.addStretch(1)
+        g.addRow("beam [pps]", h)
+        h2 = QtWidgets.QHBoxLayout()
+        h2.addWidget(self.ed_thk)
+        h2.addWidget(b_cfg)
+        h2.addStretch(1)
+        g.addRow("target thickness [µg/cm²]", h2)
+        g.addRow("molar mass [g/mol]", self.ed_mol)
+        g.addRow("target nuclei / molecule", self.ed_nper)
+        g.addRow("target nuclei [1/cm²]", self.lbl_n)
+        g.addRow("yield [1/s]", self.lbl_y)
+        g.addRow("spectroscopic factor", self.ed_sf)
+        g.addRow("detection efficiency [%]", self.ed_eff)
+        g.addRow("counts wanted", self.ed_cnt)
+        g.addRow("statistical error [%]", self.lbl_err)
+        g.addRow("beam time", self.lbl_t)
+
+        lay = QtWidgets.QHBoxLayout(self)
+        col = QtWidgets.QVBoxLayout()
+        col.addWidget(gb)
+        col.addStretch(1)
+        lay.addLayout(col)
+        col2 = QtWidgets.QVBoxLayout()
+        col2.addWidget(gy)
+        col2.addStretch(1)
+        lay.addLayout(col2)
+        lay.addStretch(1)
+        self.convert("enA")
+        self.compute_yield()
+
+    @staticmethod
+    def _v(e, default=0.0):
+        try:
+            return float(e.text())
+        except ValueError:
+            return default
+
+    def convert(self, src):
+        q = max(self._v(self.ed_q, 1), 1e-12)
+        if src == "enA":
+            pnA = self._v(self.ed_enA) / q
+        elif src == "pnA":
+            pnA = self._v(self.ed_pnA)
+        else:
+            pnA = self._v(self.ed_pps) / self.PPS_PER_PNA
+        pps = pnA * self.PPS_PER_PNA
+        if src != "enA":
+            self.ed_enA.setText(f"{pnA * q:.6g}")
+        if src != "pnA":
+            self.ed_pnA.setText(f"{pnA:.6g}")
+        if src != "pps":
+            self.ed_pps.setText(f"{pps:.4e}")
+        self.att_pps = pps / max(self._v(self.ed_att, 1), 1e-12)
+        self.lbl_att.setText(f"<b>{self.att_pps:.3e}</b>")
+
+    def _pps_from_beam(self):
+        self.ed_bpps.setText(f"{self.att_pps:.4e}")
+        self.compute_yield()
+
+    def yield_values(self):
+        """(target nuclei / cm2, yield / s, statistical error %, beam time s) from the boxes."""
+        n_t = self._v(self.ed_thk) * 1e-6 * self.NA * self._v(self.ed_nper) / max(self._v(self.ed_mol), 1e-12)
+        y = self._v(self.ed_xs) * 1e-27 * self._v(self.ed_bpps) * n_t
+        cnt = self._v(self.ed_cnt)
+        err = 100 / math.sqrt(cnt) if cnt > 0 else float("nan")
+        rate = y * self._v(self.ed_sf) * self._v(self.ed_eff) / 100
+        t = cnt / rate if rate > 0 else float("inf")
+        return n_t, y, err, t
+
+    def compute_yield(self):
+        n_t, y, err, t = self.yield_values()
+        self.lbl_n.setText(f"{n_t:.3e}")
+        self.lbl_y.setText(f"{y:.4g}  ({y * 3600:.4g} / h, {y * 86400:.4g} / day)")
+        self.lbl_err.setText(f"{err:.3g}")
+        if not math.isfinite(t):
+            self.lbl_t.setText('<b style="color:#ec4647">no yield</b>')
+        else:
+            self.lbl_t.setText(f"<b>{t / 86400:.4g} days</b>  ({t / 3600:.4g} h)")
+
+    def set_config(self, cfg):
+        self.cfg = cfg
+
+    def from_config(self):
+        """Target thickness, molar mass and target nuclei per molecule from the config."""
+        c = self.cfg
+        if c is None:
+            QtWidgets.QMessageBox.warning(self, "Beam & yield", "config.jsonc (Setup tab) has errors")
+            return
+        import nucdata
+        mt = nucdata.MassTable()
+        mol = 0.0
+        for name, A, Z, n in c.material:
+            m = mt.mass(A, Z)
+            mol += n * ((m + Z * self.ME_MEV) / self.U_MEV if m is not None else A)   # atomic mass [u]
+        n_t = sum(n for name, A, Z, n in c.material if (A, Z) == (c.targetA, c.targetZ))
+        self.ed_thk.setText(f"{c.density_gcm3 * c.thickness_cm * 1e6:.4g}")
+        self.ed_mol.setText(f"{mol:.4f}")
+        self.ed_nper.setText(f"{n_t:g}")
+        self.compute_yield()
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, config):
         super().__init__()
@@ -3909,10 +4170,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dwba.setup = self.setup
         self.lev = LevelsTab()
         self.lev.setup = self.setup
+        self.beam = BeamYieldTab()
         self.sim = SimulateTab(self.setup, self.dwba)
         self.res = SimResultTab(self.setup, self.sim.checker)
         for w, name in [(self.setup, "Setup"), (self.kin, "Kinematics"), (self.lev, "Levels"), (self.dwba, "DWBA"),
-                        (self.sim, "Simulate"), (self.res, "Sim Result")]:
+                        (self.sim, "Simulate"), (self.res, "Sim Result"), (self.beam, "Beam && Yield")]:
             self.tabs.addTab(w, name)
         self.setCentralWidget(self.tabs)
 
@@ -3933,6 +4195,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _config_changed(self, cfg, raw):
         self.kin.set_config(cfg)
         self.lev.set_config(cfg)
+        self.beam.set_config(cfg)
         self.sim.set_config(cfg, raw)
 
     def _path_changed(self, path):

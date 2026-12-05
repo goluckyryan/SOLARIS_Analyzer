@@ -7,8 +7,8 @@
     levels = nucdata.iaea_levels(33, 14, mt, cache="working/iaea")   # IAEA LiveChart levels, cached
 
 Standard library only. The mass-table rules mirror ClassIsotope.h so the C++ and Python tools agree on
-which isotope names exist. Replaces cleopatra/nuclear_data.py, WebSimHelper/getEx.py and isotopeLib.py
-for the level lookup (greatPlan.md S1).
+which isotope names exist. Replaces cleopatra/nuclear_data.py and the WebSimHelper Python helpers
+(getEx.py, isotopeLib.py; all removed) for the level lookup (greatPlan.md S1).
 """
 import csv
 import io

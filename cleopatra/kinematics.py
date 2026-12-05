@@ -6,14 +6,14 @@
     z, e = kin.ez_curve(Ex=0.0, a=11.5)          # light particle, first-loop hit at distance a from the axis
     z, e = kin.thetacm_line(20.0)                 # all states seen at thetaCM = 20 deg (on-axis limit)
 
-The physics of WebSimHelper/heliosmatics.js and of SimTransfer's EZCurve / EZ_thetaCM, in Python:
+The physics of HELIOSmatics (the former WebSimHelper/heliosmatics.js, removed; see git history) and of SimTransfer's EZCurve / EZ_thetaCM, in Python:
   - two-body kinematics in the CM frame of beam + target (target at rest);
   - the light particle b and the heavy recoil B move on helices in the field B along z;
   - a first-loop hit at distance a from the axis is short of a full turn by 2 asin(a / 2 rho):
         z = z0 (1 - asin(a / (2 rho)) / pi)
 Masses: nucdata.MassTable (the same numbers as ClassIsotope.h). Energies in MeV, lengths in mm,
 angles in degrees in the public functions. Needs numpy.
-Checked against SimTransfer's EZCurve and EZ_thetaCM, and against heliosmatics.js: tests/kinematics.
+Checked against SimTransfer's EZCurve and EZ_thetaCM, and against heliosmatics.js values: tests/kinematics.
 """
 import math
 
@@ -140,9 +140,9 @@ class Kinematics:
         r = 2 * float(H["rho"]) * np.abs(np.sin(math.pi * z / float(H["z0"])))
         return np.where(z * float(H["z0"]) > 0, r, np.nan)
 
-    def thetacm_range(self, Ex, a, z1, z2, step=0.01):
-        """(min, max) thetaCM [deg] whose first-loop hit lies in [z1, z2]; (nan, nan) if none."""
-        th = np.arange(step, 180, step)
+    def thetacm_range(self, Ex, a, z1, z2, step=0.01, th_min=0.0):
+        """(min, max) thetaCM [deg] (>= th_min) whose first-loop hit lies in [z1, z2]; (nan, nan) if none."""
+        th = np.arange(max(step, th_min), 180, step)
         z = self.z_hit(Ex, th, a)
         lo, hi = min(z1, z2), max(z1, z2)
         m = np.isfinite(z) & (z >= lo) & (z <= hi)
@@ -159,6 +159,20 @@ def detector_spans(array):
     if array.firstPos < 0:
         return [(array.firstPos - p - L, array.firstPos - p) for p in array.pos]
     return [(array.firstPos + p, array.firstPos + p + L) for p in array.pos]
+
+
+def detector_thetacm(K, Ex, array, x_gate=95.0, th_min=10.0, step=0.01):
+    """The heliosmatics thetaCM calculator: for each detector of the array, the span trimmed to the central
+    x_gate % of its length, and the thetaCM range [deg] (>= th_min) that hits it. Rows of
+    (z1, z2, z1 gated, z2 gated, th1, th2, th_avg, dth, sin(th_avg) dth [rad]); thetas nan when not reached."""
+    out = []
+    cut = array.length * (100.0 - x_gate) / 200.0
+    for z1, z2 in detector_spans(array):
+        g1, g2 = z1 + cut, z2 - cut
+        t1, t2 = K.thetacm_range(Ex, array.perp, g1, g2, step=step, th_min=th_min)
+        avg, d = (t1 + t2) / 2, abs(t2 - t1)
+        out.append((z1, z2, g1, g2, t1, t2, avg, d, math.sin(math.radians(avg)) * math.radians(d)))
+    return out
 
 
 def reaching_arrays(cfg, reaction):
