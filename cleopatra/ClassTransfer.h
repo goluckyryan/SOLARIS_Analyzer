@@ -2,6 +2,9 @@
 #define Transfer_h
 
 #include "utility"
+#include <vector>
+#include <algorithm>
+#include "TRandom.h"
 
 #include "ClassIsotope.h"
 #include "../cleopatra/AnalysisLib.h"
@@ -25,8 +28,6 @@ class TransferReaction {
 public:
   TransferReaction(){Inititization();};
   TransferReaction(ReactionConfig config, unsigned short ID = 0);
-  TransferReaction(std::string configFile, unsigned short ID = 0);
-  TransferReaction(TMacro configMarco, unsigned short ID = 0);
   TransferReaction(int beamA,   int beamZ,
                    int targetA, int targetZ,
                    int recoilA, int recoilZ, float beamEnergy_AMeV);
@@ -40,8 +41,6 @@ public:
   void SetIncidentEnergyAngle(double KEA, double theta, double phi);
 
   void SetReactionFromReactionConfigClass(ReactionConfig reactConfigClassObject, unsigned short ID = 0);
-  void SetReactionFromFile(std::string configFile, unsigned short ID = 0);
-  void SetReactionFromTMacro(TMacro configMacro, unsigned short ID = 0);
   void SetReactionSimple(int beamA, int beamZ,
                          int targetA, int targetZ,
                          int recoilA, int recoilZ, float beamEnergy_AMeV);
@@ -75,10 +74,10 @@ public:
 
   double CalkCM(double ExB); //momentum at CM frame
   void CalReactionConstant();
-  /// Ex and thetaCM from the light particle's e and z (Newton solve of the helix).
+  /// Ex and thetaCM from the light particle's e and z (Ryan's algorithm; Newton solve of the helix).
   /// detRowID, rowDet, vertexX, vertexY: the hit detector's azimuthal index, the number of
   /// detectors around the axis, and the reaction vertex (beam position) in mm. With the defaults
-  /// the vertex is on the axis. Must match HELIOS::CalArrayHit (from digios, commit 8624a37).
+  /// the vertex is on the axis. Must match HELIOS::CalArrayHit.
   std::pair<double, double> CalExThetaCM(double e, double z, double Bfield, double a,
                                          int detRowID = 0, int rowDet = 0,
                                          double vertexX = 0, double vertexY = 0);
@@ -92,18 +91,17 @@ public:
 
 
   void CreateExDistribution();
+  /// level index drawn with probability xsec * SF (cumulative table; TF1::GetRandom on a step
+  /// function used to leak yield into neighbouring levels, even ones with zero weight)
   int GetRandomExID(){
-    if( exDistribution ) {
-      return exDistribution->GetRandom();
-    }
-    return 0;
+    if( exCumulative.empty() || exCumulative.back() <= 0 ) return 0;
+    double r = gRandom->Uniform(0, exCumulative.back());
+    int id = std::upper_bound(exCumulative.begin(), exCumulative.end(), r) - exCumulative.begin();
+    return std::min(id, (int) exCumulative.size() - 1);
   }
   double GetRandomEx(){ 
-    if( exDistribution ) {
-      int exID = exDistribution->GetRandom();
-      return exList.ExList[exID].Ex;
-    }
-    return TMath::QuietNaN();
+    if( exCumulative.empty() ) return TMath::QuietNaN();
+    return exList.ExList[GetRandomExID()].Ex;
   }
   
 private:
@@ -134,11 +132,8 @@ private:
 
   void Inititization();
 
-  TF1 * exDistribution;
+  std::vector<double> exCumulative;   /// running sum of xsec * SF over the levels
 
-  static double exDistFunc(Double_t *x, Double_t * par){
-    return par[(int) x[0]];
-  }
    
 };
 
@@ -159,16 +154,6 @@ TransferReaction::TransferReaction(ReactionConfig config, unsigned short ID){
 
   CalReactionConstant();
 
-}
-
-TransferReaction::TransferReaction(std::string configFile, unsigned short ID){
-  Inititization();
-  SetReactionFromFile(configFile, ID);
-}
-
-TransferReaction::TransferReaction(TMacro configMarco, unsigned short ID){
-  Inititization();
-  SetReactionFromTMacro(configMarco, ID);
 }
 
 TransferReaction::TransferReaction(int beamA, int beamZ,
@@ -193,8 +178,6 @@ void TransferReaction::Inititization(){
   TA = 6;
   T = TA * config.beamA;
   
-  exDistribution = nullptr;
-
   ExA = 0;
   ExB = 0;
   
@@ -209,7 +192,6 @@ void TransferReaction::Inititization(){
 }
 
 TransferReaction::~TransferReaction(){
-  delete exDistribution;
 }
 
 void TransferReaction::SetA(int A, int Z, double Ex){
@@ -315,68 +297,6 @@ void TransferReaction::SetReactionFromReactionConfigClass(ReactionConfig reactCo
 
 }
 
-void TransferReaction::SetReactionFromFile(std::string configFile, unsigned short ID){
-
-  if( config.LoadReactionConfig(configFile) ){
-
-    SetA(config.beamA, config.beamZ);
-    Seta(config.targetA, config.targetZ);
-
-    SetExA(config.beamEx);
-
-    if( ID >= config.recoil.size() ){
-      printf("Reaction Config only has %zu recoil settings. input is %u. Abort.\n", config.recoil.size(), ID);
-      isReady = false;
-      return;
-    }
-
-    recoil = config.recoil[ID];
-    exList = config.exList[ID];
-
-    Setb(recoil.lightA, recoil.lightZ);
-    SetB(recoil.heavyA, recoil.heavyZ);
-    SetIncidentEnergyAngle(config.beamEnergy, 0, 0);
-
-    CalReactionConstant();
-
-  }else{     
-    printf("cannot read file %s.\n", configFile.c_str());
-    isReady = false;
-  }
-
-}
-
-void TransferReaction::SetReactionFromTMacro(TMacro configMacro, unsigned short ID){
-
-  if( config.LoadReactionConfig(&configMacro) ){
-
-    SetA(config.beamA, config.beamZ);
-    Seta(config.targetA, config.targetZ);
-
-    SetExA(config.beamEx);
-
-    if( ID >= config.recoil.size() ){
-      printf("Reaction Config only has %zu recoil settings. input is %u. Abort.\n", config.recoil.size(), ID);
-      isReady = false;
-      return;
-    }
-
-    recoil = config.recoil[ID];
-    exList = config.exList[ID];
-
-    Setb(recoil.lightA, recoil.lightZ);
-    SetB(recoil.heavyA, recoil.heavyZ);
-    SetIncidentEnergyAngle(config.beamEnergy, 0, 0);
-
-    CalReactionConstant();
-
-  }else{     
-    printf("cannot read TMacro %s.\n", configMacro.GetName());
-    isReady = false;
-  }
-
-}
-
 TString TransferReaction::GetReactionName() const{
   TString rName;
   rName.Form("%s(%s,%s)%s", nameA.c_str(), namea.c_str(), nameb.c_str(), nameB.c_str()); 
@@ -461,7 +381,7 @@ void TransferReaction::PrintReaction(bool withEx) const {
   printf("------------------------------ Beam\n");
   printf("   beam : A = %3d, Z = %2d, Ex = %.2f MeV\n", config.beamA, config.beamZ, config.beamEx);
   printf(" beam Energy : %.2f +- %.2f MeV/u, dE/E = %5.2f %%\n", config.beamEnergy, config.beamEnergySigma, config.beamEnergySigma/config.beamEnergy);
-  printf("       Angle : %.2f +- %.2f mrad\n", config.beamTheta, config.beamThetaSigma);
+  printf("       Angle : x-z %.2f, y-z %.2f, +- %.2f mrad\n", config.beamTheta, config.beamPhi, config.beamThetaSigma);
   printf("      offset : (x,y) = (%.2f, %.2f) mmm \n", config.beamX, config.beamY);
 
   printf("------------------------------ Target\n");
@@ -525,6 +445,36 @@ void TransferReaction::Event(double thetaCM_rad, double phiCM_rad){
    
 }
 
+//*=====================================================================================
+/// Ex and thetaCM [deg] from the light particle's lab kinetic energy e [MeV] and hit position z [mm].
+/// The original algorithm by Ryan (Tsz Leung) Tang, as in digios (analysis/Cleopatra/HELIOS_LIB.h,
+/// analysis/working/Monitors.C).
+///
+/// The energy fixes the lab momentum p; the unknown is its split pz = p sin(phi), pt = p cos(phi).
+/// With  Z = alpha gamma beta z,  H = gamma beta p,  G = alpha gamma beta a  (alpha = c q B / 2 pi),
+/// a first-loop hit at distance a from the axis gives
+///     f(phi) = H sin(phi) - G tan(phi) - Z = 0,
+/// solved by Newton's method from phi = 0 (tolerance 0.001 rad, at most 10 steps); the root is kept
+/// only if f'(phi) > 0.
+///
+/// ---- On the asin factor (studied 2026-12, S3b in greatPlan.md; deliberately not used) ----------
+/// The equation above takes the phase a hit is short of a full turn as a / rho. The exact helix
+/// value is 2 asin(a / 2 rho), i.e.
+///     z = z0 * ( 1 - asin(a / (2 rho)) / pi )   instead of   z = z0 * ( 1 - (a / (2 rho)) / pi ),
+///     f(phi) = H sin(phi) * ( 1 - asin(C / cos(phi)) / pi ) - Z,   C = pi G / H = a / (2 rho) cos(phi).
+/// Facts found when the exact form was implemented and tested:
+///  - The difference is ~ z0 (a / 2 rho)^3 / (6 pi): ~0.2 mm, a few keV, for typical (d,p) hits, and it
+///    grows only at large a / 2 rho, i.e. small thetaCM near the detector, where the e-z lines of
+///    different states overlap anyway and the thetaCM gate removes the events.
+///  - Measured on the regression run (32Si(d,p), eSigma 30 keV, zSigma 1 mm, first-loop hits,
+///    thetaCM > 10 deg): Ex resolution 37.1 keV with either equation. No measurable gain.
+///  - The exact f is safe for Newton (on phi >= 0 the function rises to a single peak and is
+///    concave on the rising side, so Newton from 0 rises monotonically to the root), but each step
+///    needs an asin and a sqrt: ~0.17 us per call against ~0.10 us here, which matters for 1e9 hits.
+///  - At large a / 2 rho the same (e, z) has a second solution on the falling side (another Ex);
+///    that is a real ambiguity of (e, z), not a solver error, and it lives in the same gated region.
+/// Not exact either way: a is the perpendicular distance of the detector plane while the hit is at
+/// sqrt(a^2 + t^2) from the axis (t across the detector, not measured); later loops are not handled.
 std::pair<double, double> TransferReaction::CalExThetaCM(double e, double z, double Bfield, double perpDist,
                                                          int detRowID, int rowDet,
                                                          double vertexX, double vertexY){
@@ -535,7 +485,7 @@ std::pair<double, double> TransferReaction::CalExThetaCM(double e, double z, dou
   double mass = mb;
   double massB = mB;
   double y = e + mass;
-  double slope = 299.792458 * recoil.lightZ * abs(Bfield) / TMath::TwoPi() * beta / 1000.; // MeV/mm;
+  double slope = 0.299792458 * recoil.lightZ * abs(Bfield) / TMath::TwoPi() * beta ; // MeV/mm;
   double alpha = slope/beta;
   /// effective detector distance seen from an off-axis vertex (same as HELIOS::CalArrayHit)
   double aEff = perpDist;
@@ -576,21 +526,8 @@ std::pair<double, double> TransferReaction::CalExThetaCM(double e, double z, dou
       double hahaha1 = gamma* TMath::Sqrt(mass * mass + k * k) - y;
       double hahaha2 = gamma* beta * k;
       thetaCM = TMath::ACos(hahaha1/hahaha2) * TMath::RadToDeg();
-
-      //double pt = k * TMath::Sin(thetaCM * TMath::DegToRad());
-      //double pp = gamma*beta*TMath::Sqrt(mass*mass + k*k) - gamma * k * TMath::Cos(thetaCM * TMath::DegToRad());
-      //thetaLab = TMath::ATan(pt/pp) * TMath::RadToDeg();
-
-    }else{
-      Ex = TMath::QuietNaN();
-      thetaCM = TMath::QuietNaN();
-      //thetaLab = TMath::QuietNaN();
     }
 
-  }else{
-    Ex = TMath::QuietNaN();
-    thetaCM = TMath::QuietNaN();  
-    //thetaLab = TMath::QuietNaN();
   }
   
   return std::make_pair(Ex, thetaCM); 
@@ -600,9 +537,12 @@ void TransferReaction::CreateExDistribution(){
 
   int numEx = exList.ExList.size();
 
-  exDistribution = new TF1("exDistribution", TransferReaction::exDistFunc, 0, numEx, numEx);
+  exCumulative.clear();
+  double sum = 0;
   for(int q = 0; q < numEx; q++){
-    exDistribution->SetParameter(q, exList.ExList[q].xsec*exList.ExList[q].SF);
+    double w = exList.ExList[q].xsec * exList.ExList[q].SF;
+    sum += w > 0 ? w : 0;
+    exCumulative.push_back(sum);
   }
 
 }

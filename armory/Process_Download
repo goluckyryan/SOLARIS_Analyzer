@@ -20,7 +20,7 @@ if [ -z $expName ]; then
 fi
 
 IP=solarisdaq # defined at ~/.ssh/config
-USR=solaris
+USR=Solaris
 
 if [ ${RUN} == "all" ]; then
 

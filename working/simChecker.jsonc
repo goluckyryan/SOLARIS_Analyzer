@@ -1,32 +1,44 @@
-// ============================================================================================
+// ==================================================================================================
 //  SimChecker plot settings (working/simChecker.jsonc) — how the simulation output is shown.
 //  One canvas per reaction. Read by cleopatra/SimChecker.C (and by SimTransfer at the end).
 //
-//  Plot names:
-//    pEZ            e vs z                     pRecoilXY       recoil detector x-y
-//    pThetaCM       thetaCM per level          pExCal          reconstructed Ex
-//    pArrayXY       array x-y                  pInfo           reaction, field, gate
-//    pElum1XY       elum-1 x-y                 pRecoilXY1/2    extra recoil plane x-y
-//    pTDiffZ        t(array) - t(recoil) vs z  pRecoilRThetaCM recoil r vs thetaCM
-//    pRecoilRZ      recoil r vs z              pEElum1R        elum-1 energy vs r
-//    pRecoilRTR     recoil r vs recoil energy  pThetaCM_Z      thetaCM vs z
-//    pElum1RThetaCM elum-1 r vs thetaCM        pBeamXY         reaction vertex (beam spot)
-//    pExCalBudget   Ex resolution budget       pEmpty          nothing
-// ============================================================================================
+//  Plot names (two columns of name | what it shows):
+//    plot name       | shows                          | plot name       | shows
+//    ----------------+--------------------------------+-----------------+--------------------------------
+//    pEZ             | e vs z (+ "kinematicLines")    | pRecoilXY       | recoil detector x-y
+//    pThetaCM        | thetaCM per level              | pExCal          | reconstructed Ex (+ "pExCal_option")
+//    pArrayXY        | array x-y                      | pInfo           | reaction, field, gate
+//    pElum1XY        | elum-1 x-y                     | pRecoilXY1/2    | extra recoil plane 1/2 x-y (@ pos)
+//    pTDiffZ         | t(array) - t(recoil) vs z      | pRecoilRThetaCM | recoil r vs thetaCM
+//    pRecoilRZ       | recoil r vs z                  | pEElum1R        | elum-1 energy vs r
+//    pRecoilRTR      | recoil r vs recoil energy      | pThetaCM_Z      | thetaCM vs z
+//    pElum1RThetaCM  | elum-1 r vs thetaCM            | pBeamXY         | reaction vertex (beam spot)
+//    pExCalBudget    | Ex resolution budget           | pHitID          | hit codes of all events (log y)
+//    pEmpty          | nothing                        |                 |
+// ==================================================================================================
 {
   "type": "simChecker",
 
   "canvas": [                                // rows of pads, left to right
-    [ "pEZ",      "pExCal",    "pArrayXY", "pTDiffZ"    ],
-    [ "pThetaCM", "pRecoilXY", "pInfo",    "pThetaCM_Z" ],
+    [ "pEZ",      "pBeamXY",    "pExCal",    "pArrayXY", "pTDiffZ"    ],
+    [ "pThetaCM", "pRecoilXY1", "pRecoilXY", "pInfo",    "pThetaCM_Z" ]
   ],
 
-  "gate": "hit == 1 && loop <= 1 && thetaCM > 10",   // TTree cut applied to every pad
+  "gate": "hit == 1 && loop <= 1 && thetaCM > 10",   // TTree cut applied to every pad except pHitID
   // other gates that have been useful:
   //   "hit == 1 && loop <= 1 && thetaCM > 10 && detRowID == 0"
   //   "hit == 1 && loop <= 1"
   //   "15 < rhoElum1 && rhoElum1 < 50 && rhoElum2 > 60"
 
   "elumMax_mm": 60,                          // axis range of the elum plots
-  "thetaCMMax_deg": 50,                      // axis range of the thetaCM plots
+  "thetaCMMax_deg": "auto",                  // axis range of the thetaCM plots [deg], or "auto": per reaction,
+                                             // up to the largest thetaCM its gated hits reach
+
+  "pExCal_option": ["E", "XY", "fit"],                       // ExCal variants overlaid on pExCal, any of "E", "XY", "EXY", "fit":
+                                             //   E   = true beam energy at the vertex (needs beam E_sigma or scattering)
+                                             //   XY  = true vertex (needs a beam offset or spot)
+                                             //   EXY = both
+                                             //   fit = a Gaussian on each level's peak, FWHM [keV] in the legend
+  "kinematicLines": false,                   // draw the kinematic curves (EZCurve) on pEZ
+  "exRange_MeV": "auto"                      // Ex axis of pExCal: "auto" or [min, max]
 }

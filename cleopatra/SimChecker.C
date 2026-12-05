@@ -109,8 +109,6 @@ void SimChecker(TString filename = "transfer.root",
   //*================== Get EZ-curve
   TObjArray * ezList = (TObjArray *) file->FindObjectAny("EZCurve");
 
-  //*================== Get thetaCM = 0
-  TObjArray * thetaCM0List = (TObjArray *) file->FindObjectAny("thetaCM_Z");
 
   //^################################################ Find e-range, z-range
 
@@ -127,14 +125,22 @@ void SimChecker(TString filename = "transfer.root",
       zRange[i][1] = TMath::Max(zRange[i][1], detGeo.array[a].zMax + 50);
     }
 
+    /// largest e of this reaction's level curves, each taken only inside its own array's z range
+    /// (curves "fx_r<reaction>_ex<level>_a<array>"; evaluating an upstream curve at a downstream
+    ///  z was an extrapolation)
     eMax[i] = -1;
-    for( size_t j = 0; j < reactEx[i].ExList.size() ; j ++){
-      TGraph * func = (TGraph *) ezList->At(count);
-      double aaa = func->Eval(zRange[i][1]);
-      // printf(" xxxxxxxxxxxx %d, %d | %d %.3f\n", i, j, count, aaa);
-      if( aaa > eMax[i] ) eMax[i] = aaa; 
-      count++;
+    for( int g = 0; ezList && g < ezList->GetEntries(); g++ ){
+      TGraph * func = (TGraph *) ezList->At(g);
+      int r = -1, ex = -1, a = -1;
+      if( sscanf(func->GetName(), "fx_r%d_ex%d_a%d", &r, &ex, &a) != 3 || r != reactionIndex[i] ) continue;
+      if( a < 0 || a >= (int) detGeo.array.size() ) continue;
+      for( int k = 0; k < func->GetN(); k++ ){
+        double zz = func->GetX()[k];
+        if( zz < detGeo.array[a].zMin - 50 || zz > detGeo.array[a].zMax + 50 ) continue;
+        if( func->GetY()[k] > eMax[i] ) eMax[i] = func->GetY()[k];
+      }
     }
+    if( eMax[i] <= 0 ) eMax[i] = 10;   /// no curve point inside an array: a plain default
 
     eMax[i] = TMath::Ceil( eMax[i] * 1.1 );
   }
@@ -147,7 +153,11 @@ void SimChecker(TString filename = "transfer.root",
   TString gate;
   std::vector<plotID> padPlotID;
   float elumMax = 60;
-  float thetaCMMax = 60;
+  float thetaCMMax = -1;   /// < 0 = "auto": per reaction, from the thetaCM its hits reach
+  std::vector<std::string> exCalOptions;   /// "pExCal_option": ExCal variants overlaid on pExCal ("E", "XY", "EXY"), "fit" = FWHM of each level
+  bool kinematicLines = false;              /// "kinematicLines": the e-z curves of the levels on pEZ
+  bool exRangeAuto = true;                  /// "exRange_MeV": "auto" or [min, max] for pExCal
+  double exRange[2] = {0, 0};
   int rowCount = 0;
   int colCount = 0;
   try{
@@ -176,7 +186,30 @@ void SimChecker(TString filename = "transfer.root",
     }
     gate       = top.Str("gate", "hit == 1").c_str();
     elumMax    = top.Num("elumMax_mm", 60);
-    thetaCMMax = top.Num("thetaCMMax_deg", 60);
+    if( top.Has("thetaCMMax_deg") && root["thetaCMMax_deg"].is_string() ){
+      if( top.Str("thetaCMMax_deg") != "auto" ) top.FailKey("thetaCMMax_deg", "must be a number or \"auto\"");
+    }else{
+      thetaCMMax = top.Num("thetaCMMax_deg", -1);
+    }
+    if( top.Has("pExCal_option") ){
+      const jsonc::json & ops = top.Array("pExCal_option");
+      for( size_t i = 0; i < ops.size(); i++ ){
+        std::string v = ops[i].is_string() ? ops[i].get<std::string>() : "";
+        if( v != "E" && v != "XY" && v != "EXY" && v != "fit" ) top.FailKey("pExCal_option", "entry " + std::to_string(i) + ": use \"E\", \"XY\", \"EXY\" or \"fit\"");
+        for( const std::string & o : exCalOptions ) if( o == v ) top.FailKey("pExCal_option", "\"" + v + "\" is listed twice");
+        exCalOptions.push_back(v);
+      }
+    }
+    kinematicLines = top.Bool("kinematicLines", false);
+    if( top.Has("exRange_MeV") && root["exRange_MeV"].is_string() ){
+      if( top.Str("exRange_MeV") != "auto" ) top.FailKey("exRange_MeV", "must be \"auto\" or [min, max]");
+    }else if( top.Has("exRange_MeV") ){
+      std::vector<double> r = top.NumList("exRange_MeV");
+      if( r.size() != 2 || !(r[0] < r[1]) ) top.FailKey("exRange_MeV", "must be \"auto\" or [min, max] with min < max");
+      exRangeAuto = false;
+      exRange[0] = r[0];
+      exRange[1] = r[1];
+    }
     top.Done();
   }catch( const jsonc::Error & e ){
     printf("\e[31m !!!!!! %s\e[0m\n", e.what());
@@ -203,7 +236,8 @@ void SimChecker(TString filename = "transfer.root",
 
   printf("Gate : %s \n", gate.Data());
   printf("elum Max : %.2f mm\n", elumMax);
-  printf("thetaCM Max : %.2f deg\n", thetaCMMax);
+  if( thetaCMMax > 0 ) printf("thetaCM Max : %.2f deg\n", thetaCMMax);
+  else                 printf("thetaCM Max : auto\n");
 
   printf("#####################################################\n");
 
@@ -211,7 +245,16 @@ void SimChecker(TString filename = "transfer.root",
   
   for( int i = 0; i < numReact; i++){
     plotter[i] = new Plotter(tree, reactionIndex[i], reactionList[i], detGeo, reactArrays[i], reactEx[i], gate, padPlotID);
-    plotter[i]->SetRanges(zRange[i][0], zRange[i][1], eMax[i], elumMax, thetaCMMax);
+    float thMax = thetaCMMax;
+    if( thMax <= 0 ){   /// auto: the largest thetaCM among this reaction's gated events, up to the next 10 deg
+      /// GetV1 holds at most GetEstimate() values: make room for every event
+      if( tree->GetEstimate() <= tree->GetEntries() ) tree->SetEstimate(tree->GetEntries() + 1);
+      Long64_t n = tree->Draw("thetaCM", (gate.IsWhitespace() ? TString("1") : "(" + gate + ")") + Form(" && rID == %d", reactionIndex[i]), "goff");
+      thMax = n > 0 ? std::min(180., 10. * std::ceil(TMath::MaxElement(n, tree->GetV1()) / 10. + 1e-9)) : 50.;   /// = SolSim
+      printf("%s: thetaCM axis 0 - %.0f deg (auto)\n", reactionList[i].c_str(), thMax);
+    }
+    plotter[i]->SetRanges(zRange[i][0], zRange[i][1], eMax[i], elumMax, thMax);
+    plotter[i]->SetOptions(exCalOptions, kinematicLines, exRangeAuto, exRange[0], exRange[1]);
     plotter[i]->SetCanvas(colCount, rowCount, 500, padPlotID);
     plotter[i]->Plot();
 
@@ -243,7 +286,8 @@ plotID StringToPlotID(TString str, bool * ok){
   if( str == "pElum1RThetaCM" )  return plotID::pElum1RThetaCM;   /// 15
   if( str == "pBeamXY" )         return plotID::pBeamXY;          /// 16
   if( str == "pExCalBudget" )    return plotID::pExCalBudget;     /// 17
-  if( str == "pEmpty" )          return plotID::pEmpty ;          /// 18
+  if( str == "pHitID" )          return plotID::pHitID;           /// 18
+  if( str == "pEmpty" )          return plotID::pEmpty ;          /// 19
 
   if( ok ) *ok = false;
   return plotID::pEmpty;

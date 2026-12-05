@@ -1034,8 +1034,20 @@ bool BassaniPicardPotential(int A, int Z, double E){
   return true;
 }
 
+/// the one-letter codes CallPotential() can compute. "C" (Daehnick non-relativistic) is cited in
+/// potentialRef() but its parameters are not implemented: it is not in this list.
+inline bool IsPotentialImplemented(const std::string & name){
+  static const std::string codes = "AHBDLQZKVMGPxlpcthbsafXY";
+  return name.size() == 1 && codes.find(name[0]) != std::string::npos;
+}
+
 bool CallPotential(std::string potName, int A, int Z, double E, int Zproj){
   bool okFlag = false;
+  if( !IsPotentialImplemented(potName) ){
+    /// the globals v, r0, a, ... would keep the previous call's values: say so instead of using them
+    printf("\e[31m !!!!!! optical potential \"%s\" is not implemented\e[0m\n", potName.c_str());
+    return false;
+  }
   
   if( potName == "A") okFlag = AnCaiPotential(A, Z, E);
   if( potName == "H") okFlag = HSSPotential(A, Z, E);

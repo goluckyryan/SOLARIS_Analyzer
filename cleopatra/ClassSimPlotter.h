@@ -8,8 +8,21 @@
 #include <TCanvas.h>
 #include <TArc.h>
 #include <TLegend.h>
+#include <TF1.h>
 #include <TLine.h>
 #include <TLatex.h>
+#include <TFile.h>
+#include <TGraph.h>
+#include <TObjArray.h>
+#include <TVirtualPad.h>
+#include <TMath.h>
+#include <TMacro.h>
+#include <TObjString.h>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+#include <map>
 #include "../cleopatra/ClassDetGeo.h"
 #include "../cleopatra/ClassReactionConfig.h"
 #include "../cleopatra/ClassIsotope.h"
@@ -32,7 +45,8 @@ enum plotID { pEZ,               /// 0
               pElum1RThetaCM,    /// 15
               pBeamXY,           /// 16 reaction vertex (beam spot)
               pExCalBudget,      /// 17 Ex resolution budget: ExCal(_E,_XY,_EXY) - Ex
-              pEmpty };          /// 18
+              pHitID,            /// 18 hit codes of all events (why events miss the array)
+              pEmpty };          /// 19
 
 class Plotter{
 public:
@@ -45,7 +59,15 @@ public:
     this->eMax = eMax;
     this->elumMax = elumMax;
     this->thetaCM_Max = thetaCM_Max;
-  } 
+  }
+  /// simChecker.jsonc "pExCal_option" (ExCal variants overlaid on pExCal), "kinematicLines", "exRange_MeV"
+  void SetOptions(std::vector<std::string> exCalOptions, bool kinematicLines, bool exRangeAuto, double exMin, double exMax){
+    this->exCalOptions = exCalOptions;
+    this->kinematicLines = kinematicLines;
+    this->exRangeAuto = exRangeAuto;
+    this->exRange[0] = exMin;
+    this->exRange[1] = exMax;
+  }
   void SetCanvas( int colSize, int rowSize , int padSize, std::vector<plotID> padPlotID ){    
     cCheck = new TCanvas(Form("SimChecker-%d", rID), 
                          "Simulation Checker", 
@@ -84,6 +106,10 @@ private:
   double recoilIn;
   double elumMax;
   double thetaCM_Max;
+  std::vector<std::string> exCalOptions;
+  bool kinematicLines = false;
+  bool exRangeAuto = true;
+  double exRange[2] = {0, 0};
 
   int numPad;
   TCanvas * cCheck;
@@ -131,7 +157,8 @@ Plotter::Plotter(TTree * tree, short reactionID, std::string reactionName, DetGe
   this->recoilIn = detGeo.aux[0].innerRadius;
 
   this->gate = gate;
-  this->gateTrue = gate + Form(" && rID == %d", rID);
+  /// brackets: a gate with || must not leak other reactions in; an empty gate selects everything
+  this->gateTrue = (gate.IsWhitespace() ? TString("1") : "(" + gate + ")") + Form(" && rID == %d", rID);
 
   this->padPlotID = padPlotID;
 
@@ -186,7 +213,7 @@ Plotter::~Plotter(){
   if( hThetaCM_Z ) delete hThetaCM_Z;
 
   if(hThetaCM ){
-    for( int i = 0; i < numEx; i++) delete [] hThetaCM[i];
+    for( int i = 0; i < numEx; i++) delete hThetaCM[i];
     delete [] hThetaCM;
   }
 
@@ -206,6 +233,16 @@ inline void Plotter::Plot(){
                      400, 0, eMax);
 
       tree->Draw(Form("e:z>>hez%d", rID), gateTrue , "colz");
+      if( kinematicLines ){
+        /// the levels' e-z curves SimTransfer saved: TGraph "fx_r<reaction>_ex<level>_a<array>" in "EZCurve"
+        TFile * f = tree->GetCurrentFile();
+        TObjArray * fx = f ? (TObjArray *) f->Get("EZCurve") : nullptr;
+        TString prefix = Form("fx_r%d_", rID);
+        for( int k = 0; fx && k < fx->GetEntriesFast(); k++ ){
+          TGraph * g = (TGraph *) fx->At(k);
+          if( g && TString(g->GetName()).BeginsWith(prefix) ){ g->SetLineColor(kRed); g->SetLineWidth(1); g->Draw("L same"); }
+        }
+      }
     }
 
     //&======================================= 1
@@ -275,11 +312,84 @@ inline void Plotter::Plot(){
 
       exMin = exMin - exPadding ;
       exMax = exMax + exPadding ;
+      if( !exRangeAuto ){ exMin = exRange[0]; exMax = exRange[1]; }
 
-      hExCal = new TH1F(Form("hExCal%d",rID), 
-                            Form("calculated Ex [gated]; Ex [MeV]; count / %.2f keV",  (exMax-exMin)/400.*1000),  
+      hExCal = new TH1F(Form("hExCal%d",rID),
+                            Form("calculated Ex [gated]; Ex [MeV]; count / %.2f keV",  (exMax-exMin)/400.*1000),
                             400, exMin, exMax);
       tree->Draw(Form("ExCal>>hExCal%d", rID), gateTrue, "");
+
+      /// "pExCal_option": ExCal variants overlaid on the same axis (the same colours as pExCalBudget);
+      /// "fit": a Gaussian on each level's peak of every spectrum drawn, FWHM in the legend
+      if( !exCalOptions.empty() ){
+        bool doFit = false;
+        for( const std::string & o : exCalOptions ) if( o == "fit" ) doFit = true;
+
+        /// fit each level: window +- min(0.5 MeV, half the gap to the nearest level); returns ", FWHM a, b, c keV"
+        auto fitPeaks = [&](TH1F * h, int col) -> std::string {
+          std::string s;
+          for( size_t k = 0; k < exList.ExList.size(); k++ ){
+            double ex = exList.ExList[k].Ex, half = 0.5;
+            for( size_t j = 0; j < exList.ExList.size(); j++ ){
+              double gap = TMath::Abs(exList.ExList[j].Ex - ex);
+              if( j != k && gap > 0 ) half = TMath::Min(half, gap / 2);
+            }
+            double a = ex - half, b = ex + half;
+            std::string v = "-";
+            if( h->Integral(h->FindBin(a), h->FindBin(b)) >= 10 ){
+              h->GetXaxis()->SetRangeUser(a, b);
+              double mean = h->GetMean(), rms = h->GetRMS(), top = h->GetMaximum();
+              h->GetXaxis()->SetRange();
+              TF1 * f = new TF1(Form("fit_%s_%zu", h->GetName(), k), "gaus", a, b);
+              f->SetParameters(top, mean, rms > 0 ? rms : 0.01);
+              if( h->Fit(f, "QRN0") == 0 && TMath::Abs(f->GetParameter(2)) < half ){
+                v = Form("%.0f", 2.3548 * TMath::Abs(f->GetParameter(2)) * 1000);
+                f->SetLineColor(col); f->SetLineWidth(1); f->SetLineStyle(2); f->SetNpx(200);
+                f->Draw("same");
+              }
+            }
+            s += (s.empty() ? "" : ", ") + v;
+          }
+          return ", FWHM " + s + " keV";
+        };
+
+        TLegend * leg = new TLegend(doFit ? 0.14 : 0.38, 0.70, 0.90, 0.90);
+        leg->SetTextSize(doFit ? 0.025 : 0.03);
+        double yTop = hExCal->GetMaximum();
+        std::vector<TH1F*> hv;
+        std::vector<std::string> labels;
+        labels.push_back("ExCal (nominal, analysis)");
+        for( const std::string & o : exCalOptions ){
+          if( o == "fit" ) continue;
+          std::string b = "ExCal_" + o;
+          int col = (o == "E") ? kBlue : (o == "XY" ? kRed : kGreen+2);
+          const char * what = (o == "E") ? "true beam E" : (o == "XY" ? "true vertex" : "true E + vertex");
+          if( tree->GetBranch(b.c_str()) == nullptr ){
+            const char * need = (o == "E") ? "beam E_sigma_MeVu > 0 or scattering"
+                              : (o == "XY" ? "a beam offset or spot" : "both");
+            hv.push_back(nullptr);
+            labels.push_back(Form("%s: not in file (needs %s)", b.c_str(), need));
+            continue;
+          }
+          TH1F * h = new TH1F(Form("hExCal%d_%s", rID, o.c_str()), "", 400, exMin, exMax);
+          tree->Draw(Form("%s>>hExCal%d_%s", b.c_str(), rID, o.c_str()), gateTrue, "goff");
+          h->SetLineColor(col);
+          h->SetDirectory(0);
+          labels.push_back(Form("%s (%s)", b.c_str(), what));
+          yTop = TMath::Max(yTop, h->GetMaximum());
+          hv.push_back(h);
+        }
+        hExCal->SetMaximum(yTop * 1.6);   /// headroom for the legend
+        if( doFit ) labels[0] += fitPeaks(hExCal, kGray+2);
+        leg->AddEntry(hExCal, labels[0].c_str(), "l");
+        for( size_t i = 0; i < hv.size(); i++ ){
+          if( hv[i] == nullptr ){ leg->AddEntry((TObject*) nullptr, labels[i+1].c_str(), ""); continue; }
+          hv[i]->Draw("same");
+          if( doFit ) labels[i+1] += fitPeaks(hv[i], hv[i]->GetLineColor());
+          leg->AddEntry(hv[i], labels[i+1].c_str(), "l");
+        }
+        leg->Draw();
+      }
 
 
       double Sn = heavy.CalSp(0,1);
@@ -445,7 +555,7 @@ inline void Plotter::Plot(){
                                 400, 0, elumMax);
       tree->Draw(Form("rhoElum1:thetaCM>>hElum1RThetaCM%d", rID), gateTrue, "colz");   
       
-      TH1F * htemp = (TH1F *) hElum1RThetaCM->ProjectionX("htemp");  
+      TH1 * htemp = hElum1RThetaCM->ProjectionX("htemp");  
       
       double rel = (thetaCM_Max)*1.0/angBin;
       printf("angular resolution : %f deg \n", rel);
@@ -458,6 +568,7 @@ inline void Plotter::Plot(){
         if( old_y > 0 && y == 0 ) xList.push_back(htemp->GetBinCenter(i));
         old_y = y;
       }
+      if( xList.size() % 2 == 1 ) xList.push_back(htemp->GetXaxis()->GetXmax());   /// covered up to the last bin
               
       printf("list of gaps :\n");
       for( int i = 0; i < (int) xList.size(); i+=2){
@@ -533,6 +644,51 @@ inline void Plotter::Plot(){
       legend->Draw();
     }
 
+    //&======================================= hit codes
+    if( pID == pHitID ){
+      /// every event of this reaction (not gated: the gate usually asks for hit == 1), log y. The meaning
+      /// of each code: the "hitMeaning" text SimTransfer writes (HELIOS::AcceptanceCodeToMsg), "-404" here
+      std::vector<std::pair<int, std::string>> codes = {{-404, "no kinetic energy (kinematically forbidden)"}};
+      TFile * f = tree->GetCurrentFile();
+      TMacro * hm = f ? (TMacro *) f->Get("hitMeaning") : nullptr;
+      if( hm ){
+        TIter next(hm->GetListOfLines());
+        while( TObjString * l = (TObjString *) next() ){
+          int code; char msg[256] = "";
+          if( sscanf(l->GetString().Data(), " %d = %255[^\n]", &code, msg) >= 1 ) codes.push_back({code, msg});
+        }
+      }else{
+        for( int code = -15; code <= 1; code++ ) codes.push_back({code, ""});
+      }
+      /// one pass over the reaction's events; every code present gets a bar (no meaning known: "?")
+      std::map<int, std::string> meaning(codes.begin(), codes.end());
+      std::map<int, Long64_t> count;
+      if( tree->GetEstimate() <= tree->GetEntries() ) tree->SetEstimate(tree->GetEntries() + 1);
+      Long64_t tot = tree->Draw("hit", Form("rID == %d", rID), "goff");
+      for( Long64_t e = 0; e < tot; e++ ) count[(int) TMath::Nint(tree->GetV1()[e])]++;
+      std::vector<std::pair<int, Long64_t>> seen(count.begin(), count.end());
+      std::vector<std::string> whats;
+      for( const auto & c : seen ) whats.push_back(meaning.count(c.first) && !meaning[c.first].empty() ? meaning[c.first] : "?");
+      int nb = TMath::Max((int) seen.size(), 1);
+      hHit = new TH1F(Form("hHit%d", rID), "hit codes [all events]; ; count", nb, 0, nb);
+      for( size_t k = 0; k < seen.size(); k++ ){
+        hHit->SetBinContent(k + 1, seen[k].second);
+        hHit->GetXaxis()->SetBinLabel(k + 1, Form("%d", seen[k].first));
+      }
+      hHit->SetDirectory(0);
+      hHit->SetFillColor(kAzure - 9);
+      hHit->SetMinimum(0.5);
+      /// room above the bars for the list of meanings: on log y, top = max x 10^(rows / 3 + 1)
+      hHit->SetMaximum(TMath::Max(hHit->GetMaximum(), 1.) * TMath::Power(10., seen.size() / 3. + 1));
+      gPad->SetLogy();
+      hHit->Draw("hist");
+      TLatex text; text.SetNDC(); text.SetTextFont(42); text.SetTextSize(0.03);
+      for( size_t k = 0; k < seen.size(); k++ ){
+        text.DrawLatex(0.14, 0.86 - 0.04 * k, Form("%4d: %s (%.1f%%)", seen[k].first, whats[k].c_str(),
+                                                    tot ? 100. * seen[k].second / tot : 0.));
+      }
+    }
+
   }///===== end of pad loop
 
   cCheck->Update();
@@ -540,13 +696,13 @@ inline void Plotter::Plot(){
 
 std::vector<double> Plotter::FindRange(TString branch){
 
-  tree->Draw(Form("%s>>temp1", branch.Data()), gateTrue);
+  /// {min, max} of the branch for the gated events; {0, 1} when nothing passes the gate
+  tree->Draw(Form("%s>>temp1", branch.Data()), gateTrue, "goff");
   TH1F * temp1 = (TH1F *) gROOT->FindObjectAny("temp1");
 
-  std::vector<double> output;
+  std::vector<double> output = {0, 1};
   if( temp1 != nullptr){
-    output.push_back( temp1->GetXaxis()->GetXmax() );
-    output.push_back( temp1->GetXaxis()->GetXmin() );
+    if( temp1->GetEntries() > 0 ) output = { temp1->GetXaxis()->GetXmin(), temp1->GetXaxis()->GetXmax() };
     delete temp1;
   }
   return output;

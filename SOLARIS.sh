@@ -30,7 +30,34 @@ if [[ $- == *i* || -t 1 ]]; then
   echo "           2Working = goto the working directory"
   echo "   ShowRunTimeStamp = show Run Timestamp"
   echo "        ShowRunSize = show Run Size"
+  echo "  Solaris <Tab><Tab> = list commands / options with their help"
 fi
+
+#========== Tab completion for `Solaris`: the candidates and their help come from Solaris itself
+#           (`Solaris __complete`), so new commands and options complete without editing this file.
+#           Tab completes; a second Tab lists the choices with a one-line help each.
+_Solaris_complete() {
+  local cur=${COMP_WORDS[COMP_CWORD]} out
+  mapfile -t out < <(Solaris __complete "${COMP_TYPE:-9}" "${COLUMNS:-80}" "$COMP_CWORD" "${COMP_WORDS[@]}" 2>/dev/null)
+  COMPREPLY=()
+  case ${out[0]} in
+    files)
+      compopt -o filenames
+      if [[ ${out[1]} == "*" ]]; then
+        mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+      else
+        local had_extglob=0
+        shopt -q extglob && had_extglob=1
+        shopt -s extglob
+        mapfile -t COMPREPLY < <(compgen -d -- "$cur"; compgen -f -X "!${out[1]}" -- "$cur")
+        (( had_extglob )) || shopt -u extglob
+      fi ;;
+    words|list)
+      compopt -o nosort 2>/dev/null
+      COMPREPLY=("${out[@]:1}") ;;
+  esac
+}
+complete -F _Solaris_complete Solaris
 
 alias 2Working='cd ${SOLARISANADIR}/working'
 alias ShowRunTimeStamp='cat $SOLARISANADIR/data_raw/RunTimeStamp.dat'

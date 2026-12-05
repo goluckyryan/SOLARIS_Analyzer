@@ -104,14 +104,14 @@ fi
 # --- ptolemy (DWBA): the i386 binary on Linux, Docker on macOS
 if [ "$OS" = Darwin ]; then
   if command -v docker >/dev/null 2>&1; then ok "docker (for cleopatra/ptolemy_mac)"; else
-    warn "docker not found: solaris dwba needs it on macOS (cleopatra/ptolemy_mac)"
+    warn "docker not found: Solaris dwba needs it on macOS (cleopatra/ptolemy_mac)"
     todo "# Docker Desktop: https://www.docker.com/products/docker-desktop/"
   fi
 else
   "$REPO/cleopatra/ptolemy" </dev/null >/dev/null 2>&1
   rc=$?
   if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then
-    warn "cleopatra/ptolemy cannot run (i386 binary, status $rc): solaris dwba needs 32-bit support in the kernel"
+    warn "cleopatra/ptolemy cannot run (i386 binary, status $rc): Solaris dwba needs 32-bit support in the kernel"
   else
     ok "cleopatra/ptolemy runs"
   fi
@@ -163,15 +163,32 @@ check() {   # check "description" command...
 export SOLARISANADIR="$REPO"
 PY="$VENV/bin/python"
 TMPD=$(mktemp -d /tmp/solaris_setup.XXXXXX)
-check "python packages import (pycatima, numpy, uproot)" "$PY" -c "import pycatima, numpy, uproot"
-check "solaris help"                    "$PY" "$REPO/armory/solaris" help
-check "solaris config check (working/config.jsonc)" "$PY" "$REPO/armory/solaris" config check "$REPO/working/config.jsonc"
+check "python packages import (pycatima, numpy, uproot, PyQt6, matplotlib)" \
+      "$PY" -c "import pycatima, numpy, uproot, matplotlib, PyQt6.QtWidgets"
+check "Solaris help"                    "$PY" "$REPO/armory/Solaris" help
+check "Solaris config check (working/config.jsonc)" "$PY" "$REPO/armory/Solaris" config check "$REPO/working/config.jsonc"
 check "short simulation (working/config.jsonc, 20000 events)" \
-      "$PY" "$REPO/armory/solaris" sim "$REPO/working/config.jsonc" --events 20000 --no-plot --out "$TMPD/transfer.root"
+      "$PY" "$REPO/armory/Solaris" sim "$REPO/working/config.jsonc" --events 20000 --no-plot --out "$TMPD/transfer.root"
 if [ -d "$REPO/tests" ]; then          # tests/ is local only (not in git); run it when it is there
   check "tests/jsonc  (C++ and Python JSONC readers agree)"  "$PY" "$REPO/tests/jsonc/run_tests.py"
   check "tests/config (config.jsonc rules, C++ = Python)"    "$PY" "$REPO/tests/config/run_tests.py"
-  check "tests/iaea   (fetch-iaea, offline)"                 "$PY" "$REPO/tests/iaea/run_tests.py"
+  check "tests/iaea   (IAEA levels, write_levels, offline)"  "$PY" "$REPO/tests/iaea/run_tests.py"
+  check "tests/dwbamatch (config.jsonc <-> DWBA matching)"  "$PY" "$REPO/tests/dwbamatch/run_tests.py"
+  check "tests/kinematics (kinematics.py = SimTransfer curves)" "$PY" "$REPO/tests/kinematics/run_tests.py"
+  check "tests/solsim (GUI, headless)"                       env QT_QPA_PLATFORM=offscreen "$PY" "$REPO/tests/solsim/run_tests.py"
+  PTOLEMY_OK=1
+  if [ "$OS" = Darwin ]; then
+    command -v docker >/dev/null 2>&1 || PTOLEMY_OK=0
+  else
+    "$REPO/cleopatra/ptolemy" </dev/null >/dev/null 2>&1
+    rc=$?
+    if [ $rc -eq 126 ] || [ $rc -eq 127 ]; then PTOLEMY_OK=0; fi
+  fi
+  if [ $PTOLEMY_OK -eq 0 ]; then
+    warn "tests/dwba skipped: ptolemy cannot run here (macOS: needs docker; Linux: needs 32-bit support)"
+  else
+    check "tests/dwba   (DWBA chain + SimTransfer --dwba)"   "$PY" "$REPO/tests/dwba/run_tests.py"
+  fi
 else
   warn "no tests/ folder (it is not in git): skipping the test suites"
 fi
@@ -193,4 +210,4 @@ fi
 echo
 if [ "$MODE" = dry ]; then echo "${Y}--dry-run: nothing was changed.${N}"; exit 0; fi
 if [ $FAILED -ne 0 ]; then echo "${R}Setup finished with failures (see above).${N}"; exit 1; fi
-echo "${G}SOLARIS_Analysis is ready.${N} Try: solaris help"
+echo "${G}SOLARIS_Analysis is ready.${N} Try: Solaris help"

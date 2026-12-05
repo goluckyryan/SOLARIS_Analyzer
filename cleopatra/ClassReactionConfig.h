@@ -20,7 +20,6 @@ struct Recoil {
   bool enabled = true;          /// config.jsonc: "enabled"
   std::string side = "both";    /// config.jsonc: "both" | "upstream" | "downstream"
   double weight = 1.0;          /// config.jsonc: relative yield in the simulation
-  bool weightFromDWBA = false;  /// config.jsonc: "weight": "DWBA" -> integrated DWBA cross-section
 
   Isotope light;
   unsigned short lightA, lightZ; 
@@ -90,8 +89,6 @@ class ReactionConfig {
 
 public:
   ReactionConfig(){}
-  ReactionConfig(TString configTxt){ LoadReactionConfig(configTxt);}
-  ReactionConfig(TMacro * macro){ LoadReactionConfig(macro);}
   ~ReactionConfig(){}
 
   Isotope beam;
@@ -100,7 +97,8 @@ public:
   float beamEnergy;         ///MeV/u
   float beamEnergySigma;    ///beam-energy_sigma_in_MeV/u
   float beamTheta;          ///beam-angle_in_mrad
-  float beamThetaSigma;     ///beam-emittance_in_mrad
+  float beamThetaSigma;     ///beam-emittance_in_mrad (spread in both x' and y')
+  float beamPhi;            ///beam tilt in the y-z plane, mrad (beamTheta: tilt in the x-z plane)
   float beamX;              ///x_offset_of_Beam_in_mm
   float beamY;              ///y_offset_of_Beam_in_mm
   float beamXSigma = 0;     ///config.jsonc: beam spot width in x, mm
@@ -125,8 +123,6 @@ public:
                          int recoilA, int recoilZ, 
                          float beamEnergy_AMeV);
 
-  bool LoadReactionConfig(TString fileName);
-  bool LoadReactionConfig(TMacro * macro);
 
   void Print(int ID = -1, bool withEx = true) const;
   
@@ -155,165 +151,10 @@ inline void ReactionConfig::SetReactionSimple(int beamA, int beamZ,
   beamEnergySigma = 0;
   beamTheta = 0;    
   beamThetaSigma = 0;   
+  beamPhi = 0;
   beamX = 0;            
   beamY = 0;            
 
-}
-
-inline bool ReactionConfig::LoadReactionConfig(TString fileName){
-  TMacro * haha = new TMacro();
-  if( haha->ReadFile(fileName) > 0 ) {
-    if( LoadReactionConfig(haha) ){
-      delete haha;
-      return true;
-    }else{
-      delete haha;
-      return false;
-    }
-  }else{
-    delete haha;
-    return false;
-  }
-}
-
-inline bool ReactionConfig::LoadReactionConfig(TMacro * macro){
-
-  if( macro == NULL ) return false;
-
-  int recoilFlag = 0;
-  int recoilLine = 0;
-
-  int numLine = macro->GetListOfLines()->GetSize();
-
-  for( int i = 0; i < numLine; i ++){
-
-    std::string line = macro->GetListOfLines()->At(i)->GetName();
-    if( AnalysisLib::isEmptyOrSpaces(line) ) continue;
-
-    std::vector<std::string> str =AnalysisLib::SplitStr(line, " ");
-    // printf("%d |%s|%d|%d\n", i,  str[0].c_str(), recoilFlag, recoilLine);
-
-    if( str[0].find("####") != std::string::npos ) break;
-    if( str[0].find("#---") != std::string::npos ) continue;
-    if( str[0].find("#===") != std::string::npos ) {
-      recoilFlag ++;
-      recoilLine = 0;
-      recoil.push_back(Recoil());
-      exList.push_back(ExcitedEnergies());
-      continue;
-    }
-
-    if( recoilFlag == 0 ){
-      if( recoilLine == 0 ) {
-        beam.SetIsoByName(str[0]);
-        beamA = beam.A;
-        beamZ = beam.Z;
-      }
-      if( recoilLine == 1 ) beamEx          = atof(str[0].c_str());
-      if( recoilLine == 2 ) beamEnergy      = atof(str[0].c_str());
-      if( recoilLine == 3 ) beamEnergySigma = atof(str[0].c_str());
-      if( recoilLine == 4 ) beamTheta       = atof(str[0].c_str());
-      if( recoilLine == 5 ) beamThetaSigma  = atof(str[0].c_str());
-      if( recoilLine == 6 ) beamX = atof(str[0].c_str());
-      if( recoilLine == 7 ) beamY = atof(str[0].c_str());
-
-      if( recoilLine ==  8 ) {
-        target.SetIsoByName(str[0]);
-        targetA = target.A;
-        targetZ = target.Z;
-      }
-      if( recoilLine ==  9 ) isTargetScattering    = str[0].compare("true")  == 0 ? true: false;
-      if( recoilLine == 10 ) targetDensity         = atof(str[0].c_str());
-      if( recoilLine == 11 ) targetThickness       = atof(str[0].c_str());
-      if( recoilLine == 12 ) beamStoppingPowerFile = str[0];
-
-      if( recoilLine == 13 ) numEvents = atoi(str[0].c_str());
-      if( recoilLine == 14 ) isRedo    = str[0].compare("true" ) == 0 ? true : false;
-    }
-
-    if( recoilFlag > 0 ){
-
-      unsigned ID = recoilFlag - 1;
-      if( recoilLine == 0 ) {
-        recoil[ID].light.SetIsoByName(str[0]);
-        recoil[ID].lightA  = recoil[ID].light.A;
-        recoil[ID].lightZ  = recoil[ID].light.Z;
-      }
-      if( recoilLine == 1 ) recoil[ID].lightStoppingPowerFile = str[0];
-      if( recoilLine == 2 ) recoil[ID].heavyStoppingPowerFile = str[0];
-      if( recoilLine == 3 ) recoil[ID].isDecay = str[0].compare("true")  == 0 ? true : false;
-      if( recoilLine == 4 ) recoil[ID].decayA  = atoi(str[0].c_str());
-      if( recoilLine == 5 ) recoil[ID].decayZ  = atoi(str[0].c_str());
-
-      if( recoilLine > 5 && str.size() == 4) {
-        if( str[0].find('#') != std::string::npos) continue;
-        if( str[0] == "IAEA"){
-                    
-          recoil[ID].heavyA = beamA + targetA - recoil[ID].lightA;
-          recoil[ID].heavyZ = beamZ + targetZ - recoil[ID].lightZ;
-          printf(">>>>>>>>>>>>> Retrieving Ex data from IAEA website....\n");
-          std::string scriptPath = "../WebSimHelper/getEx.py " + std::to_string(recoil[ID].heavyA) + " " + std::to_string(recoil[ID].heavyZ) + " " + str[2];
-          std::vector<std::string> output = AnalysisLib::executePythonScript(scriptPath);
-
-          if( output.size() > 1 ){
-            for( size_t dudu = 1 ; dudu < output.size(); dudu ++ ){
-              printf("%s", output[dudu].c_str());
-              std::vector<std::string> dondon = AnalysisLib::SplitStr(output[dudu], " ");
-
-              if( str[1].find("all") == std::string::npos){ // only comfirm states
-                if(dondon[2].find(')') != std::string::npos  ) continue;
-                if(dondon[2].find('N') != std::string::npos  ) continue;
-                // printf("kdlsakdas ---- %s\n", str[1].c_str());
-
-                if(str[1] == "+" && dondon[2].find('+') != std::string::npos  ){
-                  // printf(" only comfim + states\n");
-                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
-                }
-                if(str[1] == "-" && dondon[2].find('-') != std::string::npos  ){
-                  // printf(" only comfim - states\n");
-                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
-                }
-                if( str[1] == "known"  ){
-                  // printf(" All comfim state\n");
-                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
-                }
-
-              }else{
-                if(str[1] == "+all" && dondon[2].find('+') != std::string::npos  ){
-                  // printf(" All state : %s\n", str[1].c_str());
-                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
-                }
-                if(str[1] == "-all" && dondon[2].find('-') != std::string::npos  ){
-                  // printf(" All state : %s\n", str[1].c_str());
-                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
-                }
-                if( str[1] == "all" ){
-                  // printf(" All state \n");
-                  exList[ID].Add( atof(dondon[1].c_str())/1000., 1.0, 1.0, atof(str[3].c_str()));
-                }
-
-              }
-            }
-          }else{
-            printf(" No states found from IAEA database, assume ground state.");
-            exList[ID].Add( 0, 1.0, 1.0, 0.01);
-          }
-        }else{
-          exList[ID].Add( atof(str[0].c_str()), atof(str[1].c_str()), atof(str[2].c_str()), atof(str[3].c_str()));
-        }
-      }
-
-    }
-
-    recoilLine ++;
-    
-  }
-
-  for( size_t i = 0; i < recoil.size(); i++){
-    recoil[i].heavyA = beamA + targetA - recoil[i].lightA;
-    recoil[i].heavyZ = beamZ + targetZ - recoil[i].lightZ;
-  }
-  return true;
 }
 
 inline void ReactionConfig::Print(int ID, bool withEx) const{
@@ -326,7 +167,7 @@ inline void ReactionConfig::Print(int ID, bool withEx) const{
   printf("================================= Beam\n");
   printf("   beam : A = %3d, Z = %2d, Ex = %.2f MeV\n", beamA, beamZ, beamEx);
   printf(" beam Energy : %.2f +- %.2f MeV/u, dE/E = %5.2f %%\n", beamEnergy, beamEnergySigma, beamEnergySigma/beamEnergy);
-  printf("       Angle : %.2f +- %.2f mrad\n", beamTheta, beamThetaSigma);
+  printf("       Angle : x-z %.2f, y-z %.2f, +- %.2f mrad\n", beamTheta, beamPhi, beamThetaSigma);
   printf("      offset : (x,y) = (%.2f, %.2f) mmm \n", beamX, beamY);
 
   printf("================================= Target\n");

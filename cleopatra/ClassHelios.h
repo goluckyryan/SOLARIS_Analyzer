@@ -77,13 +77,11 @@ class HELIOS{
 public:
 
   HELIOS();
-  HELIOS(std::string detGeoFile, unsigned short ID);
   HELIOS(const DetGeo & geo, unsigned short ID);
   ~HELIOS();
   
   void SetCoincidentWithRecoil(bool TorF){ this->isCoincidentWithRecoil = TorF;}
   bool GetCoincidentWithRecoil(){return this->isCoincidentWithRecoil;}
-  bool SetDetectorGeometry(std::string filename, unsigned short ID);
   bool SetDetectorGeometry(const DetGeo & geo, unsigned short ID);   /// e.g. Config::detGeo
   void SetBeamPosition(double x, double y) { xOff = x; yOff = y;}
   
@@ -178,11 +176,6 @@ HELIOS::HELIOS(){
   Clear();
 }
 
-HELIOS::HELIOS(std::string detGeoFile, unsigned short ID){
-  Clear();
-  SetDetectorGeometry(detGeoFile, ID);
-}
-
 HELIOS::HELIOS(const DetGeo & geo, unsigned short ID){
   Clear();
   SetDetectorGeometry(geo, ID);
@@ -236,23 +229,6 @@ void HELIOS::OverrideDetectorDistance(double perpDist){
 void HELIOS::OverrideDetectorFacing(bool isOutside){
    this->array.detFaceOut = isOutside;
    printf(" Detectors are facing %s\n", array.detFaceOut ? "outside": "inside" );
-}
-
-bool HELIOS::SetDetectorGeometry(std::string filename, unsigned short ID){
-
-  if( detGeo.LoadDetectorGeo(filename, false)) {
-
-    array = detGeo.array[ID];
-    aux = detGeo.aux[ID];
-    isCoincidentWithRecoil = detGeo.aux[ID].isCoincident;
-    isDetReady = true;
-
-  }else{
-    printf("cannot read file %s.\n", filename.c_str());
-    isDetReady = false;
-  }
-  
-  return isDetReady;  
 }
 
 bool HELIOS::SetDetectorGeometry(const DetGeo & geo, unsigned short ID){
@@ -322,8 +298,14 @@ int HELIOS::CheckDetAcceptance(){
   // -2 ========= when recoil direction is not same side of array
   if( array.firstPos > 0 && orbitb.z < 0 ) {acceptanceCode = -2; return acceptanceCode;}
 
-  // -11 ======== rho is too small
-  if( 2 * orbitb.rho < array.detPerpDist ) { acceptanceCode = -11; return acceptanceCode;} 
+  // -11 ======== rho is too small: the orbit (diameter 2 rho, from the vertex) reaches no detector plane.
+  //               With a beam offset the nearest plane is closer than detPerpDist.
+  double aMin = array.detPerpDist;
+  for( int k = 0; k < array.rowDet; k++ ){
+    double phiD = TMath::TwoPi()/array.rowDet * k;
+    aMin = TMath::Min(aMin, array.detPerpDist - (xOff * TMath::Cos(phiD) + yOff * TMath::Sin(phiD)));
+  }
+  if( 2 * orbitb.rho < aMin ) { acceptanceCode = -11; return acceptanceCode;} 
   
   // -15 ========= if detRowID == -1, should be (2 * orbitb.rho < perpDist)
   if( orbitb.detRowID == -1 ) {acceptanceCode = -15; return acceptanceCode;}
@@ -332,14 +314,13 @@ int HELIOS::CheckDetAcceptance(){
   if( array.detFaceOut && detGeo.bore < 2 * orbitb.rho) { acceptanceCode = -10; return acceptanceCode;} 
   
   // -14 ========== check particle-B hit radius on recoil dectector
-  if( isCoincidentWithRecoil && orbitB.R > aux.outerRadius  ) {acceptanceCode = -14; return acceptanceCode;} 
-
-  //if( isCoincidentWithRecoil && (orbitB.R > rhoRecoilout || orbitB.R < rhoRecoilin) ) return -14;
+  if( isCoincidentWithRecoil && (orbitB.R > aux.outerRadius || orbitB.R < aux.innerRadius) ) {acceptanceCode = -14; return acceptanceCode;} 
   
-  // -12 ========= check is particle-b was blocked by recoil detector
+  // -12 ========= check is particle-b was blocked by recoil detector (it passes through the central hole)
   rhoHit = GetR(aux.detPos);
-  if( orbitb.z > 0 && aux.detPos > 0 && orbitb.z > aux.detPos && rhoHit < aux.outerRadius ) { acceptanceCode = -12; return acceptanceCode;}
-  if( orbitb.z < 0 && aux.detPos < 0 && orbitb.z < aux.detPos && rhoHit < aux.outerRadius ) { acceptanceCode = -12; return acceptanceCode;}
+  bool onRecoil = aux.innerRadius <= rhoHit && rhoHit < aux.outerRadius;
+  if( orbitb.z > 0 && aux.detPos > 0 && orbitb.z > aux.detPos && onRecoil ) { acceptanceCode = -12; return acceptanceCode;}
+  if( orbitb.z < 0 && aux.detPos < 0 && orbitb.z < aux.detPos && onRecoil ) { acceptanceCode = -12; return acceptanceCode;}
   
   // -13 ========= not more than 3 loops
   if( orbitb.loop > 3 ) {acceptanceCode = -13; return acceptanceCode;}
@@ -373,7 +354,7 @@ int HELIOS::CheckDetAcceptance(){
     for( int i = 0; i < array.colDet; i++){
       if( array.detPos[i] - array.detLength <= orbitb.z && orbitb.z <= array.detPos[i]) {
         orbitb.detID = i;
-        detX = ( orbitb.z - (array.detPos[i] + array.detLength/2 ))/ array.detLength * 2 ;// range from -1 , 1 
+        detX = ( orbitb.z - (array.detPos[i] - array.detLength/2 ))/ array.detLength * 2 ;// range from -1 , 1; the detector spans [detPos - L, detPos]
         acceptanceCode = 1; 
         return acceptanceCode;
       }
@@ -383,7 +364,7 @@ int HELIOS::CheckDetAcceptance(){
       if( array.detPos[i] <= orbitb.z && orbitb.z <= array.detPos[i] + array.detLength)  {
         ///printf(" %d | %f < z = %f < %f \n", i,  array.detPos[i], orbitb.z, array.detPos[i]+length); 
         orbitb.detID = i;
-        detX = ( orbitb.z - (array.detPos[i] - array.detLength/2 ))/ array.detLength*2 ;// range from -1 , 1 
+        detX = ( orbitb.z - (array.detPos[i] + array.detLength/2 ))/ array.detLength*2 ;// range from -1 , 1; the detector spans [detPos, detPos + L]
         acceptanceCode = 1; 
         return acceptanceCode;
       }
@@ -449,6 +430,8 @@ int HELIOS::CalArrayHit(TLorentzVector Pb, bool debug){
    rhoHit = TMath::QuietNaN();
    
    CalTrajectoryPara(Pb, true);
+   orbitb.z = TMath::QuietNaN();   /// stays NaN when no detector plane is reached (was the previous event's)
+   orbitb.loop = -1;
    
    int targetLoop = 1;
    int inOut = array.detFaceOut == true ? 1: 0; //1 = from Outside, 0 = from inside
@@ -463,47 +446,60 @@ int HELIOS::CalArrayHit(TLorentzVector Pb, bool debug){
       printf("-----------------------------------\n");
    }
 
+   /// Where the helix crosses each detector plane x cos(phiD) + y sin(phiD) = detPerpDist (lab frame)
+   /// during the first loop. With the phase psi = 2 pi z / z0, the distance from the vertex along the
+   /// plane normal is  rho [ sin(psi - s dphi) + s sin(dphi) ]  (s = BfieldSign, dphi = phi - phiD; see
+   /// XPos, YPos), so  sin(psi - s dphi) = aEff/rho - s sin(dphi) = sin(h)  has two solutions per loop:
+   ///   psi = s dphi + h       moving outward through the plane: hits a detector facing in
+   ///   psi = s dphi + pi - h  moving inward  through the plane: hits a detector facing out
+   /// The hit is the earliest crossing, from the facing side, that lands inside the detector width.
+   /// If no crossing lands inside a width, keep the crossing that bounds the inner region (latest
+   /// inward / earliest outward crossing) so that CheckDetAcceptance reports the gap (-3).
    std::vector<double> zPossible;
    std::vector<int> dID; //detRowID
-   
-   int iStart = ( detGeo.BfieldSign == 1 ? 0 : -array.rowDet );
-   int iEnd = ( detGeo.BfieldSign == 1 ? 2 * array.rowDet : array.rowDet );   
-   for( int i = iStart; i < iEnd ; i++){
-      
+   std::vector<bool> inWidth;
+   const int s = detGeo.BfieldSign;
+
+   for( int i = 0; i < array.rowDet ; i++){
+
       double phiD = TMath::TwoPi()/array.rowDet * i ;
       double dphi = orbitb.phi - phiD;
-      double aEff = array.detPerpDist - (xOff * TMath::Cos(phiD) + yOff * TMath::Sin(phiD)); 
-      double hahaha = asin( aEff/ orbitb.rho - detGeo.BfieldSign * sin(dphi));
-      
-      int n = 2*targetLoop + inOut; 
-      
-      double zP = orbitb.z0 /TMath::TwoPi() * ( detGeo.BfieldSign * dphi + n * TMath::Pi() + pow(-1, n) * hahaha );
-      
+      double aEff = array.detPerpDist - (xOff * TMath::Cos(phiD) + yOff * TMath::Sin(phiD));
+      double hahaha = asin( aEff/ orbitb.rho - s * sin(dphi));
+      if( TMath::IsNaN(hahaha) ) continue;   /// the circle never reaches this plane
+
+      double psi = s * dphi + (inOut == 1 ? TMath::Pi() - hahaha : hahaha);
+      psi = fmod(psi, TMath::TwoPi());
+      if( psi <= 0 ) psi += TMath::TwoPi();
+      double zP = orbitb.z0 / TMath::TwoPi() * ( psi + TMath::TwoPi() * (targetLoop - 1) );
+
+      double xP = GetXPos(zP) ;
+      double yP = GetYPos(zP) ;
+      double tang = - xP * sin(phiD) + yP * cos(phiD);
+
       if( debug ) {
-         double xP = GetXPos(zP) ;
-         double yP = GetYPos(zP) ;
-         printf("phiD: %4.0f, dphi: %6.1f, mod(pi): %6.1f, Loop : %9.5f, zHit : %8.3f mm, (x,y) = (%7.2f, %7.2f) \n",
-                  phiD * TMath::RadToDeg(), 
-                  (orbitb.phi-phiD) * TMath::RadToDeg(), 
-                  fmod(orbitb.phi-phiD, TMath::Pi())*TMath::RadToDeg(),
-                  zP/orbitb.z0, zP, xP, yP );
+         printf("phiD: %4.0f, dphi: %6.1f, Loop : %9.5f, zHit : %8.3f mm, (x,y) = (%7.2f, %7.2f), tang = %6.2f \n",
+                  phiD * TMath::RadToDeg(), dphi * TMath::RadToDeg(), zP/orbitb.z0, zP, xP, yP, tang );
       }
-      
-      ///Selection
-      if( !TMath::IsNaN(zP) && 0 < zP/orbitb.z0 && TMath::Max(0, targetLoop-1) < zP/orbitb.z0 && zP/orbitb.z0 < targetLoop ) {
-         zPossible.push_back(zP);
-         dID.push_back(i);
-      }
+
+      zPossible.push_back(zP);
+      dID.push_back(i);
+      inWidth.push_back( fabs(tang) <= array.detWidth/2 );
    }
 
+   bool anyInWidth = false;
+   for( bool w : inWidth ) anyInWidth = anyInWidth || w;
+
    if( debug ) printf("-----------------------------------\n");
-   double dMin = 1;   
+   double dMin = 1e9;
    for( int i = 0; i < (int) zPossible.size(); i++){
-      
-      double dd = abs(zPossible[i]/orbitb.z0 - (targetLoop - (1-inOut)));
-      
+
+      if( anyInWidth && !inWidth[i] ) continue;
+      double loopFrac = zPossible[i]/orbitb.z0 - (targetLoop - 1);
+      double dd = anyInWidth || inOut == 0 ? loopFrac : 1 - loopFrac;
+
       if( debug ) printf(" %d | zP : %8.3f mm; loop : %9.5f ", i, zPossible[i], zPossible[i]/orbitb.z0);
-      
+
       if( dd < dMin) {
          orbitb.z    = zPossible[i];
          dMin = dd;

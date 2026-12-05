@@ -34,7 +34,7 @@ void PrintEZPlotPara(TransferReaction tran, HELIOS helios){
   // printf("    e-z intercept (ground state) : %f MeV\n", intercept); 
 }
 
-void Transfer(
+int Transfer(
          std::string   configFile = "config.jsonc",
          TString      ptolemyRoot = "DWBA.root",
          TString     saveFileName = "transfer.root",
@@ -47,19 +47,13 @@ void Transfer(
   }catch( const jsonc::Error & e ){
     printf("\e[31m !!!!!! %s\e[0m\n", e.what());
     printf("Abort\n");
-    return;
+    return 1;
   }
   cfg.Print();
 
   DetGeo & detGeoConfig = cfg.detGeo;
   ReactionConfig & reactionConfig = cfg.reaction;
 
-  /// target energy loss / straggling is not implemented in this simulation yet (the code is
-  /// commented out and the SRIM tables are not in the repo); refuse rather than ignore the switch
-  if( reactionConfig.isTargetScattering ){
-    printf("\e[31m !!!!!! target.scattering = true is not implemented in SimTransfer yet; set it to false. Abort.\e[0m\n");
-    return;
-  }
   const std::string & basicConfig = configFile;   /// for messages
 
   /// seed : the argument when given (>= 0), else "simulation.seed" from config.jsonc
@@ -105,7 +99,7 @@ void Transfer(
       if( side == "both" || (side == "upstream" && arr.firstPos < 0) || (side == "downstream" && arr.firstPos > 0) ) allowedArrays[k].push_back(a);
     }
     /// Config::Fill() guarantees at least one, but be explicit
-    if( allowedArrays[k].empty() ){ printf("\e[31m !!!!!! %s has no enabled array on side %s. Abort.\e[0m\n", reactionConfig.recoil[i].name.c_str(), side.c_str()); return; }
+    if( allowedArrays[k].empty() ){ printf("\e[31m !!!!!! %s has no enabled array on side %s. Abort.\e[0m\n", reactionConfig.recoil[i].name.c_str(), side.c_str()); return 1; }
   }
 
   /// The nominal reaction per reaction: config beam energy, on axis. The real analysis can only
@@ -115,6 +109,39 @@ void Transfer(
 
   /// beam effects that change what reconstruction can know (greatPlan.md §1.5)
   const bool isBeamESpread = reactionConfig.beamEnergySigma != 0;
+  const bool isScattering  = reactionConfig.isTargetScattering;
+  const bool isTrueBeamDiff = isBeamESpread || isScattering;   /// the true beam at the vertex differs from the nominal
+
+  /// Target scattering: energy loss, energy straggling and angular straggling of the beam before the
+  /// vertex and of the light and heavy particle after it, from the tables of `Solaris stopping`
+  /// (stopping/<ion>_in_<material>.txt next to the config).
+  TargetScattering msA;
+  std::vector<TargetScattering> msb(numTransfer), msB(numTransfer);
+  if( isScattering ){
+    const size_t slash = configFile.rfind('/');
+    const std::string dir = slash == std::string::npos ? "" : configFile.substr(0, slash + 1);
+    bool ok = msA.LoadTable(dir + reactionConfig.beamStoppingPowerFile);
+    for( unsigned short k = 0; k < numTransfer; k++ ){
+      const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
+      if( !msb[k].LoadTable(dir + rc.lightStoppingPowerFile) ) ok = false;
+      if( !msB[k].LoadTable(dir + rc.heavyStoppingPowerFile) ) ok = false;
+    }
+    if( !ok ){
+      printf("\e[31m !!!!!! target scattering needs the stopping tables above: run `Solaris stopping %s`. Abort.\e[0m\n", configFile.c_str());
+      delete [] transfer; delete [] nominal; delete [] decay;
+      return 1;
+    }
+    std::string lossOnly;   /// particles whose table (SRIM) has no straggling data
+    if( !msA.HasStraggling() ) lossOnly += " " + reactionConfig.beam.Name;
+    for( unsigned short k = 0; k < numTransfer; k++ ){
+      const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
+      if( !msb[k].HasStraggling() ) lossOnly += " " + rc.light.Name;
+      if( !msB[k].HasStraggling() ) lossOnly += " " + rc.name + ":heavy";
+    }
+    printf("----- target scattering on: %s, %.4g g/cm3 x %.4g um; energy loss + energy and angular straggling%s%s\n",
+           cfg.materialName.c_str(), reactionConfig.targetDensity, reactionConfig.targetThickness * 1e4,
+           lossOnly.empty() ? "" : "; energy loss only (SRIM table) for:", lossOnly.c_str());
+  }
   const bool isBeamOffset  = reactionConfig.beamX != 0 || reactionConfig.beamY != 0 ||
                              reactionConfig.beamXSigma != 0 || reactionConfig.beamYSigma != 0;
 
@@ -135,60 +162,121 @@ void Transfer(
 
   bool *useDWBA = new bool[numTransfer];
   for( int i = 0; i < numTransfer; i++ ) useDWBA[i] = false;
+  bool isDWBARun = false;   /// at least one config level got a DWBA channel
 
   /// dwbaFuncIndex[reaction][ExID] = index of that level's thetaCM TF1 in the DWBA file's
-  /// thetaCM_TF1 list. The list holds every DWBA calculation of every reaction in file order, so
-  /// a reaction's ExID is NOT an index into it once more than one reaction is in the DWBA file.
+  /// thetaCM_TF1 list, or -1 (no channel: isotropic). The list holds every DWBA calculation of every
+  /// reaction in file order, so a reaction's ExID is NOT an index into it.
   std::vector<std::vector<int>> dwbaFuncIndex(numTransfer);
-  
+  for( int j = 0; j < numTransfer; j++ ) dwbaFuncIndex[j].assign(transfer[j].GetExList()->ExList.size(), -1);
+
   if( distFile->IsOpen() ) {
     printf("\e[32m#################################### Load DWBA input : %s  \e[0m\n", ptolemyRoot.Data());
-    printf("--------- Found DWBA thetaCM distributions.\n"); 
-    printf("          Checking DWBA matches withe %s.\n",  basicConfig.c_str()); 
 
     distList = (TObjArray *) distFile->FindObjectAny("thetaCM_TF1"); // the function List
-    dwbaExList = (TMacro *) distFile->FindObjectAny("ExList");   
+    dwbaExList = (TMacro *) distFile->FindObjectAny("ExList");
+    dwbaReactList = (TMacro *) distFile->FindObjectAny("ReactionList");
+    if( !distList || !dwbaExList || !dwbaReactList ){
+      printf("\e[31m%s has no thetaCM_TF1 / ExList / ReactionList (made by ExtractXSec or ExtractXSecFromText).\e[0m\n", ptolemyRoot.Data());
+      delete [] transfer; delete [] nominal; delete [] decay;
+      return 1;
+    }
     dwbaExList_Used.AddLine(dwbaExList->GetListOfLines()->At(0)->GetName());
-    dwbaReactList = (TMacro *) distFile->FindObjectAny("ReactionList");   
 
-    int numEx = dwbaExList->GetListOfLines()->GetSize() - 1 ;
-    
-    ExcitedEnergies * dwbaExTemp = new ExcitedEnergies[numTransfer];
+    /// The levels of config.jsonc decide what is simulated (greatPlan.md S6b). DWBA gives the thetaCM
+    /// distribution and the cross-section of the levels it has a channel for (same reaction, |dEx| <= 1 keV).
+    ///  - a config level without a channel: isotropic, xsec = config xsec x mean DWBA xsec of the
+    ///    reaction's matched levels (its config xsec is relative to an average DWBA level);
+    ///  - a channel without a config level: not simulated;
+    ///  - elastic / inelastic channels: never used;
+    ///  - two channels for one level, or a reaction without any channel while others have one: refused
+    ///    (there is no right choice to make here; SolSim's Simulate dialog resolves them).
+    struct Chan { int func; double Ex, xsec; std::string line; };
+    std::vector<std::vector<Chan>> chans(numTransfer);
+    const int numEx = dwbaExList->GetListOfLines()->GetSize() - 1;
+    for( int i = 1; i <= numEx; i++ ){
+      const std::string line = dwbaReactList->GetListOfLines()->At(i-1)->GetName();
+      const std::string temp = dwbaExList->GetListOfLines()->At(i)->GetName();
+      if( temp.empty() || temp[0] == '/' ) continue;
+      /// "30Si(d,p)31Si(1/2+ 0.000) ELAB= 20.000" (transfer); "d + 32Si" (elastic); "32Si(d,d)32Si(2+ 1.9) ..."
+      const size_t c1 = line.find(')');
+      const size_t o1 = line.find('(');
+      const size_t o2 = c1 == std::string::npos ? std::string::npos : line.find('(', c1);
+      std::string name = o2 == std::string::npos ? line.substr(0, line.find(' ')) : line.substr(0, o2);
+      bool transferCh = false;
+      if( o1 != std::string::npos && c1 != std::string::npos && c1 > o1 ){
+        const std::string ab = line.substr(o1 + 1, c1 - o1 - 1);
+        const size_t comma = ab.find(',');
+        transferCh = comma != std::string::npos && ab.substr(0, comma) != ab.substr(comma + 1);
+      }
+      if( !transferCh ){ printf("  DWBA %2d | %-40s not a transfer: not used\n", i, line.c_str()); continue; }
+      int j = -1;
+      for( int k = 0; k < numTransfer; k++ ) if( name == transfer[k].GetReactionName().Data() ){ j = k; break; }
+      if( j < 0 ){ printf("  DWBA %2d | %-40s not an enabled reaction of %s: not used\n", i, line.c_str(), basicConfig.c_str()); continue; }
+      std::vector<std::string> tempStr = AnalysisLib::SplitStr(temp, " ");
+      chans[j].push_back({i - 1, atof(tempStr[0].c_str()), atof(tempStr[1].c_str()), line});
+    }
 
-    for( int i = 1; i <= numEx ; i++){
-      std::string reactionName = dwbaReactList->GetListOfLines()->At(i-1)->GetName();
-      printf(" %d | Checking %s from DWBA \n", i, reactionName.c_str());
-      for( int j = 0; j < numTransfer; j++){
-        //Check DWBA reaction is same as transfer setting
-        if( reactionName.find( transfer[j].GetReactionName().Data() ) != std::string::npos) {
-          printf("    >>> found %s in %s\n", transfer[j].GetReactionName().Data(), basicConfig.c_str());
-          std::string temp = dwbaExList->GetListOfLines()->At(i)->GetName();
-          dwbaReactList_Used.AddLine((reactionName + " | " + std::to_string(j)).c_str());
-          dwbaExList_Used.AddLine(temp.c_str());
-          if( temp[0] == '/' ) continue;
-          std::vector<std::string> tempStr = AnalysisLib::SplitStr(temp, " ");
-          dwbaExTemp[j].Add( atof(tempStr[0].c_str()), atof(tempStr[1].c_str()), 1.0, 0.00);
-          dwbaFuncIndex[j].push_back(i-1); /// ExList line i (line 0 is the header) <-> TF1 i-1
+    std::vector<bool> chanUsed;
+    for( int j = 0; j < numTransfer; j++ ){
+      std::vector<EnergyLevel> & lv = transfer[j].GetExList()->ExList;
+      std::vector<bool> used(chans[j].size(), false);
+      double sumX = 0; int nMatch = 0;
+      std::vector<double> dwbaX(lv.size(), 0);
+      for( size_t k = 0; k < lv.size(); k++ ){
+        int hit = -1, nHit = 0;
+        for( size_t c = 0; c < chans[j].size(); c++ ){
+          if( std::fabs(chans[j][c].Ex - lv[k].Ex) <= 0.0011 ){ hit = c; nHit++; }
+        }
+        if( nHit > 1 ){
+          printf("\e[31m !!!!!! %s Ex = %.3f MeV: %d DWBA channels (different spin / orbital). Keep one in the DWBA file. Abort.\e[0m\n",
+                 transfer[j].GetReactionName().Data(), lv[k].Ex, nHit);
+          delete [] transfer; delete [] nominal; delete [] decay; delete [] useDWBA;
+          return 1;
+        }
+        if( hit >= 0 ){
+          used[hit] = true;
+          dwbaFuncIndex[j][k] = chans[j][hit].func;
+          dwbaX[k] = chans[j][hit].xsec;
+          sumX += dwbaX[k]; nMatch++;
+          dwbaReactList_Used.AddLine((chans[j][hit].line + " | " + std::to_string(j)).c_str());
+          dwbaExList_Used.AddLine(dwbaExList->GetListOfLines()->At(chans[j][hit].func + 1)->GetName());
+        }
+      }
+      for( size_t c = 0; c < chans[j].size(); c++ ){
+        if( !used[c] ) printf("  %s: DWBA channel Ex = %.3f MeV is not a level in %s: not simulated\n",
+                              transfer[j].GetReactionName().Data(), chans[j][c].Ex, basicConfig.c_str());
+      }
+      if( nMatch == 0 ) continue;
+      useDWBA[j] = true;
+      isDWBARun = true;
+      const double mean = sumX / nMatch;
+      for( size_t k = 0; k < lv.size(); k++ ){
+        if( dwbaFuncIndex[j][k] >= 0 ){
+          printf("  %s Ex = %.3f MeV: DWBA, xsec %.4g mb\n", transfer[j].GetReactionName().Data(), lv[k].Ex, dwbaX[k]);
+          lv[k].xsec = dwbaX[k];
         }else{
-          printf("    XXX Not found\n");
+          printf("  %s Ex = %.3f MeV: no DWBA channel: isotropic, xsec %.4g x mean DWBA %.4g mb\n",
+                 transfer[j].GetReactionName().Data(), lv[k].Ex, lv[k].xsec, mean);
+          lv[k].xsec *= mean;
         }
       }
     }
 
-    for( int i = 0; i < numTransfer; i++ ){
-      if( dwbaExTemp[i].ExList.size() > 0 ) {
-        transfer[i].GetExList()->Clear();
-        for( size_t j = 0 ; j < dwbaExTemp[i].ExList.size(); j ++ ){
-          transfer[i].GetExList()->Add( dwbaExTemp[i].ExList[j].Ex, dwbaExTemp[i].ExList[j].xsec, 1.0, 0.00);
+    if( !isDWBARun ){
+      printf("\e[33m------- %s has no transfer channel for any level of %s: DWBA not applied (isotropic, \"weight\" numbers).\e[0m\n",
+             ptolemyRoot.Data(), basicConfig.c_str());
+    }else{
+      for( int j = 0; j < numTransfer; j++ ){
+        if( !useDWBA[j] && !transfer[j].GetExList()->ExList.empty() ){
+          printf("\e[31m !!!!!! %s has no DWBA channel while other reactions have: its yield relative to theirs is unknown.\n"
+                 "        Add its channels to the DWBA file, disable it, or simulate without DWBA. Abort.\e[0m\n",
+                 transfer[j].GetReactionName().Data());
+          delete [] transfer; delete [] nominal; delete [] decay; delete [] useDWBA;
+          return 1;
         }
-        useDWBA[i] = true;
-      }else{
-        printf("Cannot match %s with DWBA, use Reaction Ex List\n", transfer[i].GetReactionName().Data());
-        useDWBA[i] = false;
       }
     }
-
-    delete [] dwbaExTemp;
 
   }else{
     printf("------- no DWBA input. Use the ExList from %s\n", basicConfig.c_str()); 
@@ -218,34 +306,29 @@ void Transfer(
   if( activeTransfer.empty() ){
     printf("\e[31m !!!!!! no reaction has any excited state. Nothing to simulate. Abort.\e[0m\n");
     delete [] transfer; delete [] decay; delete [] useDWBA;
-    return;
+    return 1;
   }
 
-  /// how often each reaction is generated: "weight" in config.jsonc, a number or "DWBA"
-  /// (the reaction's integrated DWBA cross-section: sum of xsec * SF over its DWBA levels)
+  /// how often each reaction is generated: without DWBA, "weight" in config.jsonc; with DWBA, the
+  /// reaction's cross-section (sum of xsec * SF over its levels, mb), and "weight" is not used
   std::vector<double> cumWeight;
   double totalWeight = 0;
-  printf("----- reaction weights\n");
+  printf("----- reaction weights%s\n", isDWBARun ? " (DWBA cross-sections, mb; \"weight\" not used)" : "");
   for( int k : activeTransfer ){
     const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
     double w = rc.weight;
-    if( rc.weightFromDWBA ){
-      if( !useDWBA[k] ){
-        printf("\e[31m !!!!!! %s: \"weight\": \"DWBA\" but this reaction is not in the DWBA file (%s). Abort.\e[0m\n", rc.name.c_str(), ptolemyRoot.Data());
-        delete [] transfer; delete [] decay; delete [] useDWBA;
-        return;
-      }
+    if( isDWBARun ){
       w = 0;
       for( const auto & lv : transfer[k].GetExList()->ExList ) w += lv.xsec * lv.SF;
     }
     if( !(w > 0) ){
       printf("\e[31m !!!!!! %s: weight %g is not > 0. Abort.\e[0m\n", rc.name.c_str(), w);
       delete [] transfer; delete [] decay; delete [] useDWBA;
-      return;
+      return 1;
     }
     totalWeight += w;
     cumWeight.push_back(totalWeight);
-    printf("   %-20s %s %10.4g\n", rc.name.c_str(), rc.weightFromDWBA ? "(DWBA)" : "      ", w);
+    printf("   %-20s %10.4g\n", rc.name.c_str(), w);
   }
 
   //*############################################# build tree
@@ -342,7 +425,7 @@ void Transfer(
 
   /// Ex and thetaCM reconstructed from (e, z), in up to four flavours (digios Transfer.h):
   ///   ExCal      nominal beam energy, vertex on axis   <-- what the real analysis can do
-  ///   ExCal_E    true event-by-event beam energy, on axis           (only with an energy spread)
+  ///   ExCal_E    true event-by-event beam energy at the vertex, on axis (with an energy spread or target scattering)
   ///   ExCal_XY   nominal beam energy, true vertex (beam spot)       (only with a beam offset/spot)
   ///   ExCal_EXY  true beam energy and true vertex                   (only with both)
   /// ExCal vs ExCal_E is the Ex resolution lost to the beam-energy spread; ExCal vs ExCal_XY the
@@ -353,29 +436,30 @@ void Transfer(
   double ExCal_EXY = TMath::QuietNaN(), thetaCMCal_EXY = TMath::QuietNaN();
   tree->Branch("ExCal",           &ExCal, "ExCal/D");
   tree->Branch("thetaCMCal", &thetaCMCal, "thetaCMCal/D");
-  if( isBeamESpread ){
+  if( isTrueBeamDiff ){
     tree->Branch("ExCal_E",           &ExCal_E, "ExCal_E/D");
     tree->Branch("thetaCMCal_E", &thetaCMCal_E, "thetaCMCal_E/D");
   }
   if( isBeamOffset ){
     tree->Branch("ExCal_XY",           &ExCal_XY, "ExCal_XY/D");
     tree->Branch("thetaCMCal_XY", &thetaCMCal_XY, "thetaCMCal_XY/D");
-    if( isBeamESpread ){
+    if( isTrueBeamDiff ){
       tree->Branch("ExCal_EXY",           &ExCal_EXY, "ExCal_EXY/D");
       tree->Branch("thetaCMCal_EXY", &thetaCMCal_EXY, "thetaCMCal_EXY/D");
     }
   }
   
-  // double TbLoss; /// energy loss of particle-b from target scattering
-  // double KEAnew; ///beam energy after target scattering
-  // double depth;  /// reaction depth;
-  // double Ecm;
-  // if( reactConfig.isTargetScattering ){
-  //   tree->Branch("depth",   &depth, "depth/D");
-  //   tree->Branch("TbLoss", &TbLoss, "TbLoss/D");
-  //   tree->Branch("KEAnew", &KEAnew, "KEAnew/D");
-  //   tree->Branch("Ecm",       &Ecm, "Ecm/D");
-  // }
+  double depthUm = 0;        /// reaction depth in the target, um
+  double KEAvertex = 0;      /// beam energy at the vertex, MeV/u
+  double thetaVertex = 0;    /// beam angle at the vertex, mrad
+  double TbLoss = 0, TBLoss = 0;   /// energy lost in the target by the light / heavy particle, MeV
+  if( isScattering ){
+    tree->Branch("depth",              &depthUm, "depth_um/D");
+    tree->Branch("beamKEAvertex",    &KEAvertex, "beamKEAvertex/D");
+    tree->Branch("beamThetaVertex", &thetaVertex, "beamThetaVertex_mrad/D");
+    tree->Branch("TbLoss",              &TbLoss, "TbLoss/D");
+    tree->Branch("TBLoss",              &TBLoss, "TBLoss/D");
+  }
 
   double decayTheta; /// the change of thetaB due to decay
   double xRecoil_d, yRecoil_d, rhoRecoil_d, Td;
@@ -464,56 +548,46 @@ void Transfer(
 
   listOfReaction.Write("ListOfReactions");
   
-  //======= function for e-z plot for ideal case
+  //======= e-z lines of constant thetaCM (ideal detector), for drawing by hand
+  ///  EZ_thetaCM: per reaction, TF1 "g_r<reaction>_th<deg>" for thetaCM = 0, 10, ..., 50 deg; x = z [mm], y = e [MeV]
+  ///  (the old loop used its index as both thetaCM in degrees and reaction number)
   printf("++++ generate functions\n");
   TObjArray * gList = new TObjArray();
-  gList->SetName("Constant thetaCM = 0 lines");
-  const int gxSize = numTransfer;
-  TF1 ** gx = new TF1*[gxSize];
+  gList->SetName("e-z lines of constant thetaCM");
   TString name;
-
-  for( int i = 0; i < gxSize; i++){
+  int nG = 0;
+  for( int i = 0; i < numTransfer; i++){
+    if( !listOfTransfer[i] ) continue;
     double mb = transfer[i].GetMass_b();
     double betaRect = transfer[i].GetReactionBeta();
     double gamma = transfer[i].GetReactionGamma();
     double slope = transfer[i].GetEZSlope(detGeoConfig.Bfield); /// MeV/mm
-
-    name.Form("g%d", i);     
-    gx[i] = new TF1(name, "([0]*TMath::Sqrt([1]+[2]*x*x)+[5]*x)/([3]) - [4]", -1000, 1000);      
-    double thetacm = i * TMath::DegToRad();
-    double gS2 = TMath::Power(TMath::Sin(thetacm)*gamma,2);
-    gx[i]->SetParameter(0, TMath::Cos(thetacm));
-    gx[i]->SetParameter(1, mb*mb*(1-gS2));
-    gx[i]->SetParameter(2, TMath::Power(slope/betaRect,2));
-    gx[i]->SetParameter(3, 1-gS2);
-    gx[i]->SetParameter(4, mb);
-    gx[i]->SetParameter(5, -gS2*slope);
-    gx[i]->SetNpx(1000);
-    gList->Add(gx[i]);
-    printf("/");
-    if( i > 1 && i % 40 == 0 ) printf("\n");
+    for( int thDeg = 0; thDeg <= 50; thDeg += 10 ){
+      name.Form("g_r%d_th%d", reactIdx[i], thDeg);
+      TF1 * g = new TF1(name, "([0]*TMath::Sqrt([1]+[2]*x*x)+[5]*x)/([3]) - [4]", -1000, 1000);
+      double thetacm = thDeg * TMath::DegToRad();
+      double gS2 = TMath::Power(TMath::Sin(thetacm)*gamma,2);
+      g->SetParameter(0, TMath::Cos(thetacm));
+      g->SetParameter(1, mb*mb*(1-gS2));
+      g->SetParameter(2, TMath::Power(slope/betaRect,2));
+      g->SetParameter(3, 1-gS2);
+      g->SetParameter(4, mb);
+      g->SetParameter(5, -gS2*slope);
+      g->SetNpx(1000);
+      gList->Add(g);
+      nG++;
+    }
   }
   gList->Write("EZ_thetaCM", TObject::kSingleKey);
-  printf(" %d constant thetaCM functions\n", gxSize);
-
-  for( int i = 0; i < gxSize; i++){
-    delete gx[i];
-  }
-  delete [] gx;
+  printf(" %d constant thetaCM functions\n", nG);
+  gList->Delete();
   delete gList;
 
-  //--- cal E-Z curve with finite detector correction
-  int numEx = 0;
-  for( int i = 0; i < numTransfer; i++){
-    if( !listOfTransfer[i] ) continue;
-    numEx += transfer[i].GetExList()->ExList.size();
-  }
-
+  //--- e-z curve of each level with the finite detector distance, one per array the reaction can
+  ///   reach (the distance differs between arrays): TGraph "fx_r<reaction>_ex<level>_a<array>"
   TObjArray * fxList = new TObjArray();
-  TGraph ** fx = new TGraph*[numEx];
   std::vector<double> px, py;
-  int countfx = 0;
-
+  int numEx = 0;
   count = 0;
   for( int i = 0; i < numTransfer; i++ ){
     if( !listOfTransfer[i] ) continue;
@@ -523,38 +597,36 @@ void Transfer(
     double slope = transfer[i].GetEZSlope(detGeoConfig.Bfield); /// MeV/mm
 
     for( size_t j = 0 ; j < transfer[i].GetExList()->ExList.size(); j++){
+      numEx++;
       double Ex = transfer[i].GetExList()->ExList[j].Ex;
       double kbCM = transfer[i].CalkCM(Ex);
-      double a = heliosArr[allowedArrays[i][0]].GetDetRadius();   /// the first array the reaction can reach
       double q = TMath::Sqrt(mb*mb + kbCM * kbCM );
-      px.clear();
-      py.clear();
-      countfx = 0;
-      for(int i = 0; i < 100; i++){
-        double thetacm = TMath::Pi()/TMath::Log(100) * (TMath::Log(100) - TMath::Log(100-i)) ;//using log scale, for more point in small angle.
-        double temp = TMath::TwoPi() * slope / betaRect / kbCM * a / TMath::Sin(thetacm); 
-        double pxTemp = betaRect /slope * (gamma * betaRect * q - gamma * kbCM * TMath::Cos(thetacm)) * (1 - TMath::ASin(temp)/TMath::TwoPi()) ;
-        double pyTemp = gamma * q - mb - gamma * betaRect * kbCM * TMath::Cos(thetacm);   
-        if( TMath::IsNaN(pxTemp) || TMath::IsNaN(pyTemp) ) continue;
-        px.push_back(pxTemp);
-        py.push_back(pyTemp);
-        countfx ++;
+      for( int arr : allowedArrays[i] ){
+        double a = heliosArr[arr].GetDetRadius();
+        px.clear();
+        py.clear();
+        for(int k = 0; k < 100; k++){
+          double thetacm = TMath::Pi()/TMath::Log(100) * (TMath::Log(100) - TMath::Log(100-k)) ;//using log scale, for more point in small angle.
+          double temp = TMath::TwoPi() * slope / betaRect / kbCM * a / TMath::Sin(thetacm);  /// = a / rho; a first-loop hit at distance a is short of a full turn by 2 asin(a / 2 rho)
+          double pxTemp = betaRect /slope * (gamma * betaRect * q - gamma * kbCM * TMath::Cos(thetacm)) * (1 - TMath::ASin(temp/2)/TMath::Pi()) ;
+          double pyTemp = gamma * q - mb - gamma * betaRect * kbCM * TMath::Cos(thetacm);
+          if( TMath::IsNaN(pxTemp) || TMath::IsNaN(pyTemp) ) continue;
+          px.push_back(pxTemp);
+          py.push_back(pyTemp);
+        }
+        TGraph * fx = new TGraph(px.size(), px.data(), py.data());
+        name.Form("fx_r%d_ex%ld_a%d", reactIdx[i], j, arr);
+        fx->SetName(name);
+        fx->SetLineColor(4);
+        fxList->Add(fx);
+        count ++;
       }
-
-      fx[count] = new TGraph(countfx, &px[0], &py[0]);
-      name.Form("fx%d_%ld", i, j);
-      fx[count]->SetName(name);
-      fx[count]->SetLineColor(4);
-      fxList->Add(fx[count]);
-      printf(",");
-      count ++;
     }
   }
   fxList->Write("EZCurve", TObject::kSingleKey);
-  printf(" %d (%d) e-z finite-size detector functions\n", numEx, count);
+  printf(" %d levels, %d e-z finite-size detector curves\n", numEx, count);
 
-  for( int i = 0 ; i < numEx; i++) delete fx[i];
-  delete [] fx;
+  fxList->Delete();
   delete fxList;
 
   // //--- cal modified thetaCM vs z
@@ -569,7 +641,7 @@ void Transfer(
   //   for(int i = 0; i < 100; i++){
   //     double thetacm = (i + 8.) * TMath::DegToRad();
   //     double temp = TMath::TwoPi() * slope / betaRect / kbCM[j] * a / TMath::Sin(thetacm); 
-  //     double pxTemp = betaRect /slope * (gamma * betaRect * q - gamma * kbCM[j] * TMath::Cos(thetacm)) * (1 - TMath::ASin(temp)/TMath::TwoPi());
+  //     double pxTemp = betaRect /slope * (gamma * betaRect * q - gamma * kbCM[j] * TMath::Cos(thetacm)) * (1 - TMath::ASin(temp/2)/TMath::Pi());
   //     double pyTemp = thetacm * TMath::RadToDeg();   
   //     if( TMath::IsNaN(pxTemp) || TMath::IsNaN(pyTemp) ) continue;
   //     px.push_back(pxTemp);
@@ -613,7 +685,9 @@ void Transfer(
   double vertexX = reactionConfig.beamX;   /// reaction vertex = beam position, mm
   double vertexY = reactionConfig.beamY;
   tree->Branch("beamKEA",     &KEA, "beamKEA/D");
-  tree->Branch("beamTheta", &theta, "beamTheta/D");
+  tree->Branch("beamTheta", &theta, "beamTheta/D");   /// polar angle of the beam, mrad
+  double phiBeam = 0;
+  tree->Branch("beamPhi", &phiBeam, "beamPhi/D");       /// azimuth of the beam direction, rad
   if( isBeamOffset ){
     tree->Branch("beamX", &vertexX, "beamX/D");
     tree->Branch("beamY", &vertexY, "beamY/D");
@@ -655,8 +729,20 @@ void Transfer(
       if( reactionConfig.beamEnergySigma != 0 ){
         KEA = gRandom->Gaus(reactionConfig.beamEnergy, reactionConfig.beamEnergySigma);
       }
+      /// beam direction: theta_mrad tilts the beam in the x-z plane, phi_mrad in the y-z plane;
+      /// theta_sigma_mrad spreads it in BOTH planes (independent x' and y' Gaussians)
+      double thetaX = reactionConfig.beamTheta, thetaY = reactionConfig.beamPhi;   /// mrad
       if( reactionConfig.beamThetaSigma != 0 ){
-        theta = gRandom->Gaus(reactionConfig.beamTheta, reactionConfig.beamThetaSigma);
+        thetaX = gRandom->Gaus(reactionConfig.beamTheta, reactionConfig.beamThetaSigma);
+        thetaY = gRandom->Gaus(reactionConfig.beamPhi,   reactionConfig.beamThetaSigma);
+      }
+      phiBeam = 0;
+      if( thetaY == 0 ){
+        theta = thetaX;                 /// keeps the sign, phi = 0 (same as before for a fixed tilt)
+      }else{
+        double tx = TMath::Tan(thetaX * 1e-3), ty = TMath::Tan(thetaY * 1e-3);
+        theta   = TMath::ATan(TMath::Sqrt(tx*tx + ty*ty)) * 1e3;
+        phiBeam = TMath::ATan2(ty, tx);
       }
       /// beam spot: the vertex of this event. No draw without a spot width, so the random
       /// sequence is unchanged when the spot is off.
@@ -664,25 +750,27 @@ void Transfer(
       if( reactionConfig.beamYSigma > 0 ) vertexY = gRandom->Gaus(reactionConfig.beamY, reactionConfig.beamYSigma);
       if( isBeamOffset ) for( int a : allowedArrays[rID] ) heliosArr[a].SetBeamPosition(vertexX, vertexY);
   
-      //==== for taregt scattering
-      transfer[rID].SetIncidentEnergyAngle(KEA, theta, 0.);
+      //==== the beam at the reaction vertex. theta is in mrad (config, tree); TransferReaction
+      ///    takes radians (the old code passed mrad as radians, hidden while every config had 0)
+      double depth = 0;                  /// reaction depth in the target, cm
+      double thetaV = theta * 1e-3, phiV = phiBeam;
+      KEAvertex = KEA;
+      if( isScattering ){
+        depth = reactionConfig.targetThickness * gRandom->Rndm();
+        transfer[rID].SetIncidentEnergyAngle(KEA, thetaV, phiV);
+        transfer[rID].CalReactionConstant();
+        msA.SetTarget(reactionConfig.targetDensity, depth);
+        TLorentzVector PAv = msA.Scattering(transfer[rID].GetPA());   /// energy loss + straggling to the vertex
+        KEAvertex = msA.GetKE() / reactionConfig.beamA;
+        if( PAv.P() > 0 ){ thetaV = PAv.Theta(); phiV = PAv.Phi(); }
+      }
+      depthUm = depth * 1e4;
+      thetaVertex = thetaV * 1e3;
+      transfer[rID].SetIncidentEnergyAngle(KEAvertex, thetaV, phiV);
       transfer[rID].CalReactionConstant();
 
-      // TLorentzVector PA = transfer.GetPA();            
-      //depth = 0;
-      // if( isTargetScattering ){
-      //   //==== Target scattering, only energy loss
-      //   depth = targetThickness * gRandom->Rndm();
-      //   msA.SetTarget(density, depth); 
-      //   TLorentzVector PAnew = msA.Scattering(PA);
-      //   KEAnew = msA.GetKE()/reactConfig.beamA;
-      //   transfer.SetIncidentEnergyAngle(KEAnew, theta, phi);
-      //   transfer.CalReactionConstant();
-      //   Ecm = transfer.GetCMTotalKE();
-      // }
-
       //==== Calculate thetaCM, phiCM
-      if( distFile->IsOpen() && useDWBA[rID] ){
+      if( dwbaFuncIndex[rID][ExID] >= 0 ){
         angDist = (TF1 *) distList->At( dwbaFuncIndex[rID][ExID] );
         thetaCM = angDist->GetRandom() / 180. * TMath::Pi();
       }else{
@@ -696,23 +784,22 @@ void Transfer(
       TLorentzVector Pb = transfer[rID].GetPb();
       TLorentzVector PB = transfer[rID].GetPB();
 
-      // //==== Calculate energy loss of scattered and recoil in target
-      // if( isTargetScattering ){
-      //   if( Pb.Theta() < TMath::PiOver2() ){
-      //     msb.SetTarget(density, targetThickness - depth);
-      //   }else{
-      //     msb.SetTarget(density, depth);
-      //   }
-      //   Pb = msb.Scattering(Pb);
-      //   TbLoss = msb.GetKELoss();
-      //   msB.SetTarget(density, targetThickness - depth);
-      //   PB = msB.Scattering(PB);
-      // }else{
-      //   TbLoss = 0;
-      // }
+      //==== the light and heavy particle on their way out of the target (forward: the rest of the
+      ///    thickness; backward: back through the depth), before the heavy recoil decays
+      TbLoss = TBLoss = 0;
+      if( isScattering ){
+        const double t = reactionConfig.targetThickness;
+        msb[rID].SetTarget(reactionConfig.targetDensity, Pb.Theta() < TMath::PiOver2() ? t - depth : depth);
+        Pb = msb[rID].Scattering(Pb);
+        TbLoss = msb[rID].GetKELoss();
+        msB[rID].SetTarget(reactionConfig.targetDensity, PB.Theta() < TMath::PiOver2() ? t - depth : depth);
+        PB = msB[rID].Scattering(PB);
+        TBLoss = msB[rID].GetKELoss();
+      }
 
     //======= Decay of particle-B
     int decayID = 0;
+    decayTheta = TMath::QuietNaN();   /// stays NaN for a reaction without decay (was the previous event's)
     if( transfer[rID].GetRecoil().isDecay){
       
       decayID = decay[rID].CalDecay(PB, Ex, 0, phiCM + TMath::Pi()/2); // decay to ground state
@@ -739,8 +826,21 @@ void Transfer(
 
     //==== Helios
     
-    // printf(" thetaCM : %f, Tb : %f\n", thetaCM * TMath::RadToDeg(), Pb.M());
-    
+    thetaCM = thetaCM * TMath::RadToDeg();   /// degrees in the tree, for every event (was left in rad when hit = -404)
+
+    /// values that only exist when the particles are tracked: NaN / -1 unless set below. Without this,
+    /// an event with hit = -404 carried every value of the previous event.
+    {
+      const double nan = TMath::QuietNaN();
+      e = z = detX = z0 = t = rho = rhoArray = xArray = yArray = nan;
+      rhoRecoil = tB = xRecoil = yRecoil = rhoB = nan;
+      xElum1 = yElum1 = rhoElum1 = xElum2 = yElum2 = rhoElum2 = nan;
+      xRecoil1 = yRecoil1 = rhoRecoil1 = xRecoil2 = yRecoil2 = rhoRecoil2 = nan;
+      ExCal = thetaCMCal = nan;
+      Td = rhoRecoil_d = xRecoil_d = yRecoil_d = nan;
+      loop = detID = detRowID = -1;
+    }
+
     if( Tb > 0  || TB > 0 ){
 
       /// track the light particle against every array the reaction may reach; it is recorded on
@@ -770,7 +870,7 @@ void Transfer(
 
       double ranX = gRandom->Gaus(0, heliosArr[A].GetArrayGeometry().zSigma);
       z = orb_b.z + ranX;
-      detX = heliosArr[A].GetDetX() + ranX;
+      detX = heliosArr[A].GetDetX() + 2 * ranX / heliosArr[A].GetArrayGeometry().detLength;  /// detX is in [-1, 1], ranX in mm
  
       z0 = orb_b.z0;
       t = orb_b.t;
@@ -824,23 +924,20 @@ void Transfer(
         const int   row = heliosArr[A].GetNumberOfDetectorsInSamePos();
         std::pair<double,double> r = nominal[rID].CalExThetaCM(e, z, B, aR);
         ExCal = r.first; thetaCMCal = r.second;
-        if( isBeamESpread ){
+        if( isTrueBeamDiff ){
           r = transfer[rID].CalExThetaCM(e, z, B, aR);
           ExCal_E = r.first; thetaCMCal_E = r.second;
         }
         if( isBeamOffset ){
           r = nominal[rID].CalExThetaCM(e, z, B, aR, detRowID, row, vertexX, vertexY);
           ExCal_XY = r.first; thetaCMCal_XY = r.second;
-          if( isBeamESpread ){
+          if( isTrueBeamDiff ){
             r = transfer[rID].CalExThetaCM(e, z, B, aR, detRowID, row, vertexX, vertexY);
             ExCal_EXY = r.first; thetaCMCal_EXY = r.second;
           }
         }
       }
 
-      //change thetaCM into deg
-      thetaCM = thetaCM * TMath::RadToDeg();
-      
       //if decay, get the light decay particle on the recoil;
       if( transfer[rID].GetRecoil().isDecay ){
         if( decayID == 1 ){
@@ -891,6 +988,7 @@ void Transfer(
     if ( !shown ) {
       if (fmod(time, 10) < 1 ){
         printf( "%10d[%2d%%]| %8.2f sec | expect: %5.1f min \n", i, TMath::Nint((i+1)*100./numEvent), time , numEvent*time/(i+1)/60);
+        fflush(stdout);                 // live progress when piped (Solaris sim from SolSim)
         shown = 1;
       }
     }else{
@@ -921,8 +1019,7 @@ void Transfer(
   delete dwbaExList;
   delete dwbaReactList;
 
-  return;
-
+  return 0;
 }
 
 
@@ -961,7 +1058,7 @@ int main (int argc, char *argv[]) {
   if( argc >= 5) isPlot = atoi(argv[4]);
   if( argc >= 6) seed = atoll(argv[5]);
 
-  Transfer( configFile, ptolemyRoot, saveFileName, seed);
+  if( Transfer( configFile, ptolemyRoot, saveFileName, seed) != 0 ) return 1;   /// aborted: say so to the caller
 
   //run cleopatra/SimChecker.C
   if( isPlot ){

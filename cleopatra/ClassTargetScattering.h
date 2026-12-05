@@ -1,202 +1,265 @@
 #ifndef targetScattering_h
 #define targetScattering_h
 
-#include <vector>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
 
-#include "../cleopatra/AnalysisLib.h"
+#include "TLorentzVector.h"
+#include "TVector3.h"
+#include "TMath.h"
+#include "TRandom.h"
 
 //=======================================================
-//#######################################################
-// Class for multi-scattering of the beam inside target
-// using SRIM to generate stopping power
-// input : TLorentzVector, data_files
-// output : scattered TLorentzVector
+// A particle crossing (part of) the target: energy loss, energy straggling, angular straggling.
+//
+// Tables, one per ion in the target material, in either format (detected from the file):
+//  - solaris format, written by `Solaris stopping` (cleopatra/stopping.py, pycatima/CATIMA):
+//    '#' header lines, then rows
+//      E[MeV]  dE/dx[MeV/(mg/cm2)]  range[mg/cm2]  ang_power[rad^2/(mg/cm2)]  E_strag[MeV^2/(mg/cm2)]
+//  - SRIM output ("Stopping/Range Tables", SR Module). It has no angular scattering power or energy
+//    straggling, so a particle with a SRIM table gets ENERGY LOSS ONLY (said when it is loaded). Its
+//    "projected range" is not the path-length range energy loss needs, so the range is rebuilt by
+//    integrating dE/dx. Stopping units: MeV/mm, keV/micron, eV/Angstrom, MeV/(mg/cm2), keV/(mg/cm2),
+//    keV/(ug/cm2); the SRIM target density converts linear units to mass units.
+//
+//   TargetScattering ts;
+//   ts.LoadTable("stopping/p_in_12C_d2.txt");     // false (and a message) if missing or unreadable
+//   ts.SetTarget(density_gcm3, depth_cm);          // the thickness to cross, along the target normal (z)
+//   TLorentzVector P2 = ts.Scattering(P);          // after the target
+//
+// The path is depth / |cos(theta)|. Energy loss comes from the range table: E_out = E(R(E_in) - path),
+// exact for a CSDA particle. Along the path (20 steps) the angular variance and the energy-straggling
+// variance are summed with the local energy; then E_out gets a Gaussian of that energy spread, and the
+// direction is turned by two independent projected angles with that angular spread (small-angle
+// multiple scattering, as CATIMA's sigma_a). The charge (UniqueID, used by HELIOS) is kept.
 //=======================================================
 class TargetScattering{
 
 public:
-  TargetScattering();
-  ~TargetScattering();
-   
-  double GetKE0(){return KE0;}
-  double GetKE() {return KE;}
-  double GetKELoss() {return KE0-KE;}
-  double GetDepth() {return depth;}
-  double GetPathLength() {return length;}
-   
-  void LoadStoppingPower(std::string file);
-   
-  void SetTarget(double density, double depth){
-    this->density = density;
-    this->depth = depth;
-    isTargetSet = true;
-    //printf("===== Target, density: %f g/cm3, depth: %f um \n", density, depth * 1e+4 );
-  }
-   
-  TLorentzVector Scattering(TLorentzVector P){
-    double mass = P.M();
-    KE0 = (P.E() - mass);
-    KE = KE0;
-    double theta = P.Theta();   
-    this->length = TMath::Abs(depth/TMath::Cos(theta));
-    //printf("------- theta: %f deg, length: %f um, KE: %f MeV \n", theta * TMath::RadToDeg(), this->length * 1e+4, KE);
-    
-    //integrate the energy loss within the depth of A
-    double dx = length/100.; // in cm
-    double x = 0;
-    double densityUse = density;
-    if( unitID == 0 ) densityUse = 1.;
-    do{
-      //assume the particle will not be stopped
-      //printf(" x: %f, KE:  %f, S: %f \n", x, KE, gA->Eval(KE));
-      KE = KE - densityUse * gA->Eval(KE) * 10 * dx  ; // factor 10, convert MeV/cm -> MeV/cm
-      
-      //angular Straggling, assume (Lateral Straggling)/(Projected range)
-      
-      
-      x = x + dx;
-    }while(x < length && KE > 0 );
-    
-    //printf(" depth: %f cm = %f um, KE : %f -> %f MeV , dE = %f MeV \n", depth, depth * 1e+4, KE0, KE, KE0 - KE);
-    double newk = 0;
-    
-    TLorentzVector Pnew;
-    TVector3 vb(0,0,0);
-    
-    if( KE < 0 ) {
-      KE = 0.0; // somehow, when KE == 0 , the program has problem to rotate the 4-vector
-    }else{
-      newk = TMath::Sqrt(TMath::Power(mass+KE,2) - mass * mass);
-      vb = P.Vect();
-      vb.SetMag(newk);      
-    }
-    Pnew.SetVectM(vb,mass);
+  TargetScattering(){}
 
-    return Pnew;
-  }
-   
+  bool LoadTable(const std::string & file);
+  bool IsLoaded() const { return !lnE.empty(); }
+  bool HasStraggling() const { return hasStraggling; }   /// false for SRIM tables
+  const std::string & GetTableName() const { return tableName; }
+
+  void SetTarget(double density_gcm3, double depth_cm){ density = density_gcm3; depth = depth_cm; }
+  void SetStraggling(bool energy, bool angle){ useEnergyStraggling = energy; useAngularStraggling = angle; }
+
+  TLorentzVector Scattering(TLorentzVector P);
+
+  double GetKE0()   const { return KE0; }
+  double GetKE()    const { return KE; }
+  double GetKELoss()const { return KE0 - KE; }
+  double GetDepth() const { return depth; }
+  double GetPathLength() const { return length; }      /// cm
+  double GetAngleSigma() const { return sigmaAngle; }  /// projected angular spread of the last call, rad
+  double GetDeflection() const { return deflection; }  /// angle actually turned in the last call, rad
+
+  double Range(double E) const;            /// mg/cm2
+  double EnergyFromRange(double R) const;  /// MeV
+  double AngPower(double E) const { return Interp(lnE, angPow, std::log(E)); }
+  double EStrag(double E) const   { return Interp(lnE, eStrag, std::log(E)); }
+
 private:
-  bool isTargetSet;
-  double density; // density [mg/cm2]
-  int unitID; // 0 = MeV /mm or keV/um , 1 = MeV / (ug/cm2) 
-  
-  double depth; // depth in target [cm]
-  double length; // total path length in target [cm]
-  double KE0, KE;
-  
-  TGraph * gA; // stopping power of A, b, B, in unit of MeV/(mg/cm2)
-  TGraph * gB; // projection range [nm]
-  TGraph * gC; // parallel Straggling [nm]
-  TGraph * gD; // perpendicular Straggling [nm]
-      
+  std::string tableName;
+  std::vector<double> lnE, lnR, angPow, eStrag;
+  bool hasStraggling = true;
+
+  bool LoadSRIM(std::ifstream & in, const std::string & file);
+
+  double density = 1.0;   /// g/cm3
+  double depth = 0;       /// cm along z
+  double length = 0;      /// cm along the path
+  double KE0 = 0, KE = 0;
+  double sigmaAngle = 0, deflection = 0;
+  bool useEnergyStraggling = true;
+  bool useAngularStraggling = true;
+
+  /// linear interpolation of y(x) with x increasing (clamped at the ends)
+  static double Interp(const std::vector<double> & x, const std::vector<double> & y, double v){
+    if( v <= x.front() ) return y.front();
+    if( v >= x.back() ) return y.back();
+    size_t hi = std::upper_bound(x.begin(), x.end(), v) - x.begin();
+    size_t lo = hi - 1;
+    double f = (v - x[lo]) / (x[hi] - x[lo]);
+    return y[lo] + f * (y[hi] - y[lo]);
+  }
 };
 
-inline TargetScattering::TargetScattering(){
-  isTargetSet = false;
-  density = 1; // mg/cm2
-  unitID = 0; 
-  KE0 = 0;
-  KE = 0;
-  depth = 0;
-  length = 0;
-  gA = NULL;
-  gB = NULL;
-  gC = NULL;
-  gD = NULL;
-}
-
-inline TargetScattering::~TargetScattering(){
-   delete gA;
-}
-
-inline void TargetScattering::LoadStoppingPower(std::string filename){
-   
-  printf("loading Stopping power: %s.", filename.c_str());
-   
-  std::ifstream file;
-  file.open(filename.c_str());
-   
-  std::vector<double> energy;
-  std::vector<double> stopping;
-  std::vector<double> projRange;
-  std::vector<double> paraStraggling;
-  std::vector<double> prepStraggling;
-   
-  if( file.is_open() ){
-    printf("... OK\n");
-    char lineChar[16635];
-    std::string line;
-    while( !file.eof() ){
-      file.getline(lineChar, 16635, '\n');
-      line = lineChar;
-
-      size_t found = line.find("Target Density");
-      if( found != std::string::npos ){
-        printf("    %s\n", line.c_str());
-      }
-         
-      found = line.find("Stopping Units =");
-      if( found != std::string::npos){         
-        printf("    %s\n", line.c_str());
-        if( line.find("MeV / mm") != std::string::npos ) { 
-            unitID = 0;
-        }else if( line.find("keV / micron") != std::string::npos ){
-            unitID = 0;
-        }else if( line.find("MeV / (mg/cm2)") != std::string::npos ) {
-            unitID = 1;
-        }else{
-            printf("please using MeV/mm, keV/um, or MeV/(mg/cm2) \n");  
-        }
-      }
-         
-      size_t foundkeV = line.find("keV   ");
-      size_t foundMeV = line.find("MeV   ");
-      size_t foundGeV = line.find("GeV   ");
-      if ( foundkeV != std::string::npos || foundMeV != std::string::npos || foundGeV != std::string::npos ){
-        std::vector<std::string> haha = AnalysisLib::SplitStr(line, "  ");
-        //for( int i = 0 ; i < (int) haha.size()-1; i++){
-        //   printf("%d,%s|", i, haha[i].c_str());
-        //}
-        //printf("\n");
-         
-        found = haha[0].find("keV"); if( found != std::string::npos ) energy.push_back(atof(haha[0].substr(0, found).c_str()) * 0.001);
-        found = haha[0].find("MeV"); if( found != std::string::npos ) energy.push_back(atof(haha[0].substr(0, found).c_str()) * 1.);
-        found = haha[0].find("GeV"); if( found != std::string::npos ) energy.push_back(atof(haha[0].substr(0, found).c_str()) * 1000.);
-        
-        double a = atof(haha[1].c_str());
-        double b = atof(haha[2].c_str());
-        stopping.push_back(a+b);
-        
-        found = haha[3].find("A") ; if( found != std::string::npos ) projRange.push_back(atof(haha[3].substr(0, found).c_str()) * 0.1);
-        found = haha[3].find("um"); if( found != std::string::npos ) projRange.push_back(atof(haha[3].substr(0, found).c_str()) * 1000.);
-        found = haha[3].find("mm"); if( found != std::string::npos ) projRange.push_back(atof(haha[3].substr(0, found).c_str()) * 1e6);
-        
-        found = haha[4].find("A") ; if( found != std::string::npos ) paraStraggling.push_back(atof(haha[4].substr(0, found).c_str()) * 0.1);
-        found = haha[4].find("um"); if( found != std::string::npos ) paraStraggling.push_back(atof(haha[4].substr(0, found).c_str()) * 1e3);
-        found = haha[4].find("mm"); if( found != std::string::npos ) paraStraggling.push_back(atof(haha[4].substr(0, found).c_str()) * 1e6);
-        
-        found = haha[5].find("A") ; if( found != std::string::npos ) prepStraggling.push_back(atof(haha[5].substr(0, found).c_str()) * 0.1);
-        found = haha[5].find("um"); if( found != std::string::npos ) prepStraggling.push_back(atof(haha[5].substr(0, found).c_str()) * 1e3);
-        found = haha[5].find("mm"); if( found != std::string::npos ) prepStraggling.push_back(atof(haha[5].substr(0, found).c_str()) * 1e6);
-        
-        //printf(" %f, %f, %f, %f, %f \n", energy.back(), stopping.back(), projRange.back(), paraStraggling.back(), prepStraggling.back());
-      }
-         
-         
-    }
-      
-  }else{
-      printf("... fail\n");
+inline bool TargetScattering::LoadTable(const std::string & file){
+  tableName = file;
+  lnE.clear(); lnR.clear(); angPow.clear(); eStrag.clear();
+  hasStraggling = true;
+  std::ifstream in(file);
+  if( !in.good() ){
+    printf("\e[31m !!!!!! stopping table %s not found (pycatima tables: make them with `Solaris stopping`)\e[0m\n", file.c_str());
+    return false;
   }
-  
-  gA = new TGraph(energy.size(), &energy[0], &stopping[0]);
-  
-  gB = new TGraph(energy.size(), &energy[0], &projRange[0]);
-  gC = new TGraph(energy.size(), &energy[0], &paraStraggling[0]);
-  gD = new TGraph(energy.size(), &energy[0], &prepStraggling[0]);
-  
+  { /// SRIM output?
+    std::string head, l;
+    for( int i = 0; i < 40 && std::getline(in, l); i++ ) head += l + "\n";
+    in.clear(); in.seekg(0);
+    if( head.find("SRIM version") != std::string::npos || head.find("Stopping Units") != std::string::npos ) return LoadSRIM(in, file);
+  }
+  std::string line;
+  while( std::getline(in, line) ){
+    if( line.empty() || line[0] == '#' ) continue;
+    std::istringstream ss(line);
+    double e, s, r, a, v;
+    if( !(ss >> e >> s >> r >> a >> v) || !(e > 0) || !(r > 0) ){
+      printf("\e[31m !!!!!! %s: cannot read the line \"%s\"\e[0m\n", file.c_str(), line.c_str());
+      lnE.clear();
+      return false;
+    }
+    if( !lnR.empty() && !(std::log(r) > lnR.back()) ){
+      printf("\e[31m !!!!!! %s: range is not increasing at %g MeV\e[0m\n", file.c_str(), e);
+      lnE.clear();
+      return false;
+    }
+    lnE.push_back(std::log(e)); lnR.push_back(std::log(r)); angPow.push_back(a); eStrag.push_back(v);
+  }
+  if( lnE.size() < 2 ){
+    printf("\e[31m !!!!!! %s: no data rows\e[0m\n", file.c_str());
+    lnE.clear();
+    return false;
+  }
+  return true;
+}
+
+/// SRIM "Stopping/Range Tables" output: energy loss only (see the class comment)
+inline bool TargetScattering::LoadSRIM(std::ifstream & in, const std::string & file){
+  double density = 0;          /// g/cm3, from "Target Density = 9.1800E-01 g/cm3"
+  double toMassUnit = 0;       /// factor: stopping in the file's unit -> MeV/(mg/cm2)
+  std::vector<double> E, S;
+  std::string line;
+  while( std::getline(in, line) ){
+    size_t k = line.find("Target Density");
+    if( k != std::string::npos && density == 0 ){
+      size_t eq = line.find('=', k);
+      if( eq != std::string::npos ) density = atof(line.c_str() + eq + 1);
+      continue;
+    }
+    k = line.find("Stopping Units");
+    if( k != std::string::npos && toMassUnit == 0 && line.find('=', k) != std::string::npos ){
+      std::string u = line.substr(line.find('=', k) + 1);
+      /// linear units need the density (g/cm3): MeV/cm / (1000 * density) = MeV/(mg/cm2)
+      if(      u.find("MeV / (mg/cm2)") != std::string::npos ) toMassUnit = 1.0;
+      else if( u.find("keV / (mg/cm2)") != std::string::npos ) toMassUnit = 1e-3;
+      else if( u.find("keV / (ug/cm2)") != std::string::npos ) toMassUnit = 1.0;
+      else if( u.find("MeV / mm")       != std::string::npos ) toMassUnit = -10.0;    /// MeV/cm per unit, sign = linear
+      else if( u.find("keV / micron")   != std::string::npos ) toMassUnit = -10.0;
+      else if( u.find("eV / Angstrom")  != std::string::npos ) toMassUnit = -100.0;
+      else{
+        printf("\e[31m !!!!!! %s: stopping units \"%s\" not supported; use MeV/mm, keV/micron, eV/Angstrom, MeV/(mg/cm2), keV/(mg/cm2) or keV/(ug/cm2)\e[0m\n", file.c_str(), u.c_str());
+        return false;
+      }
+      continue;
+    }
+    std::istringstream ss(line);
+    double e, se, sn; std::string unit;
+    if( !(ss >> e >> unit >> se >> sn) ) continue;
+    double scale = unit == "keV" ? 1e-3 : unit == "MeV" ? 1.0 : unit == "GeV" ? 1e3 : 0;
+    if( scale == 0 ) continue;
+    E.push_back(e * scale);
+    S.push_back(se + sn);
+  }
+  if( toMassUnit == 0 ){ printf("\e[31m !!!!!! %s: no \"Stopping Units\" line (not SRIM output?)\e[0m\n", file.c_str()); return false; }
+  if( toMassUnit < 0 ){
+    if( !(density > 0) ){ printf("\e[31m !!!!!! %s: no \"Target Density\" to convert linear stopping units\e[0m\n", file.c_str()); return false; }
+    toMassUnit = -toMassUnit / (1000. * density);
+  }
+  if( E.size() < 2 ){ printf("\e[31m !!!!!! %s: no data rows\e[0m\n", file.c_str()); return false; }
+
+  /// path-length range from dE/dx: R(E0) = E0/S(E0), then the trapezoid rule in E
+  double R = E[0] / (S[0] * toMassUnit);
+  for( size_t i = 0; i < E.size(); i++ ){
+    double Si = S[i] * toMassUnit;
+    if( !(Si > 0) || (i > 0 && !(E[i] > E[i-1])) ){ printf("\e[31m !!!!!! %s: bad row at %g MeV\e[0m\n", file.c_str(), E[i]); lnE.clear(); return false; }
+    if( i > 0 ) R += (E[i] - E[i-1]) * 0.5 * (1.0 / (S[i-1] * toMassUnit) + 1.0 / Si);
+    lnE.push_back(std::log(E[i])); lnR.push_back(std::log(R)); angPow.push_back(0); eStrag.push_back(0);
+  }
+  hasStraggling = false;
+  printf("  %s: SRIM table (density %g g/cm3): energy loss only, no energy/angular straggling for this particle\n", file.c_str(), density);
+  return true;
+}
+
+/// range in mg/cm2; below the first table energy, R grows linearly with E (ions there stop in nm)
+inline double TargetScattering::Range(double E) const {
+  if( E <= 0 ) return 0;
+  double lnEv = std::log(E);
+  if( lnEv < lnE.front() ) return std::exp(lnR.front()) * E / std::exp(lnE.front());
+  return std::exp(Interp(lnE, lnR, lnEv));
+}
+
+inline double TargetScattering::EnergyFromRange(double R) const {
+  if( R <= 0 ) return 0;
+  double lnRv = std::log(R);
+  if( lnRv < lnR.front() ) return std::exp(lnE.front()) * R / std::exp(lnR.front());
+  return std::exp(Interp(lnR, lnE, lnRv));
+}
+
+inline TLorentzVector TargetScattering::Scattering(TLorentzVector P){
+  const double mass = P.M();
+  const UInt_t charge = P.GetUniqueID();
+  KE0 = P.E() - mass;
+  KE = KE0;
+  sigmaAngle = 0;
+  deflection = 0;
+  length = std::fabs(depth / std::cos(P.Theta()));
+
+  if( !IsLoaded() || depth <= 0 || KE0 <= 0 ) return P;
+
+  const double path = length * density * 1000.;     /// mg/cm2
+  const double R0 = Range(KE0);
+
+  /// angular and energy variances accumulated with the local energy along the path
+  double varAngle = 0, varE = 0;
+  const double travel = std::min(path, R0);
+  const int nStep = 20;
+  const double dx = travel / nStep;
+  for( int i = 0; i < nStep; i++ ){
+    double Emid = EnergyFromRange(R0 - (i + 0.5) * dx);
+    if( Emid <= 0 ) break;
+    varAngle += AngPower(Emid) * dx;
+    varE     += EStrag(Emid) * dx;
+  }
+
+  KE = (path >= R0) ? 0.0 : EnergyFromRange(R0 - path);
+  if( KE > 0 && useEnergyStraggling && hasStraggling ){
+    KE += gRandom->Gaus(0, std::sqrt(varE));
+    if( KE < 0 ) KE = 0;
+  }
+
+  TLorentzVector Pnew;
+  if( KE <= 0 ){
+    KE = 0;
+    Pnew.SetXYZM(0, 0, 0, mass);       /// stopped in the target
+    Pnew.SetUniqueID(charge);
+    return Pnew;
+  }
+
+  TVector3 dir = P.Vect().Unit();
+  if( useAngularStraggling && hasStraggling ){
+    sigmaAngle = std::sqrt(varAngle);
+    double tx = gRandom->Gaus(0, sigmaAngle);   /// two projected angles
+    double ty = gRandom->Gaus(0, sigmaAngle);
+    deflection = std::sqrt(tx * tx + ty * ty);
+    TVector3 local(std::sin(deflection) * std::cos(std::atan2(ty, tx)),
+                   std::sin(deflection) * std::sin(std::atan2(ty, tx)),
+                   std::cos(deflection));
+    local.RotateUz(dir);
+    dir = local;
+  }
+  const double pNew = std::sqrt((mass + KE) * (mass + KE) - mass * mass);
+  Pnew.SetVectM(dir * pNew, mass);
+  Pnew.SetUniqueID(charge);
+  return Pnew;
 }
 
 #endif

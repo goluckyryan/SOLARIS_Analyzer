@@ -23,9 +23,11 @@
     "isotope": "32Si",                       // mass table name, e.g. "32Si", "d", "p", "3He", "a"
     "Ex_MeV": 0.0,                           // excitation energy of the beam
     "E_MeVu": 8.8,       "E_sigma_MeVu": 0.0,      // energy per nucleon and its spread (1 sigma)
-    "theta_mrad": 0.0,   "theta_sigma_mrad": 0.0,  // beam angle and its spread (emittance)
-    "x_mm": 0.0,         "x_sigma_mm": 0.0,        // beam spot: centre and width (1 sigma) in x
-    "y_mm": 0.0,         "y_sigma_mm": 0.0        //            centre and width (1 sigma) in y
+    "theta_mrad": 0.0,   "theta_sigma_mrad": 0.0,  // beam tilt in the x-z plane, and the angular spread
+                                                   //   (1 sigma, applied in both x-z and y-z)
+    "phi_mrad": 0.0,                               // beam tilt in the y-z plane
+    "x_mm": 0.0,         "x_sigma_mm": 1.0,        // beam spot: centre and width (1 sigma) in x
+    "y_mm": 0.0,         "y_sigma_mm": 1.0        //            centre and width (1 sigma) in y
   },
 
   //------------------------------------------------------------------ target
@@ -34,7 +36,15 @@
     "density_gcm3": 0.913,
     "thickness_cm": 2.2e-4,
     "scattering": false,                     // energy loss / straggling in the target (simulation)
-    "beamStopping": "../SRIM/20F_in_CD2.txt"// SRIM table for the beam in the target
+    "compound": [["12C", 1], ["d", 2]],      // the target material (here CD2), mass-table names
+    "stopping": "pycatima"                   // stopping tables for "scattering":
+                                             //   "pycatima": computed by `Solaris stopping` (energy loss,
+                                             //               energy and angular straggling)
+                                             //   "tables":   your own files, SRIM output or the Solaris
+                                             //               format; then also give their paths:
+                                             //     "beamTable": "mytables/32Si_in_CD2.txt" (here), and
+                                             //     "tables": {"light": "...", "heavy": "..."} in each
+                                             //     reaction. A SRIM table gives energy loss only.
   },
 
   //------------------------------------------------------------------ detectors (installed)
@@ -46,7 +56,7 @@
         "enabled": true,
         "firstDetID": 0,                     // Mapping.h detIDs of this array: firstDetID ..
                                              //   firstDetID + rowDet * (number of relPos_mm) - 1
-        "firstPos_mm": -121,                 // position of the array edge nearest the target;
+        "firstPos_mm": -81.0,                 // position of the array edge nearest the target;
                                              //   < 0 = upstream, > 0 = downstream
         "relPos_mm": [0.0, 58.6, 117.9, 176.8, 235.8, 294.0],  // detector positions along the axis,
                                              //   relative to firstPos_mm, increasing
@@ -61,7 +71,7 @@
       },
       {
         "name": "downstream",
-        "enabled": false,
+        "enabled": true,
         "firstDetID": 24,
         "firstPos_mm": 500,
         "relPos_mm": [0.0, 58.6, 117.9, 176.8, 235.8, 290.0],
@@ -77,15 +87,15 @@
     ],
 
     "recoil": {                              // the recoil detector (one, shared by all arrays)
-      "pos_mm": 1000,
+      "pos_mm": 400.0,
       "innerR_mm": 10.0,
       "outerR_mm": 40.2,
       "requireCoincidence": false           // simulation: count an array hit only with a recoil hit
     },
 
     "extraRecoil": {                         // extra recoil planes (simulation: tree branches only)
-      "enabled": false,
-      "pos_mm": [1000, 1300]                 // up to 2 planes, z in mm
+      "enabled": true,
+      "pos_mm": [500, 1300]                 // up to 2 planes, z in mm
     },
     "elum": {                                // luminosity detector
       "enabled": false,                      //TODO geometry per type not implemented yet: must stay false
@@ -101,37 +111,36 @@
     {
       "light": "p",                          // the light particle
       "enabled": true,
-      "side": "both",                        // "both" | "upstream" | "downstream": where it may be detected
+      "side": "upstream",                        // "both" | "upstream" | "downstream": where it may be detected
       "weight": 1.0,                         // how often it is generated relative to the other
-                                             //   reactions: a number, or "DWBA" (integrated DWBA
-                                             //   cross-section; then every reaction must use "DWBA")
-      "stopping": {                          // SRIM tables, used when target "scattering" is on
-        "light": "../SRIM/3H_in_CD2.txt",
-        "heavy": "../SRIM/19F_in_CD2.txt"
-      },
+                                             //   reactions; only without DWBA (with DWBA: the
+                                             //   reactions' DWBA cross-sections)
       "decay": { "enabled": false, "A": 32, "Z": 14 },   // decay of the heavy recoil to (A, Z)
-      "levels": [                            // states of the heavy recoil, one row each:
-        //  Ex[MeV]  xsec   SF    sigma[MeV]
-        [ 0.000,    1.0,   1.0,  0.01 ]
-      ],
-      "iaea": {                              // optional: `solaris config fetch-iaea` writes the matching
-                                             //   IAEA levels into "levels" (rows tagged // IAEA)
-        "filter": "+",                       //   "+", "-", "known", "+all", "-all", "all"
-        "maxEx": 10,                         //   up to this Ex [MeV]
-        "sigma": 0.01                       //   sigma given to the added rows
-      }
+      "levels": [                            // states of the heavy recoil, one row each; the simulated
+                                             //   states (IAEA levels: SolSim's Kinematics tab)
+        //  Ex[MeV]  xsec   SF    sigma[MeV] = natural width (0 for a bound state)
+        [ 0.000,    1.0,   1.0,  0.0 ]
+      ]
     },
     {
       "light": "3He",
-      "enabled": false,
+      "enabled": true,
       "side": "downstream",
       "weight": 1.0,
-      "stopping": { "light": "../SRIM/3H_in_CD2.txt", "heavy": "../SRIM/19F_in_CD2.txt" },
       "decay": { "enabled": false, "A": 32, "Z": 14 },
       "levels": [
-        [ 0.000, 1.0, 1.0, 0.01 ],
-        [ 1.000, 1.0, 1.0, 0.01 ],
-        [ 2.000, 1.0, 1.0, 0.01 ]
+        [ 0.000, 1.0, 1.0, 0.0 ],
+        [ 1.000, 1.0, 1.0, 0.0 ],
+        [ 2.000, 1.0, 1.0, 0.0 ]
+      ]
+    },
+    {                                      // added by SolSim, 2026-12-04
+      "light": "d",
+      "enabled": true,
+      "side": "both",
+      "weight": 1.0,
+      "levels": [
+        [ 0.0, 1.0, 1.0, 0.0 ]
       ]
     }
   ],

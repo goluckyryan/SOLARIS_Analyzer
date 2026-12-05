@@ -414,7 +414,10 @@ void MyMainFrame::Command(int ID) {
       double aMax = angMax->GetNumber();
       double aStep = angStep->GetNumber();
       statusLabel->SetText("Creating DWBA.in.....");
-      InFileCreator("DWBA", "DWBA.in", aMin, aMax, aStep);
+      if( InFileCreator("DWBA", "DWBA.in", aMin, aMax, aStep) != 1 ){
+        statusLabel->SetText("DWBA.in NOT created: see the terminal (unknown potential code?)");
+        return;
+      }
       statusLabel->SetText("in-file created.");
     }
     

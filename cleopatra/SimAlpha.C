@@ -95,7 +95,7 @@ void alpha( int numEvent = 100000, std::string configFile = "config.jsonc", std:
   tree->Branch("theta", &theta, "theta/D");
   tree->Branch("phi", &phi, "phi/D");
   tree->Branch("T", &T, "T/D");
-  tree->Branch("energy", &energy, "energy/D");
+  tree->Branch("energy", &T, "energy/D");   /// = T (was &energy, the std::vector itself: garbage)
   tree->Branch("energyID", &energyID, "energyID/I");
   
   tree->Branch("e", &e, "e/D");
@@ -139,7 +139,8 @@ void alpha( int numEvent = 100000, std::string configFile = "config.jsonc", std:
     
     //==== Helios
     helios.CalArrayHit(P);
-    hit = helios.CheckDetAcceptance();
+    hit = 2;
+    while( hit > 1 ){ hit = helios.CheckDetAcceptance(); }   /// 2, 3 = try one more loop (was a single call)
     
     e = helios.GetEnergy() + gRandom->Gaus(0, helios.GetDetectorGeometry().array[geoID].eSigma);
 
@@ -147,7 +148,7 @@ void alpha( int numEvent = 100000, std::string configFile = "config.jsonc", std:
 
     z = orb.z + gRandom->Gaus(0,  helios.GetDetectorGeometry().array[geoID].zSigma);
     t = orb.t;
-    loop = orb.effLoop;
+    loop = orb.loop;                 /// integer loop count (was effLoop, a double, truncated)
     detID = orb.detID;
     dphi = orb.phi;
     rho = orb.rho;

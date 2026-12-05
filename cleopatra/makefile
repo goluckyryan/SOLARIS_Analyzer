@@ -31,9 +31,6 @@ FindThetaCM: FindThetaCM.C FindThetaCM.h $(depend)
 SimTransfer: SimTransfer.C ClassTransfer.h $(depend) ../cleopatra/ClassReactionConfig.h ../cleopatra/ClassDetGeo.h
 	$(CC) $(CFLAG) SimTransfer.C -o SimTransfer `root-config --cflags --glibs`
 
-SimTransfer_single: SimTransfer_single.C $(depend) ../cleopatra/ClassReactionConfig.h ../cleopatra/ClassDetGeo.h
-	$(CC) $(CFLAG) SimTransfer_single.C -o SimTransfer_single `root-config --cflags --glibs`
-
 SimAlpha: SimAlpha.C ClassHelios.h 
 	$(CC) $(CFLAG) SimAlpha.C -o SimAlpha `root-config --cflags --glibs`
 

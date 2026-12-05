@@ -12,6 +12,7 @@ data_raw
 root_data
 
 *.in
+*.in.gen
 *.out
 *.txt
 !requirements.txt
@@ -32,7 +33,6 @@ cleopatra/PlotSimulation
 cleopatra/PlotTGraphTObjArray
 cleopatra/SimAlpha
 cleopatra/SimTransfer
-cleopatra/SimTransfer_single
 cleopatra/Cleopatra
 
 EventBuilder

@@ -43,6 +43,6 @@ int main (int argc, char *argv[]) {
   if( argc == 3 ){
     ElasticFlag = atoi(argv[2]);
   }
-  ExtractXSec(readFile, ElasticFlag);
+  return ExtractXSec(readFile, ElasticFlag);
 
 } 

@@ -130,6 +130,19 @@ int InFileCreator(string readFile, string infile, double angMin, double angMax, 
     string Ex = str0[4];
     string reactionEnergy = str0[5];
     string potential = str0[6];
+
+    /// every potential code of the line must be implemented, checked BEFORE anything of this reaction
+    /// is written: an unknown code used to leave the previous potential's parameters in place
+    for( char ch : potential ){
+      if( !IsPotentialImplemented(std::string(1, ch)) ){
+        printf("\e[31m !!!!!! %s: potential code '%c' in \"%s\" is not implemented (see the list in the DWBA file header). No .in file written.\e[0m\n",
+               readFile.c_str(), ch, tempLine.c_str());
+        file_in.close();
+        fclose(file_out);
+        remove(infile.c_str());
+        return -1;
+      }
+    }
     
     string isoA = str1[0];
     string isoB = str2[1];

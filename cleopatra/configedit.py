@@ -1,24 +1,20 @@
-"""Edit config.jsonc as TEXT, so comments and layout are kept (`solaris config fetch-iaea`).
+"""Edit config.jsonc as TEXT, so comments and layout are kept (used by SolSim and `Solaris`).
 
     import configedit
-    new_text, report = configedit.fetch_iaea(text, "config.jsonc")
+    text = configedit.set_value(text, "config.jsonc", ["simulation", "events"], "50000")
+    text, report = configedit.write_levels(text, "config.jsonc", 0, [(0.0, "3/2+"), (1.01, "1/2+")])
 
-For every reaction with an "iaea" block, the matching IAEA levels of its heavy recoil are written into
-its "levels" as rows tagged with a trailing "// IAEA <Jpi>" comment, under a "// IAEA levels ..."
-header line. Running it again first removes the rows and header it added before (recognised by those
-comments), so it can be repeated after changing the filter or maxEx. Rows you typed yourself are never
-touched; an IAEA level within 1 keV of one of your rows is skipped, so a state is not listed twice.
-Standard library only.
+set_value replaces one value where it is; write_levels makes a reaction's "levels" hold a given set
+of excitation energies (rows you typed stay as written); append_reaction / write_design add reactions
+and write a SolSim design back. Every result is checked to be a valid config. Standard library only.
 """
 import datetime
+import json
 import re
 
 import configcheck
 import jsonc
 import nucdata
-
-MARK = "// IAEA"
-
 
 # ------------------------------------------------------------------ where values are in the text
 class Node:
@@ -122,31 +118,45 @@ def _indent_of(text, pos):
     return m.group(0)
 
 
-def _remove_tagged(text, source, i):
-    """Remove the lines of reactions[i].levels that a previous fetch added."""
-    _, lv = _levels_node(text, source, i)
-    inner_start, inner_end = lv.start + 1, lv.end - 1
-    body = text[inner_start:inner_end]
-    kept, removed = [], 0
-    for line in body.splitlines(keepends=True):
-        code = line.split("//", 1)[0] if "//" in line else line
-        comment = line[len(code):].strip()
-        if comment.startswith(MARK):
-            removed += 1
-            continue
-        kept.append(line)
-    return text[:inner_start] + "".join(kept) + text[inner_end:], removed
-
-
-def set_value(text, source, keys, literal):
-    """Replace one value in the text, e.g. set_value(t, f, ["simulation", "events"], "50000").
-    Everything else, comments included, stays as written."""
+def set_value(text, source, keys, literal, add=False):
+    """Replace one value in the text, e.g. set_value(t, f, ["simulation", "events"], "50000"); an int key
+    indexes a list (["detectors", "arrays", 0, "firstPos_mm"]). Everything else, comments included, stays
+    as written. add=True: a missing last key of an object is inserted (first in that object)."""
     node = _span_tree(jsonc.strip(text, source))
-    for k in keys:
-        if node.kind != "object" or k not in node.children:
-            raise jsonc.Error(source, 0, 0, ".".join(keys) + ": not found")
-        node = node.children[k]
+    for n, k in enumerate(keys):
+        if node.kind == "object" and isinstance(k, str) and k in node.children:
+            node = node.children[k]
+        elif node.kind == "array" and isinstance(k, int) and 0 <= k < len(node.children):
+            node = node.children[k]
+        elif add and n == len(keys) - 1 and node.kind == "object" and isinstance(k, str):
+            visible = _blank_comments(text)
+            j = node.start + 1
+            while j < node.end - 1 and visible[j] in " \t\r\n":
+                j += 1
+            empty = visible[j] == "}"
+            if empty:
+                return text[:node.start + 1] + f' "{k}": {literal} ' + text[node.start + 1:]
+            ind = _indent_of(text, j) if text[_line_start(text, j):j].strip() == "" else ""
+            sep = ("\n" + ind) if ind else " "
+            return text[:j] + f'"{k}": {literal},' + sep + text[j:]
+        else:
+            raise jsonc.Error(source, 0, 0, ".".join(map(str, keys)) + ": not found")
     return text[:node.start] + literal + text[node.end:]
+
+
+def literal(v):
+    """A JSON value as config.jsonc text (whole floats keep one decimal, like the template)."""
+    if isinstance(v, bool) or v is None or isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, float):
+        return _fmt(v) if abs(v) < 1e6 else repr(v)
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(literal(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f'"{k}": {literal(x)}' for k, x in v.items()) + " }"
+    raise TypeError(type(v))
 
 
 def _fmt(x):
@@ -154,77 +164,184 @@ def _fmt(x):
     return s if "." in s else s + ".0"
 
 
-def fetch_iaea(text, source, refresh=False, offline=False, today=None, log=print, cache=None):
-    """Return (new_text, report) with IAEA rows (re)written for every reaction that has an "iaea" block.
-    cache: folder of the IAEA answers; default nucdata.cache_dir(source), i.e. "iaea" next to the file."""
+def write_levels(text, source, i, wanted, note="SolSim", today=None):
+    """Make reactions[i].levels hold exactly the excitation energies in
+    wanted = [(Ex_MeV, jp_or_""), ...] or [(Ex_MeV, jp, width_MeV_or_None), ...].
+
+    Rows whose Ex is in wanted (within 1 keV) stay as written (their xsec, SF and comments; their sigma
+    too, unless a width is given that differs: then only that number is replaced); rows whose Ex is not
+    are removed (with their line, when the row is alone on it); the new Ex are appended as
+    [Ex, 1.0, 1.0, width] with a comment "// <jp> (<note>, <date>)". sigma is the natural width of the
+    state: 0 unless given (bound states are 0; an unbound state's width is the user's).
+    Returns (new_text, {"kept": [...], "added": [...], "removed": [...], "width": [...]}). Checked."""
     cfg = configcheck.load_text(text, source, allow_empty_levels=True)
-    mt = nucdata.MassTable()
+    R = cfg.reactions[i]
+    wanted = [tuple(w) + (None,) * (3 - len(w)) for w in wanted]
+    widths = []
+    for k, row in enumerate(R.levels):              # width changes of kept rows: replace the number only
+        w = next((x for x in wanted if abs(x[0] - row[0]) < 0.001), None)
+        if w is not None and w[2] is not None and abs(w[2] - row[3]) > 1e-9:
+            text = set_value(text, source, ["reactions", i, "levels", k, 3], _fmt(w[2]))
+            widths.append(row[0])
     today = today or datetime.date.today().isoformat()
-    report = []
+    _, lv = _levels_node(text, source, i)
+    if lv is None:
+        raise jsonc.Error(source, 0, 0, f'reactions[{i}]: add "levels": [ ] to {R.name} first')
+    want = sorted(wanted, key=lambda w: w[0])
+    have = [row[0] for row in R.levels]
+    near = lambda a, b: abs(a - b) < 0.001                                    # noqa: E731
+    remove = [k for k, e in enumerate(have) if not any(near(e, w[0]) for w in want)]
+    add = [w for w in want if not any(near(w[0], e) for e in have)]
+    report = {"kept": [e for k, e in enumerate(have) if k not in remove], "removed": [have[k] for k in remove],
+              "added": [w[0] for w in add], "width": widths}
 
-    for R in cfg.reactions:
-        if R.iaea is None:
-            continue
-        i = R.index
+    # remove rows, last first so earlier positions stay valid
+    visible = _blank_comments(text)
+    for k in reversed(remove):
+        node = lv.children[k]
+        a, b = node.start, node.end
+        j = b
+        while j < len(visible) and visible[j] in " \t":
+            j += 1
+        if j < len(visible) and visible[j] == ",":
+            b = j + 1
+        ls = _line_start(text, a)
+        le = text.find("\n", b)
+        le = len(text) if le < 0 else le
+        if visible[ls:a].strip() == "" and visible[b:le].strip() == "":     # alone on its line: drop the line
+            text = text[:ls] + text[le + 1:]
+        else:
+            text = text[:a] + text[b:]
+        visible = _blank_comments(text)
+    if remove:
         _, lv = _levels_node(text, source, i)
-        if lv is None:
-            raise jsonc.Error(source, 0, 0, f'reactions[{i}]: add "levels": [ ] to {R.name} first; fetch-iaea fills it')
+        # a trailing comma left before "]" is fine in JSONC; nothing else to fix
 
-        text, n_removed = _remove_tagged(text, source, i)
-        manual = [row[0] for row in configcheck.load_text(text, source, allow_empty_levels=True).reactions[i].levels]
-
-        info = {}
-        all_levels = nucdata.iaea_levels(R.heavyA, R.heavyZ, mt, refresh=refresh, offline=offline,
-                                         cache=cache or nucdata.cache_dir(source), info=info)
-        picked = nucdata.filter_levels(all_levels, R.iaea["filter"], R.iaea["maxEx"])
-        rows, skipped = [], []
-        for L in picked:
-            if any(abs(L.Ex - e) < 0.001 for e in manual):
-                skipped.append(L)
-                continue
-            rows.append(L)
-
-        report.append({"reaction": R.name, "heavy": mt.name(R.heavyA, R.heavyZ), "found": len(all_levels),
-                       "added": rows, "skipped": skipped, "removed": n_removed,
-                       "cache": info["path"], "fetched": info["fetched"]})
-        if not rows:
-            continue
-
-        # insert before the closing ] of "levels"
-        _, lv = _levels_node(text, source, i)
-        visible = _blank_comments(text)                        # commas kept, unlike jsonc.strip
+    if add:
+        visible = _blank_comments(text)
         close = lv.end - 1
         last = close - 1
         while last > lv.start and visible[last] in " \t\r\n":
             last -= 1
-        if visible[last] not in "[,":                         # a row is there without a trailing comma
+        if visible[last] not in "[,":
             text = text[:last + 1] + "," + text[last + 1:]
             close += 1
-
         open_indent = _indent_of(text, lv.start)
         own_line = text[_line_start(text, close):close].strip() == ""
-        if lv.children:
-            row_indent = _indent_of(text, lv.children[0].start)
-            if row_indent == open_indent:                     # rows on the same line as "[": indent them anew
-                row_indent = open_indent + "  "
-        else:
+        row_indent = _indent_of(text, lv.children[0].start) if lv.children else open_indent + "  "
+        if row_indent == open_indent:
             row_indent = open_indent + "  "
-
-        sigma = R.iaea["sigma"]
-        lines = [f'{row_indent}{MARK} levels of {mt.name(R.heavyA, R.heavyZ)}: filter "{R.iaea["filter"]}", '
-                 f'Ex <= {R.iaea["maxEx"]:g} MeV, fetched {today} (solaris config fetch-iaea)']
-        for k, L in enumerate(rows):
-            comma = "," if k < len(rows) - 1 else ""
-            row = f"[ {_fmt(L.Ex)}, 1.0, 1.0, {_fmt(sigma)} ]{comma}"
-            lines.append(f"{row_indent}{row:<34s} {MARK} {L.jp or '?'}")
+        lines = []
+        for k, (ex, jp, width) in enumerate(add):
+            comma = "," if k < len(add) - 1 else ""
+            row = f"[ {_fmt(ex)}, 1.0, 1.0, {_fmt(width or 0.0)} ]{comma}"
+            lines.append(f"{row_indent}{row:<34s} // {jp or '?'} ({note}, {today})")
         block = "\n".join(lines) + "\n"
-
         if own_line:
             at = _line_start(text, close)
             text = text[:at] + block + text[at:]
         else:
             text = text[:close] + "\n" + block + open_indent + text[close:]
 
-    # the result must still be a valid config
+    configcheck.load_text(text, source, allow_empty_levels=True)
+    return text, report
+
+
+def append_reaction(text, source, reaction, level_notes=None, note="SolSim", today=None):
+    """Append a reaction object (a dict: light, enabled, side, weight, levels [[Ex, xsec, SF, sigma], ...],
+    optional others) to "reactions". level_notes: a comment per level row (e.g. its Jpi)."""
+    today = today or datetime.date.today().isoformat()
+    root = _span_tree(jsonc.strip(text, source))
+    rx = root.children.get("reactions") if root.kind == "object" else None
+    if rx is None or rx.kind != "array":
+        raise jsonc.Error(source, 0, 0, 'reactions: not found (a config needs "reactions": [ ... ])')
+    visible = _blank_comments(text)
+    close = rx.end - 1
+    last = close - 1
+    while last > rx.start and visible[last] in " \t\r\n":
+        last -= 1
+    if visible[last] not in "[,":
+        text = text[:last + 1] + "," + text[last + 1:]
+        close += 1
+    open_indent = _indent_of(text, rx.start)
+    ind = _indent_of(text, rx.children[0].start) if rx.children else open_indent + "  "
+    if ind == open_indent:
+        ind = open_indent + "  "
+    i2 = ind + "  "
+    lines = [ind + "{" + f"                                      // added by {note}, {today}"]
+    keys = [k for k in reaction if k != "levels"]
+    for k in keys:
+        lines.append(f'{i2}"{k}": {literal(reaction[k])},')
+    lines.append(f'{i2}"levels": [')
+    rows = reaction.get("levels", [])
+    for n, row in enumerate(rows):
+        comma = "," if n < len(rows) - 1 else ""
+        r = "[ " + ", ".join(_fmt(float(x)) for x in row) + " ]" + comma
+        c = (level_notes or [""] * len(rows))[n]
+        lines.append((f"{i2}  {r:<32s} // {c}" if c else f"{i2}  {r}"))
+    lines.append(f"{i2}]")
+    lines.append(ind + "}")
+    block = "\n".join(lines) + "\n"
+    own_line = text[_line_start(text, close):close].strip() == ""
+    if own_line:
+        at = _line_start(text, close)
+        text = text[:at] + block + text[at:]
+    else:
+        text = text[:close] + "\n" + block + open_indent + text[close:]
+    return text
+
+
+def design_changes(old, new, path=()):
+    """[(key path, new value)] where the parsed config new differs from old (dicts recursively, lists of
+    objects element by element over the common length, other lists / values whole). Keys only in old
+    are not reported (nothing is deleted); extra list elements are not either (see write_design)."""
+    out = []
+    if isinstance(old, dict) and isinstance(new, dict):
+        for k, v in new.items():
+            if k not in old:
+                out.append((path + (k,), v))
+            else:
+                out += design_changes(old[k], v, path + (k,))
+    elif isinstance(old, list) and isinstance(new, list) and old and all(isinstance(x, dict) for x in old + new):
+        for i in range(min(len(old), len(new))):
+            out += design_changes(old[i], new[i], path + (i,))
+    elif old != new or type(old) is bool and type(new) is not bool:
+        out.append((path, new))
+    return out
+
+
+def write_design(text, source, design, levels=None, notes=None, note="SolSim"):
+    """Write a design (a parsed config dict, edited) into config.jsonc text, keeping everything else.
+
+    - every changed value (design_changes against the text's own config) is replaced where it is;
+    - reactions beyond the text's are appended (append_reaction);
+    - levels: {reaction index: [(Ex, note[, width]), ...]} replaces those reactions' "levels" (write_levels
+      for the existing ones, the rows of the appended ones; width = natural width, default 0).
+      Returns (new_text, report)."""
+    old = jsonc.loads(text, source)
+    report = {"values": [], "reactions_added": [], "levels": {}}
+    n_old = len(old.get("reactions", []))
+    for path, v in design_changes(old, design):
+        if path and path[-1] == "levels":
+            continue                                    # levels: below
+        text = set_value(text, source, list(path), literal(v), add=True)
+        report["values"].append(".".join(f"[{p}]" if isinstance(p, int) else p for p in path).replace(".[", "["))
+    levels = levels or {}
+    for i, R in enumerate(design.get("reactions", [])[n_old:], start=n_old):
+        R = dict(R)
+        lv = levels.get(i)
+        if lv is not None:
+            lv = sorted((tuple(w) + (None,) * (3 - len(w)) for w in lv), key=lambda w: w[0])
+            R["levels"] = [[w[0], 1.0, 1.0, w[2] or 0.0] for w in lv]
+            nt = [w[1] for w in lv]
+        else:
+            nt = None
+        text = append_reaction(text, source, R, nt, note=note)
+        report["reactions_added"].append(R.get("light"))
+    for i, lv in levels.items():
+        if i < n_old:
+            text, rep = write_levels(text, source, i, lv, note=note)
+            if rep["added"] or rep["removed"] or rep["width"]:
+                report["levels"][i] = rep
     configcheck.load_text(text, source)
     return text, report

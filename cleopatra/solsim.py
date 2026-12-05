@@ -1,0 +1,3991 @@
+#!/usr/bin/env python3
+"""SolSim: the SOLARIS simulation GUI (greatPlan.md S6).
+
+    Solaris solsim [config.jsonc]          (or: .venv/bin/python cleopatra/solsim.py [config.jsonc])
+
+Tabs:
+  Setup       config.jsonc editor; validated as you type with the same rules as the C++ programs
+              (configcheck); tree view (double-click jumps to the text).
+  Kinematics  design: a working copy of the config (field, beam, target, arrays, recoil, reactions,
+              levels with their width = sigma; new reactions; IAEA levels, cache first) drawn as e-z,
+              thetaCM-z and r-z without Monte Carlo (kinematics.py), with the thetaCM range each array
+              covers per level; an unbound level with width 0 is highlighted; "Write to config.jsonc"
+              writes the changes (configedit.write_design) and saves.
+  Levels      IAEA level schemes (as PtolemyGUI's Ex window), any number of nuclei side by side (default:
+              the heavy recoils of config.jsonc); Sn, Sp, Salpha; the nucleus in big type underneath.
+  DWBA        channel table (reaction, spins, orbital, Ex, ELab, potentials from potentials.h, checked as
+              InFileCreator reads them, spin-pi against gs-spin x orbital; Add Channel; "Write to DWBA
+              file" rewrites the channel lines and saves) above the DWBA input editor; runs `Solaris dwba`;
+              plots the angular distributions (.Xsec.txt); "Use in simulation".
+  Simulate    runs `Solaris sim ... --no-plot` (SimTransfer) with live log and progress; Stop. thetaCM
+              weights: isotropic, a DWBA.root or a .txt table, and "Run DWBA first" (`Solaris dwba` on
+              the DWBA tab's input, then the simulation with its .root). Before a DWBA run the config
+              levels are matched with the DWBA channels (dwbainput.match); anything to decide opens a
+              dialog (greatPlan.md S6b). Editor for simChecker.jsonc.
+  Sim Result  reads transfer.root with uproot and draws the pads simChecker.jsonc lists (the pads of
+              ClassSimPlotter.h: pEZ, pExCal, pThetaCM, ...), gated and ranged as SimChecker.C does,
+              one reaction at a time; "Open SimChecker in ROOT".
+
+The GUI never does physics of its own: it calls configcheck / kinematics in-process and runs the
+Solaris CLI (hence SimTransfer, InFileCreator, ptolemy, ExtractXSec) as a subprocess, so what it does
+is exactly what the terminal does. Needs PyQt6, matplotlib, numpy, uproot (requirements.txt).
+"""
+import ast
+import copy
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+REPO = _HERE.parent
+sys.path.insert(0, str(_HERE))
+os.environ.setdefault("SOLARISANADIR", str(REPO))
+
+import numpy as np                                                  # noqa: E402
+from PyQt6 import QtCore, QtGui, QtWidgets                          # noqa: E402
+from PyQt6.QtCore import Qt                                         # noqa: E402
+import matplotlib                                                   # noqa: E402
+import matplotlib.patches                                           # noqa: E402
+matplotlib.use("QtAgg")
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT   # noqa: E402
+from matplotlib.colors import LinearSegmentedColormap, LogNorm                       # noqa: E402
+from matplotlib.figure import Figure                                                 # noqa: E402
+
+import configcheck   # noqa: E402
+import configedit    # noqa: E402
+import jsonc         # noqa: E402
+import kinematics    # noqa: E402
+
+np.seterr(all="ignore")
+SOLARIS_CLI = REPO / "armory" / "Solaris"
+
+# ---------------------------------------------------------------- plot style
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # fixed order
+TEXT2, GRID, NEUTRAL = "#666666", "#e7e7e7", "#9c9c9c"
+BLUES = LinearSegmentedColormap.from_list("solsim_blues", ["#cce3fd", "#84b9f3", "#257de0", "#1757ac", "#0e3d7e"])
+matplotlib.rcParams.update({
+    "axes.edgecolor": NEUTRAL, "axes.labelcolor": "#222222", "axes.grid": True, "grid.color": GRID,
+    "grid.linewidth": 0.6, "xtick.color": TEXT2, "ytick.color": TEXT2, "axes.titlesize": 10,
+    "axes.labelsize": 9, "xtick.labelsize": 8, "ytick.labelsize": 8, "legend.fontsize": 8,
+    "legend.frameon": False, "lines.linewidth": 1.6, "axes.axisbelow": True,
+})
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def series_color(i, n):
+    """Categorical color of item i of n; more than 8 items share slot 1 (they get direct labels)."""
+    return SERIES[i] if n <= len(SERIES) else SERIES[0]
+
+
+def default_file(arg, name):
+    if arg:
+        return Path(arg).resolve()
+    if Path(name).is_file():
+        return Path(name).resolve()
+    return REPO / "working" / name
+
+
+# ================================================================= text location in JSONC
+_TOK = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
+
+
+def parse_path(s):
+    """'reactions[0].levels[1]' -> ['reactions', 0, 'levels', 1]; None if s is not a key path."""
+    if not re.fullmatch(r"[A-Za-z_][\w]*(\[\d+\]|\.[A-Za-z_]\w*)*", s):
+        return None
+    return [m.group(1) if m.group(1) is not None else int(m.group(2)) for m in _TOK.finditer(s)]
+
+
+def locate(text, keys):
+    """Offset of the deepest value along keys that exists in text, or None."""
+    try:
+        node = configedit._span_tree(jsonc.strip(text, "<editor>"))
+    except Exception:
+        return None
+    pos = node.start
+    for k in keys:
+        if node.kind == "object" and isinstance(k, str) and k in node.children:
+            node = node.children[k]
+        elif node.kind == "array" and isinstance(k, int) and k < len(node.children):
+            node = node.children[k]
+        else:
+            break
+        pos = node.start
+    return pos
+
+
+# ================================================================= editor widgets
+class _LineNumbers(QtWidgets.QWidget):
+    def __init__(self, ed):
+        super().__init__(ed)
+        self.ed = ed
+
+    def sizeHint(self):
+        return QtCore.QSize(self.ed.number_width(), 0)
+
+    def paintEvent(self, ev):
+        self.ed.paint_numbers(ev)
+
+
+class CodeEditor(QtWidgets.QPlainTextEdit):
+    """Monospace editor with line numbers and one highlighted error line."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 2)
+        self.numbers = _LineNumbers(self)
+        self.blockCountChanged.connect(lambda _: self.setViewportMargins(self.number_width(), 0, 0, 0))
+        self.updateRequest.connect(self._update_numbers)
+        self.setViewportMargins(self.number_width(), 0, 0, 0)
+
+    def number_width(self):
+        return 12 + self.fontMetrics().horizontalAdvance("9") * max(3, len(str(self.blockCount())))
+
+    def _update_numbers(self, rect, dy):
+        if dy:
+            self.numbers.scroll(0, dy)
+        else:
+            self.numbers.update(0, rect.y(), self.numbers.width(), rect.height())
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        cr = self.contentsRect()
+        self.numbers.setGeometry(QtCore.QRect(cr.left(), cr.top(), self.number_width(), cr.height()))
+
+    def paint_numbers(self, ev):
+        p = QtGui.QPainter(self.numbers)
+        p.fillRect(ev.rect(), QtGui.QColor("#f4f4f4"))
+        p.setPen(QtGui.QColor(TEXT2))
+        block = self.firstVisibleBlock()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        h = self.fontMetrics().height()
+        while block.isValid() and top <= ev.rect().bottom():
+            if block.isVisible():
+                p.drawText(0, top, self.numbers.width() - 6, h, Qt.AlignmentFlag.AlignRight, str(block.blockNumber() + 1))
+            top += round(self.blockBoundingRect(block).height())
+            block = block.next()
+        p.end()
+
+    def mark_line(self, line):
+        """Highlight 1-based line (0 or None: clear)."""
+        sels = []
+        if line:
+            block = self.document().findBlockByNumber(line - 1)
+            if block.isValid():
+                s = QtWidgets.QTextEdit.ExtraSelection()
+                s.format.setBackground(QtGui.QColor("#fde2e2"))
+                s.format.setProperty(QtGui.QTextFormat.Property.FullWidthSelection, True)
+                s.cursor = QtGui.QTextCursor(block)
+                sels.append(s)
+        self.setExtraSelections(sels)
+
+    def goto_offset(self, pos):
+        c = self.textCursor()
+        c.setPosition(min(pos, len(self.toPlainText())))
+        self.setTextCursor(c)
+        self.centerCursor()
+        self.setFocus()
+
+    def set_text_undoable(self, text):
+        c = QtGui.QTextCursor(self.document())
+        c.select(QtGui.QTextCursor.SelectionType.Document)
+        c.insertText(text)
+
+
+def unsaved(editor, path):
+    """True if the editor's text differs from the file on disk (a text equal to the file again, e.g.
+    after writing changes and putting the old values back, is not unsaved)."""
+    doc = editor.document()
+    if not doc.isModified():
+        return False
+    try:
+        if path is not None and Path(path).is_file() and Path(path).read_text(encoding="utf-8") == editor.toPlainText():
+            doc.setModified(False)
+            return False
+    except OSError:
+        pass
+    return True
+
+
+def _fmt(color, bold=False, italic=False):
+    f = QtGui.QTextCharFormat()
+    f.setForeground(QtGui.QColor(color))
+    if bold:
+        f.setFontWeight(QtGui.QFont.Weight.Bold)
+    f.setFontItalic(italic)
+    return f
+
+
+class JsoncHighlighter(QtGui.QSyntaxHighlighter):
+    """Keys, strings, numbers, true/false/null, // and /* */ comments (a scanner, so "//" in a string is text)."""
+    F_KEY, F_STR, F_NUM = _fmt("#1757ac", bold=True), _fmt("#007a5e"), _fmt("#b5520f")
+    F_KW, F_COM = _fmt("#6a4ce2"), _fmt("#8a8a8a", italic=True)
+    WORD = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null")
+
+    def highlightBlock(self, t):
+        i, n = 0, len(t)
+        in_block = self.previousBlockState() == 1
+        self.setCurrentBlockState(0)
+        while i < n:
+            if in_block:
+                j = t.find("*/", i)
+                end = n if j < 0 else j + 2
+                self.setFormat(i, end - i, self.F_COM)
+                if j < 0:
+                    self.setCurrentBlockState(1)
+                    return
+                in_block, i = False, end
+                continue
+            c = t[i]
+            if t.startswith("//", i):
+                self.setFormat(i, n - i, self.F_COM)
+                return
+            if t.startswith("/*", i):
+                in_block = True
+                continue
+            if c == '"':
+                j = i + 1
+                while j < n and t[j] != '"':
+                    j += 2 if t[j] == "\\" else 1
+                j = min(j + 1, n)
+                is_key = t[j:].lstrip().startswith(":")
+                self.setFormat(i, j - i, self.F_KEY if is_key else self.F_STR)
+                i = j
+                continue
+            m = self.WORD.match(t, i)
+            if m and (i == 0 or not (t[i - 1].isalnum() or t[i - 1] == "_")):
+                self.setFormat(i, m.end() - i, self.F_KW if m.group(0)[0].isalpha() else self.F_NUM)
+                i = m.end()
+                continue
+            i += 1
+
+
+class HashCommentHighlighter(QtGui.QSyntaxHighlighter):
+    """DWBA input: lines starting with # are comments."""
+    def highlightBlock(self, t):
+        if t.lstrip().startswith("#"):
+            self.setFormat(0, len(t), JsoncHighlighter.F_COM)
+
+
+class PlotPanel(QtWidgets.QWidget):
+    """A matplotlib figure with its toolbar. Besides the toolbar: drag along an axis (on its tick labels)
+    to zoom that axis only, the mouse wheel over an axis zooms it around the pointer, double-click on an
+    axis goes back to the view of the last redraw."""
+
+    STRIP = 45          # px outside the axes box that count as "on the axis"
+
+    def __init__(self, parent=None, figsize=(9, 5)):
+        super().__init__(parent)
+        self.fig = Figure(figsize=figsize, layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.fig)
+        self.toolbar = NavigationToolbar2QT(self.canvas, self)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.toolbar)
+        lay.addWidget(self.canvas, 1)
+        self.views = {}
+        self._drag = None               # (ax, "x"|"y", start data value, band artist)
+        for ev, fn in (("button_press_event", self._press), ("motion_notify_event", self._move),
+                       ("button_release_event", self._release), ("scroll_event", self._scroll)):
+            self.canvas.mpl_connect(ev, fn)
+        self.canvas.setToolTip("drag along an axis to zoom it; wheel over an axis: zoom; double-click an axis: reset")
+
+    def remember_view(self):
+        """Call after drawing: the limits that double-click on an axis goes back to."""
+        self.views = {ax: (ax.get_xlim(), ax.get_ylim()) for ax in self.fig.axes}
+
+    def _which(self, ev):
+        """(axes, "x" or "y") when the pointer is on an axis strip of a plot, else (None, None)."""
+        if ev.x is None or self.toolbar.mode:
+            return None, None
+        for ax in self.fig.axes:
+            if not ax.get_visible() or not ax.axison or ax.name != "rectilinear" or ax.get_label() == "<colorbar>":
+                continue
+            b = ax.bbox
+            if b.x0 <= ev.x <= b.x1 and b.y0 - self.STRIP <= ev.y < b.y0:
+                return ax, "x"
+            if b.y0 <= ev.y <= b.y1 and b.x0 - self.STRIP <= ev.x < b.x0:
+                return ax, "y"
+        return None, None
+
+    def _value(self, ax, which, ev):
+        inv = ax.transData.inverted()
+        x, y = inv.transform((ev.x, ev.y))
+        return x if which == "x" else y
+
+    def _press(self, ev):
+        ax, which = self._which(ev)
+        if ax is None or ev.button != 1:
+            return
+        if ev.dblclick:
+            if ax in self.views:
+                self.toolbar.push_current()
+                xl, yl = self.views[ax]
+                (ax.set_xlim if which == "x" else ax.set_ylim)(xl if which == "x" else yl)
+                self.canvas.draw_idle()
+            return
+        v = self._value(ax, which, ev)
+        band = (ax.axvspan if which == "x" else ax.axhspan)(v, v, color=SERIES[0], alpha=0.18, lw=0)
+        self._drag = (ax, which, v, band)
+
+    def _move(self, ev):
+        if not self._drag or ev.x is None:
+            return
+        ax, which, v0, band = self._drag
+        v = self._value(ax, which, ev)
+        lo, hi = sorted((v0, v))
+        if which == "x":
+            band.set_x(lo)
+            band.set_width(hi - lo)
+        else:
+            band.set_y(lo)
+            band.set_height(hi - lo)
+        self.canvas.draw_idle()
+
+    def _release(self, ev):
+        if not self._drag:
+            return
+        ax, which, v0, band = self._drag
+        self._drag = None
+        band.remove()
+        v = self._value(ax, which, ev) if ev.x is not None else v0
+        lo, hi = sorted((v0, v))
+        cur = ax.get_xlim() if which == "x" else ax.get_ylim()
+        if hi - lo > 1e-3 * abs(cur[1] - cur[0]):          # a click without a drag does nothing
+            self.toolbar.push_current()
+            if cur[0] > cur[1]:
+                lo, hi = hi, lo
+            (ax.set_xlim if which == "x" else ax.set_ylim)(lo, hi)
+        self.canvas.draw_idle()
+
+    def _scroll(self, ev):
+        ax, which = self._which(ev)
+        if ax is None:
+            return
+        f = 0.8 if ev.button == "up" else 1.25
+        v = self._value(ax, which, ev)
+        a, b = ax.get_xlim() if which == "x" else ax.get_ylim()
+        if (ax.get_xscale() if which == "x" else ax.get_yscale()) == "log":
+            la, lb, lv = np.log10([max(a, 1e-300), max(b, 1e-300), max(v, 1e-300)])
+            new = 10 ** (lv + (la - lv) * f), 10 ** (lv + (lb - lv) * f)
+        else:
+            new = v + (a - v) * f, v + (b - v) * f
+        (ax.set_xlim if which == "x" else ax.set_ylim)(*new)
+        self.canvas.draw_idle()
+
+
+class RichHeader(QtWidgets.QHeaderView):
+    """A table header whose labels may be HTML (e.g. "E<sub>b</sub> [MeV]"); plain labels as usual."""
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self.setSectionsClickable(True)
+
+    def _doc(self, i):
+        t = self.model().headerData(i, self.orientation(), Qt.ItemDataRole.DisplayRole) if self.model() else None
+        if not isinstance(t, str) or "<" not in t:
+            return None
+        doc = QtGui.QTextDocument()
+        doc.setDocumentMargin(0)
+        doc.setDefaultFont(self.font())
+        doc.setHtml(t)
+        return doc
+
+    def paintSection(self, painter, rect, i):
+        doc = self._doc(i)
+        if doc is None:
+            super().paintSection(painter, rect, i)
+            return
+        opt = QtWidgets.QStyleOptionHeader()
+        self.initStyleOptionForIndex(opt, i)
+        opt.rect = rect
+        opt.text = ""
+        painter.save()
+        self.style().drawControl(QtWidgets.QStyle.ControlElement.CE_Header, opt, painter, self)
+        sz = doc.size()
+        painter.setClipRect(rect)
+        painter.translate(rect.x() + (rect.width() - sz.width()) / 2, rect.y() + (rect.height() - sz.height()) / 2)
+        doc.drawContents(painter)
+        painter.restore()
+
+    def sectionSizeFromContents(self, i):
+        base = super().sectionSizeFromContents(i)
+        doc = self._doc(i)
+        if doc is None:
+            return base
+        return QtCore.QSize(int(math.ceil(doc.idealWidth())) + 12, max(base.height(), int(math.ceil(doc.size().height())) + 6))
+
+
+class Worker(QtCore.QThread):
+    """Run fn() off the GUI thread; finished_with(result, exception)."""
+    finished_with = QtCore.pyqtSignal(object, object)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.finished_with.emit(self.fn(), None)
+        except Exception as e:      # reported in the GUI
+            self.finished_with.emit(None, e)
+
+
+class ProcessLog(QtWidgets.QWidget):
+    """Runs one command (QProcess, stdout+stderr merged) and shows its output live."""
+    line = QtCore.pyqtSignal(str)
+    done = QtCore.pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.log = QtWidgets.QPlainTextEdit(readOnly=True)
+        self.log.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.log.setMaximumBlockCount(20000)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.log)
+        self.proc = None
+        self._buf = ""
+
+    def running(self):
+        return self.proc is not None and self.proc.state() != QtCore.QProcess.ProcessState.NotRunning
+
+    def start(self, args, cwd):
+        self._buf = ""
+        self.proc = QtCore.QProcess(self)
+        self.proc.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
+        env = QtCore.QProcessEnvironment.systemEnvironment()
+        env.insert("SOLARISANADIR", str(REPO))
+        env.insert("NO_COLOR", "1")
+        self.proc.setProcessEnvironment(env)
+        self.proc.setWorkingDirectory(str(cwd))
+        self.proc.readyReadStandardOutput.connect(self._read)
+        self.proc.finished.connect(self._finished)
+        self.proc.errorOccurred.connect(self._error)
+        self.append(f"$ {' '.join(args)}\n")
+        self.proc.start(args[0], args[1:])
+
+    def stop(self):
+        if self.running():
+            self.proc.terminate()
+            if not self.proc.waitForFinished(2000):
+                self.proc.kill()
+
+    def append(self, text):
+        self.log.moveCursor(QtGui.QTextCursor.MoveOperation.End)
+        self.log.insertPlainText(text)
+        self.log.moveCursor(QtGui.QTextCursor.MoveOperation.End)
+
+    def _read(self):
+        text = ANSI.sub("", bytes(self.proc.readAllStandardOutput()).decode(errors="replace")).replace("\r", "\n")
+        self.append(text)
+        self._buf += text
+        *lines, self._buf = self._buf.split("\n")
+        for ln in lines:
+            self.line.emit(ln)
+
+    def _finished(self, code, status):
+        if self._buf:
+            self.line.emit(self._buf)
+        ok = status == QtCore.QProcess.ExitStatus.NormalExit
+        self.append(f"\n[exit status {code if ok else 'crashed/stopped'}]\n")
+        self.done.emit(code if ok else -1)
+
+    def _error(self, err):
+        if err == QtCore.QProcess.ProcessError.FailedToStart:
+            self.append(f"\n[could not start: {self.proc.errorString()}]\n")
+            self.done.emit(-1)
+
+
+def solaris_cmd(*args):
+    return [sys.executable, str(SOLARIS_CLI)] + [str(a) for a in args]
+
+
+# ================================================================= Setup tab
+class SetupTab(QtWidgets.QWidget):
+    config_changed = QtCore.pyqtSignal(object, object)   # (configcheck.Config or None, parsed dict or None)
+    path_changed = QtCore.pyqtSignal(object)
+
+    def __init__(self, path, parent=None):
+        super().__init__(parent)
+        self.path = Path(path)
+        self.cfg = None
+        self.raw = None
+
+        bar = QtWidgets.QHBoxLayout()
+        self.lbl_path = QtWidgets.QLabel()
+        self.lbl_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        for text, fn in [("Open…", self.open), ("Save", self.save), ("Save as…", self.save_as), ("Reload", self.reload)]:
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        bar.addStretch(1)
+        bar.addWidget(self.lbl_path)
+
+        self.editor = CodeEditor()
+        self.hl = JsoncHighlighter(self.editor.document())
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.status.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status.mousePressEvent = lambda ev: self._goto_error()
+        self.summary = QtWidgets.QPlainTextEdit(readOnly=True)
+        self.summary.setFont(self.editor.font())
+        self.summary.setMaximumHeight(140)
+        self.summary.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["key", "value"])
+        self.tree.setColumnWidth(0, 200)
+        self.tree.itemDoubleClicked.connect(self._tree_jump)
+
+        right = QtWidgets.QWidget()
+        rl = QtWidgets.QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(self.status)
+        rl.addWidget(self.summary)
+        rl.addWidget(QtWidgets.QLabel("Structure (double-click: go to the text)"))
+        rl.addWidget(self.tree, 1)
+        split = QtWidgets.QSplitter()
+        split.addWidget(self.editor)
+        split.addWidget(right)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addWidget(split, 1)
+
+        self.timer = QtCore.QTimer(self, singleShot=True, interval=400)
+        self.timer.timeout.connect(self.validate)
+        self.editor.textChanged.connect(self.timer.start)
+        self.error_pos = None
+        self.load(self.path)
+
+    # ---- files
+    def load(self, path):
+        path = Path(path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot open {path}:\n{e.strerror}")
+            text = ""
+        self.path = path.resolve()
+        self.editor.setPlainText(text)
+        self.editor.document().setModified(False)
+        self.lbl_path.setText(str(self.path))
+        self.path_changed.emit(self.path)
+        self.validate()
+
+    def maybe_save(self, why="Continue"):
+        """True if it is fine to go on (saved, discarded, or nothing to save)."""
+        if not unsaved(self.editor, self.path):
+            return True
+        r = QtWidgets.QMessageBox.question(
+            self, "SolSim", f"{self.path.name} has unsaved changes. Save them?",
+            QtWidgets.QMessageBox.StandardButton.Save | QtWidgets.QMessageBox.StandardButton.Discard
+            | QtWidgets.QMessageBox.StandardButton.Cancel)
+        if r == QtWidgets.QMessageBox.StandardButton.Save:
+            return self.save()
+        return r == QtWidgets.QMessageBox.StandardButton.Discard
+
+    def open(self):
+        if not self.maybe_save():
+            return
+        f, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open config", str(self.path.parent), "JSONC (*.jsonc *.json);;All (*)")
+        if f:
+            self.load(f)
+
+    def reload(self):
+        if self.maybe_save():
+            self.load(self.path)
+
+    def save(self):
+        return self._write(self.path)
+
+    def save_as(self):
+        f, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save config as", str(self.path), "JSONC (*.jsonc)")
+        if not f:
+            return False
+        if self._write(Path(f)):
+            self.path = Path(f).resolve()
+            self.lbl_path.setText(str(self.path))
+            self.path_changed.emit(self.path)
+            self.validate()
+            return True
+        return False
+
+    def _write(self, path):
+        try:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(self.editor.toPlainText(), encoding="utf-8")
+            tmp.replace(path)
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {path}:\n{e.strerror}")
+            return False
+        self.editor.document().setModified(False)
+        return True
+
+    # ---- validation
+    def validate(self):
+        text = self.editor.toPlainText()
+        self.error_pos = None
+        try:
+            self.raw = jsonc.loads(text, self.path.name)
+        except jsonc.Error as e:
+            self.raw = None
+            self._show_error(e, text)
+            self.config_changed.emit(None, None)
+            return
+        self._fill_tree(self.raw)
+        try:
+            self.cfg = configcheck.load_text(text, self.path.name)
+        except jsonc.Error as e:
+            self._show_error(e, text)
+            self.config_changed.emit(None, self.raw)
+            return
+        self.editor.mark_line(None)
+        self.status.setText('<b style="color:#008a17">✔ valid</b> — same rules as the C++ programs')
+        self.summary.setPlainText(configcheck.summary(self.cfg))
+        self.config_changed.emit(self.cfg, self.raw)
+
+    def _show_error(self, e, text):
+        line = e.line
+        if not line:
+            keys = parse_path(e.msg.split(": ", 1)[0])
+            pos = locate(text, keys) if keys else None
+            if pos is not None:
+                line = text.count("\n", 0, pos) + 1
+                self.error_pos = pos
+        elif e.line:
+            lines = text.split("\n")
+            self.error_pos = sum(len(x) + 1 for x in lines[:e.line - 1]) + max(e.col - 1, 0)
+        self.editor.mark_line(line)
+        where = f" (line {line}, click to go there)" if line else ""
+        self.status.setText(f'<b style="color:#ec4647">✖ error</b>{where}<br>{_html(e.msg)}')
+        self.summary.setPlainText("")
+
+    def _goto_error(self):
+        if self.error_pos is not None:
+            self.editor.goto_offset(self.error_pos)
+
+    def _fill_tree(self, j):
+        open_keys = set()
+        it = QtWidgets.QTreeWidgetItemIterator(self.tree)
+        while it.value():
+            if it.value().isExpanded():
+                open_keys.add(tuple(it.value().data(0, Qt.ItemDataRole.UserRole)))
+            it += 1
+        self.tree.clear()
+
+        def add(parent, key, v, path):
+            if isinstance(v, dict):
+                label = ""
+            elif isinstance(v, list):
+                label = f"[{len(v)}]" if any(isinstance(x, (dict, list)) for x in v) else "[" + ", ".join(map(str, v)) + "]"
+            else:
+                label = str(v)
+            item = QtWidgets.QTreeWidgetItem(parent, [str(key), label])
+            item.setData(0, Qt.ItemDataRole.UserRole, path)
+            if isinstance(v, dict):
+                for k, x in v.items():
+                    add(item, k, x, path + [k])
+            elif isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+                for k, x in enumerate(v):
+                    name = x.get("name") or x.get("reaction") if isinstance(x, dict) else None
+                    add(item, f"[{k}]" + (f"  {name}" if isinstance(name, str) else ""), x, path + [k])
+            item.setExpanded(tuple(path) in open_keys or len(path) <= 1 and not open_keys)
+        if isinstance(j, dict):
+            for k, v in j.items():
+                add(self.tree, k, v, [k])
+
+    def _tree_jump(self, item, col):
+        pos = locate(self.editor.toPlainText(), item.data(0, Qt.ItemDataRole.UserRole))
+        if pos is not None:
+            self.editor.goto_offset(pos)
+
+
+def _html(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
+
+
+# ================================================================= Kinematics tab
+TH_RZ = 10.0     # default thetaCM [deg] of a level's orbits on the Kinematics r-z plot
+
+
+class KinematicsTab(QtWidgets.QWidget):
+    """Design tab: a working copy ("design") of the config — field, beam, target, array positions (and
+    on/off), recoil position, reactions
+    and their levels — drawn as e-z, thetaCM-z and r-z without Monte Carlo; "Write to config.jsonc" puts
+    the changes into the Setup editor (only what changed; comments kept; one Ctrl+Z there undoes it)."""
+
+    SIDES = ["both", "upstream", "downstream"]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cfg = None              # the config in the Setup editor (configcheck.Config)
+        self.design = None           # the working copy: a parsed config dict
+        self.dcfg = None             # configcheck.Config of the design (last valid)
+        self.design_err = None
+        self.dirty = False
+        self.setup = None            # SetupTab, set by MainWindow
+        self.levels = {}             # reaction index -> [[Ex, jp, source, thetaCM_rz, width], ...]
+        self.synced = None           # the parsed config the design last followed
+
+        self.cmb = QtWidgets.QComboBox()
+        self.cmb.setToolTip("the reaction drawn and edited here")
+        self.cmb.currentIndexChanged.connect(self._reaction_selected)
+        self.ed_lines = QtWidgets.QLineEdit("10, 20, 30, 40, 50")
+        self.ed_lines.setToolTip("thetaCM lines on the e-z plot [deg] (on-axis limit, as heliosmatics)")
+        self.ed_lines.editingFinished.connect(self.redraw)
+        self.chk_bore = QtWidgets.QCheckBox("bore limit", checked=True)
+        self.chk_bore.toggled.connect(self.redraw)
+
+        self.note = QtWidgets.QLabel()
+        self.plot = PlotPanel(figsize=(12, 5))
+
+        # ---- levels table
+        self.table = QtWidgets.QTableWidget()
+        self.table.setHorizontalHeader(RichHeader(Qt.Orientation.Horizontal, self.table))   # E<sub>b</sub> … labels
+        self.table.setMinimumHeight(150)
+        self.table.itemChanged.connect(self._edited)
+        lv = QtWidgets.QHBoxLayout()
+        b_add = QtWidgets.QPushButton("+ Ex")
+        b_add.setToolTip("add a level (then type its Ex in the table)")
+        b_add.clicked.connect(self._add)
+        b_del = QtWidgets.QPushButton("− selected")
+        b_del.clicked.connect(self._remove)
+        b_cfg = QtWidgets.QPushButton("Ex from config")
+        b_cfg.setToolTip("back to this reaction's levels in config.jsonc")
+        b_cfg.clicked.connect(self._from_config)
+        self.btn_iaea = QtWidgets.QPushButton("Load IAEA levels")
+        self.btn_iaea.setToolTip("levels of the heavy recoil from IAEA LiveChart: the cache (iaea/ next to the config) first,\n"
+                                 "fetched only when it is not in the cache; added to the list (Ex already there are kept)")
+        self.btn_iaea.clicked.connect(self._load_iaea)
+        self.cmb_flt = QtWidgets.QComboBox()
+        self.cmb_flt.addItems(["all", "known", "+", "-", "+all", "-all"])
+        self.cmb_flt.setToolTip("all: every level; known: firm Jπ; + / -: firm parity; +all / -all: firm or tentative parity")
+        self.sp_maxEx = QtWidgets.QDoubleSpinBox(minimum=0, maximum=50, value=5, decimals=2, singleStep=0.5, suffix=" MeV")
+        self.sp_maxEx.setToolTip("IAEA levels up to this Ex")
+        for w in [QtWidgets.QLabel("Levels"), b_add, b_del, b_cfg, QtWidgets.QLabel("   "), self.btn_iaea,
+                  QtWidgets.QLabel("filter"), self.cmb_flt, QtWidgets.QLabel("Ex ≤"), self.sp_maxEx]:
+            lv.addWidget(w)
+        lv.addStretch(1)
+        self.lbl_lv = QtWidgets.QLabel()
+        self.redraw_timer = QtCore.QTimer(self, singleShot=True, interval=300)
+        self.redraw_timer.timeout.connect(self.redraw)
+
+        bottom = QtWidgets.QWidget()
+        bl = QtWidgets.QVBoxLayout(bottom)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addLayout(lv)
+        bl.addWidget(self.lbl_lv)
+        bl.addWidget(self.table, 1)
+        vsplit = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        vsplit.addWidget(self.plot)
+        vsplit.addWidget(bottom)
+        vsplit.setStretchFactor(0, 3)
+        vsplit.setStretchFactor(1, 1)
+
+        # ---- design panel
+        self.panel = self._build_panel()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidget(self.panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setMinimumWidth(290)
+        scroll.setMaximumWidth(380)
+        left = QtWidgets.QWidget()
+        lv2 = QtWidgets.QVBoxLayout(left)
+        lv2.setContentsMargins(0, 0, 0, 0)
+        lv2.addWidget(self.head)
+        lv2.addWidget(scroll, 1)
+        left.setMaximumWidth(380)
+        hsplit = QtWidgets.QSplitter()
+        hsplit.addWidget(left)
+        hsplit.addWidget(vsplit)
+        hsplit.setStretchFactor(0, 0)
+        hsplit.setStretchFactor(1, 1)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(hsplit, 1)
+
+    # ================================================================ design panel
+    def _spin(self, lo, hi, dec, step, suffix=""):
+        sp = QtWidgets.QDoubleSpinBox(minimum=lo, maximum=hi, decimals=dec, singleStep=step, suffix=suffix)
+        sp.setKeyboardTracking(False)          # one change per typed number, not per key
+        return sp
+
+    def _build_panel(self):
+        w = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(w)
+        self.bind = []                         # (widget, key path, kind)
+
+        g = QtWidgets.QGroupBox("Reaction")
+        f = QtWidgets.QFormLayout(g)
+        self.ed_light = QtWidgets.QLineEdit()
+        self.ed_light.setToolTip("the light particle (p, d, t, 3He, a, ...); heavy = beam + target − light")
+        self.cmb_side = QtWidgets.QComboBox()
+        self.cmb_side.addItems(self.SIDES)
+        self.chk_ren = QtWidgets.QCheckBox("enabled")
+        f.addRow(self.cmb)
+        f.addRow("light", self.ed_light)
+        f.addRow("side", self.cmb_side)
+        f.addRow("", self.chk_ren)
+        rb = QtWidgets.QHBoxLayout()
+        b_new = QtWidgets.QPushButton("+ reaction")
+        b_new.setToolTip("add a reaction (beam + target → light + heavy) to the design")
+        b_new.clicked.connect(self._new_reaction)
+        self.btn_rdel = QtWidgets.QPushButton("remove")
+        self.btn_rdel.setToolTip("remove a reaction added here (not yet in config.jsonc); disable the others instead")
+        self.btn_rdel.clicked.connect(self._remove_reaction)
+        rb.addWidget(b_new)
+        rb.addWidget(self.btn_rdel)
+        f.addRow(rb)
+        self.ed_light.editingFinished.connect(lambda: self._set_reaction("light", self.ed_light.text().strip()))
+        self.cmb_side.currentTextChanged.connect(lambda t: self._set_reaction("side", t))
+        self.chk_ren.toggled.connect(lambda b: self._set_reaction("enabled", b))
+        v.addWidget(g)
+
+
+        g = QtWidgets.QGroupBox("Field, beam, target")
+        f = QtWidgets.QFormLayout(g)
+        self.sp_B = self._spin(-10, 10, 3, 0.1, " T")
+        self.ed_beam = QtWidgets.QLineEdit()
+        self.sp_E = self._spin(0.01, 500, 3, 0.5, " MeV/u")
+        self.ed_target = QtWidgets.QLineEdit()
+        f.addRow("B", self.sp_B)
+        f.addRow("beam", self.ed_beam)
+        f.addRow("energy", self.sp_E)
+        f.addRow("target", self.ed_target)
+        self.bind += [(self.sp_B, ("field", "B_T"), "num"), (self.ed_beam, ("beam", "isotope"), "str"),
+                      (self.sp_E, ("beam", "E_MeVu"), "num"), (self.ed_target, ("target", "isotope"), "str")]
+        v.addWidget(g)
+
+        self.arrays_box = QtWidgets.QVBoxLayout()
+        v.addLayout(self.arrays_box)
+        self.array_widgets = []
+
+        g = QtWidgets.QGroupBox("Recoil detector")
+        f = QtWidgets.QFormLayout(g)
+        self.sp_rpos = self._spin(-5000, 5000, 1, 10, " mm")
+        f.addRow("position", self.sp_rpos)
+        self.bind += [(self.sp_rpos, ("detectors", "recoil", "pos_mm"), "num")]
+        v.addWidget(g)
+
+        self.head = QtWidgets.QWidget()
+        hv = QtWidgets.QVBoxLayout(self.head)
+        hv.setContentsMargins(0, 0, 0, 0)
+        self.lbl_design = QtWidgets.QLabel()
+        self.lbl_design.setWordWrap(True)
+        self.lbl_design.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        bb = QtWidgets.QHBoxLayout()
+        b_reset = QtWidgets.QPushButton("Reset to config")
+        b_reset.setToolTip("drop every change made here (design, reactions, levels)")
+        b_reset.clicked.connect(self.reset_design)
+        self.btn_write = QtWidgets.QPushButton("Write to config.jsonc")
+        self.btn_write.setToolTip("write the changes into config.jsonc and save it: changed values are replaced where\n"
+                                  "they are, new reactions appended, levels rewritten (rows kept as written where the Ex\n"
+                                  "stays); comments kept. Ctrl+Z in the Setup editor (then Save) takes it back.")
+        self.btn_write.clicked.connect(self._write)
+        bb.addWidget(b_reset)
+        bb.addWidget(self.btn_write)
+        hv.addLayout(bb)
+        self.lbl_design.setMinimumHeight(2 * self.lbl_design.fontMetrics().height() + 4)
+        self.lbl_design.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        hv.addWidget(self.lbl_design)
+        self.note.setWordWrap(True)
+        self.note.hide()
+        hv.addWidget(self.note)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("θCM lines"))
+        row.addWidget(self.ed_lines, 1)
+        row.addWidget(self.chk_bore)
+        hv.addLayout(row)
+        v.addStretch(1)
+
+        for wdg, path, kind in self.bind:
+            self._connect(wdg, path, kind)
+        return w
+
+    def _connect(self, wdg, path, kind):
+        if kind == "num":
+            wdg.valueChanged.connect(lambda val, p=path: self._set(p, val))
+        elif kind == "bool":
+            wdg.toggled.connect(lambda b, p=path: self._set(p, b))
+        elif kind == "str":
+            wdg.editingFinished.connect(lambda w=wdg, p=path: self._set(p, w.text().strip()))
+        elif kind == "list":
+            wdg.editingFinished.connect(lambda w=wdg, p=path: self._set_list(p, w))
+
+    def _build_arrays(self):
+        """One group per array of the design (rebuilt when the number of arrays changes)."""
+        n = len(self.design.get("detectors", {}).get("arrays", [])) if self.design else 0
+        if len(self.array_widgets) == n:
+            return
+        while self.arrays_box.count():
+            it = self.arrays_box.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        self.bind = [b for b in self.bind if b[1][:2] != ("detectors", "arrays")]
+        self.array_widgets = []
+        for k in range(n):
+            g = QtWidgets.QGroupBox()
+            f = QtWidgets.QFormLayout(g)
+            en = QtWidgets.QCheckBox("enabled")
+            fp = self._spin(-5000, 5000, 1, 10, " mm")
+            fp.setToolTip("edge nearest the target; < 0 upstream, > 0 downstream")
+            f.addRow(en)
+            f.addRow("first position", fp)
+            base = ("detectors", "arrays", k)
+            items = [(en, base + ("enabled",), "bool"), (fp, base + ("firstPos_mm",), "num")]
+            for wdg, path, kind in items:
+                self._connect(wdg, path, kind)
+            self.bind += items
+            self.array_widgets.append(g)
+            self.arrays_box.addWidget(g)
+
+    def _get(self, path):
+        d = self.design
+        for k in path:
+            d = d[k]
+        return d
+
+    def _fill_widgets(self):
+        if self.design is None:
+            return
+        self._build_arrays()
+        for k, g in enumerate(self.array_widgets):
+            A = self.design["detectors"]["arrays"][k]
+            g.setTitle(f"Array: {A.get('name', k)}")
+        for wdg, path, kind in self.bind:
+            try:
+                v = self._get(path)
+            except (KeyError, IndexError, TypeError):
+                continue
+            wdg.blockSignals(True)
+            if kind == "num" and isinstance(v, (int, float)) and not isinstance(v, bool):
+                wdg.setValue(v)
+            elif kind == "bool":
+                wdg.setChecked(bool(v))
+            elif kind == "str":
+                wdg.setText(str(v))
+            elif kind == "list" and isinstance(v, list):
+                wdg.setText(", ".join(f"{x:g}" if isinstance(x, (int, float)) else str(x) for x in v))
+            wdg.blockSignals(False)
+        self._fill_reaction()
+
+    def _fill_reaction(self):
+        i = self.cmb.currentIndex()
+        rs = self.design.get("reactions", []) if self.design else []
+        ok = 0 <= i < len(rs)
+        R = rs[i] if ok else {}
+        for wdg in (self.ed_light, self.cmb_side, self.chk_ren):
+            wdg.blockSignals(True)
+            wdg.setEnabled(ok)
+        self.ed_light.setText(str(R.get("light", "")))
+        self.cmb_side.setCurrentText(R.get("side", "both"))
+        self.chk_ren.setChecked(bool(R.get("enabled", False)))
+        for wdg in (self.ed_light, self.cmb_side, self.chk_ren):
+            wdg.blockSignals(False)
+        self.btn_rdel.setEnabled(ok and i >= self._n_config_reactions())
+
+    def _set(self, path, value):
+        if self.design is None:
+            return
+        d = self.design
+        for k in path[:-1]:
+            d = d[k]
+        d[path[-1]] = value
+        self._design_changed()
+
+    def _set_list(self, path, wdg):
+        try:
+            vals = [float(x) for x in re.split(r"[,\s]+", wdg.text().strip()) if x]
+        except ValueError:
+            self.lbl_design.setText('<span style="color:#ec4647">relative positions: numbers separated by commas</span>')
+            return
+        self._set(path, vals)
+
+    def _set_reaction(self, key, value):
+        i = self.cmb.currentIndex()
+        if self.design is None or not 0 <= i < len(self.design.get("reactions", [])):
+            return
+        self.design["reactions"][i][key] = value
+        self._design_changed()
+
+    def _n_config_reactions(self):
+        raw = self.setup.raw if self.setup else None
+        return len(raw.get("reactions", [])) if isinstance(raw, dict) else 0
+
+    def _new_reaction(self):
+        if self.design is None:
+            return
+        light, ok = QtWidgets.QInputDialog.getText(self, "New reaction", "light particle (p, d, t, 3He, a, 6Li, ...):")
+        if not ok or not light.strip():
+            return
+        rs = self.design.setdefault("reactions", [])
+        rs.append({"light": light.strip(), "enabled": True, "side": "both", "weight": 1.0,
+                   "levels": [[0.0, 1.0, 1.0, 0.0]]})
+        i = len(rs) - 1
+        self.levels[i] = [[0.0, "", "manual", TH_RZ, 0.0]]
+        self._design_changed(select=i)
+
+    def _remove_reaction(self):
+        i = self.cmb.currentIndex()
+        if self.design is None or i < self._n_config_reactions():
+            return
+        self.design["reactions"].pop(i)
+        self.levels = {(k if k < i else k - 1): v for k, v in self.levels.items() if k != i}
+        self._design_changed(select=max(i - 1, 0))
+
+    def _design_changed(self, select=None):
+        try:
+            self.dcfg = configcheck.load_text(json.dumps(self.design), "design", allow_empty_levels=True)
+            self.design_err = None
+        except jsonc.Error as e:
+            self.design_err = e.msg
+        self._refresh_combo(select)
+        self._update_status()
+        self.redraw_timer.start()
+
+    def _refresh_combo(self, select=None):
+        c = self.dcfg
+        if c is None:
+            return
+        n_cfg = self._n_config_reactions()
+        names = [R.name + ("  (new)" if R.index >= n_cfg else "") + ("" if R.enabled else "  (off)") for R in c.reactions]
+        cur = self.cmb.currentIndex() if select is None else select
+        self.cmb.blockSignals(True)
+        self.cmb.clear()
+        self.cmb.addItems(names)
+        if not 0 <= cur < len(names):
+            cur = next((R.index for R in c.reactions if R.enabled), 0)
+        self.cmb.setCurrentIndex(cur)
+        self.cmb.blockSignals(False)
+        self._fill_reaction()
+
+    def _reaction_selected(self, _):
+        self._fill_reaction()
+        self.redraw()
+
+    # ---- what differs from config.jsonc
+    @staticmethod
+    def consolidated(rows):
+        """[(Ex, jp, width)] with a state listed more than once (within 1 keV) taken once: the first row's
+        Ex; its Jπ and width, or those of a repeat when the first has none."""
+        out = []
+        for L in sorted(rows, key=lambda L: L[0]):
+            same = next((u for u in out if abs(u[0] - L[0]) <= dwbainput.TOL), None)
+            if same is None:
+                out.append([L[0], L[1], L[4]])
+            else:
+                same[1] = same[1] or L[1]
+                same[2] = same[2] or L[4]
+        return [tuple(u) for u in out]
+
+    def _levels_differ(self, i):
+        if i not in self.levels:
+            return False
+        if self.cfg is None or i >= len(self.cfg.reactions):
+            return True
+        a = sorted((round(e, 4), round(w, 6)) for e, _, w in self.consolidated(self.levels[i]))
+        b = sorted((round(row[0], 4), round(row[3], 6)) for row in self.cfg.reactions[i].levels)
+        return a != b
+
+    def changes(self):
+        """Human-readable list of what the design changes in config.jsonc."""
+        raw = self.setup.raw if self.setup else None
+        if self.design is None or not isinstance(raw, dict):
+            return []
+        out = [".".join(f"[{p}]" if isinstance(p, int) else p for p in path).replace(".[", "[")
+               for path, _ in configedit.design_changes(raw, self.design) if path[-1] != "levels"]
+        n_cfg = len(raw.get("reactions", []))
+        out += [f"new reaction ({R.get('light')})" for R in self.design.get("reactions", [])[n_cfg:]]
+        out += [f"reactions[{i}].levels" for i in sorted(self.levels) if i < n_cfg and self._levels_differ(i)]
+        return out
+
+    def _update_status(self):
+        ch = self.changes()
+        if self.design_err:
+            self.lbl_design.setText(f'<b style="color:#ec4647">✖ design not valid</b> (plots show the last valid one):<br>'
+                                    f'{_html(self.design_err)}')
+        elif ch:
+            self.lbl_design.setText(f'<b style="color:#b5520f">{len(ch)} change(s) not in config.jsonc</b>:<br>'
+                                    + _html(", ".join(ch)))
+        elif self.setup is not None and unsaved(self.setup.editor, self.setup.path):
+            self.lbl_design.setText('<span style="color:#008a17">✔ design = the Setup editor</span>, '
+                                    '<span style="color:#b5520f">which has changes not saved to config.jsonc '
+                                    '(Setup tab: Save)</span>')
+        else:
+            self.lbl_design.setText('<span style="color:#008a17">✔ design = config.jsonc</span>')
+        self.btn_write.setEnabled(bool(ch) and not self.design_err)
+        self.btn_write.setText("Write to config.jsonc" + (" *" if ch else ""))
+
+    def reset_design(self):
+        raw = self.setup.raw if self.setup else None
+        if not isinstance(raw, dict):
+            return
+        self.design = copy.deepcopy(raw)
+        self.synced = copy.deepcopy(raw)
+        self.levels = {}
+        self.dcfg = self.cfg
+        self.design_err = None
+        self._fill_widgets()
+        self._design_changed()
+
+    def _write(self):
+        if self.setup is None or self.design is None or self.design_err:
+            return
+        ed = self.setup.editor
+        text = ed.toPlainText()
+        n_cfg = self._n_config_reactions()
+        lv = {i: self.consolidated(self.levels[i]) for i in self.levels
+              if (i >= n_cfg or self._levels_differ(i)) and self.levels[i]}
+        try:
+            new, rep = configedit.write_design(text, str(self.setup.path), self.design, levels=lv)
+        except (jsonc.Error, KeyError, IndexError) as e:
+            QtWidgets.QMessageBox.warning(self, "Write to config.jsonc", str(e))
+            return
+        if new == text:
+            self._update_status()
+            return
+        for L in [x for v in self.levels.values() for x in v]:
+            L[2] = "config"
+        self.synced = copy.deepcopy(self.design)    # the config is now the design: follow it from here
+        ed.set_text_undoable(new)
+        saved = self.setup.save()             # to disk too: what the design shows is what the file holds
+        self.setup.validate()                 # -> set_config: the design follows the new config
+        parts = []
+        if rep["values"]:
+            parts.append(f"{len(rep['values'])} value(s)")
+        if rep["reactions_added"]:
+            parts.append("reaction(s) added: " + ", ".join(rep["reactions_added"]))
+        if rep["levels"]:
+            parts.append(f"levels of {len(rep['levels'])} reaction(s)")
+        where = f"Written to {self.setup.path.name} (saved)" if saved else \
+            f"Written to the Setup editor, but saving {self.setup.path.name} FAILED"
+        self.lbl_lv.setText(f"{where}: " + "; ".join(parts) + ".  Ctrl+Z in the Setup editor (then Save) takes it back.")
+
+    # ================================================================ levels
+    def _R(self):
+        i = self.cmb.currentIndex()
+        c = self.dcfg
+        return (i, c.reactions[i]) if c and 0 <= i < len(c.reactions) else (None, None)
+
+    def _cur_levels(self):
+        i, R = self._R()
+        if R is None:
+            return []
+        if i not in self.levels:
+            self.levels[i] = [[row[0], "", "config", TH_RZ, row[3]] for row in R.levels]
+        return self.levels[i]
+
+    def _add(self):
+        lv = self._cur_levels()
+        lv.append([max([L[0] for L in lv] + [0.0]) + 1.0, "", "manual", TH_RZ, 0.0])
+        self._update_status()
+        self.redraw()
+        self.table.setCurrentCell(self.table.rowCount() - 1, 0)
+
+    def _remove(self):
+        rows = sorted({ix.row() for ix in self.table.selectedIndexes()}, reverse=True)
+        lv = sorted(self._cur_levels(), key=lambda L: L[0])
+        for r in rows:
+            if 0 <= r < len(lv):
+                lv.pop(r)
+        i, _ = self._R()
+        self.levels[i] = lv
+        self._update_status()
+        self.redraw()
+
+    def _from_config(self):
+        i, _ = self._R()
+        self.levels.pop(i, None)
+        self._update_status()
+        self.redraw()
+
+    def _edited(self, item):
+        col = item.column()                     # 0 Ex, 1 width, 2 thetaCM for r-z
+        if col not in (0, 1, 2):
+            return
+        lv = sorted(self._cur_levels(), key=lambda L: L[0])
+        r = item.row()
+        try:
+            v = float(item.text().replace("°", ""))
+            if v < 0 or (col == 2 and not 0 < v < 180):
+                raise ValueError
+        except ValueError:
+            self.redraw_timer.start()           # puts the old value back
+            return
+        if r >= len(lv):
+            return
+        if col == 0 and abs(lv[r][0] - v) > 1e-9:
+            lv[r][0], lv[r][2] = v, "manual"
+        elif col == 1 and abs(lv[r][4] - v) > 1e-9:
+            lv[r][4] = v                         # natural width: sigma in config.jsonc
+            if lv[r][2] == "config":
+                lv[r][2] = "manual"
+        elif col == 2 and abs(lv[r][3] - v) > 1e-9:
+            lv[r][3] = v                         # only the plot; the config has no such field
+        else:
+            return
+        i, _ = self._R()
+        self.levels[i] = lv
+        self._update_status()
+        self.redraw_timer.start()
+
+    def _load_iaea(self):
+        i, R = self._R()
+        if R is None:
+            return
+        import nucdata
+        src = str(self.setup.path) if self.setup else None
+        A, Z, flt, mx = R.heavyA, R.heavyZ, self.cmb_flt.currentText(), self.sp_maxEx.value()
+        self.btn_iaea.setEnabled(False)
+        self.btn_iaea.setText("Loading…")
+
+        def job():
+            mt = nucdata.MassTable()
+            info = {}
+            lv = nucdata.iaea_levels(A, Z, mt, cache=nucdata.cache_dir(src), info=info)
+            return mt.name(A, Z), nucdata.filter_levels(lv, flt, mx), info
+
+        self._worker = Worker(job, self)
+        self._worker.finished_with.connect(lambda res, err: self._iaea_done(i, res, err))
+        self._worker.start()
+
+    def _iaea_done(self, i, res, err):
+        self.btn_iaea.setEnabled(True)
+        self.btn_iaea.setText("Load IAEA levels")
+        if err is not None:
+            QtWidgets.QMessageBox.warning(self, "IAEA levels", str(err))
+            return
+        name, picked, info = res
+        lv = self.levels.setdefault(i, [[row[0], "", "config", TH_RZ, row[3]] for row in self.dcfg.reactions[i].levels])
+        n_new = 0
+        for L in picked:
+            old = next((x for x in lv if abs(x[0] - L.Ex) < 0.001), None)
+            if old is not None:
+                old[1] = old[1] or L.jp
+                continue
+            lv.append([L.Ex, L.jp, "IAEA", TH_RZ, 0.0])          # width: 0 (bound); an unbound state's is yours
+            n_new += 1
+        where = "fetched from IAEA, cached in" if info["fetched"] else "from the cache"
+        self.lbl_lv.setText(f"{name}: {len(picked)} IAEA level(s) pass the filter ({where} {info['path']}), {n_new} added")
+        self._update_status()
+        self.redraw()
+
+    # ================================================================ config from the Setup tab
+    def set_config(self, cfg):
+        if cfg is None:
+            self._note('<span style="color:#ec4647">The config has errors (Setup tab); the design keeps the last valid one.</span>')
+            return
+        self._note("")
+        old_names = [R.name for R in self.cfg.reactions] if self.cfg else []
+        self.cfg = cfg
+        raw = self.setup.raw if self.setup else None
+        if self.design is not None and self.changes_without(self.synced):     # changes made here, not written
+            self._note("config.jsonc changed in the Setup tab; your design (with changes not written) is kept. "
+                              "Reset to config to follow it.")
+            self._update_status()
+            return
+        # follow the config: design = config; level lists you did not change follow it too (their r-z thetaCM kept)
+        self.design = copy.deepcopy(raw)
+        self.synced = copy.deepcopy(raw)      # the config the design last followed
+        self.dcfg = cfg
+        self.design_err = None
+        new_levels = {}
+        for i, old in self.levels.items():
+            if i >= len(cfg.reactions) or (i < len(old_names) and old_names[i] != cfg.reactions[i].name):
+                continue
+            if all(L[2] == "config" for L in old):
+                th = {round(L[0], 4): L[3] for L in old}
+                new_levels[i] = [[row[0], "", "config", th.get(round(row[0], 4), TH_RZ), row[3]] for row in cfg.reactions[i].levels]
+            else:
+                new_levels[i] = old
+        self.levels = new_levels
+        self._fill_widgets()
+        self._refresh_combo()
+        self._update_status()
+        self.dirty = True
+        if self.isVisible():
+            self.redraw()
+
+    def changes_without(self, raw):
+        """Design changes against raw (the new config), not counting level lists that follow the config."""
+        if self.design is None or not isinstance(raw, dict):
+            return False
+        if any(p[-1] != "levels" for p, _ in configedit.design_changes(raw, self.design)):
+            return True
+        if len(self.design.get("reactions", [])) > len(raw.get("reactions", [])):
+            return True
+        return any(any(L[2] != "config" for L in v) for v in self.levels.values())
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self.dirty:
+            self.redraw()
+
+    def _note(self, html):
+        self.note.setText(html)
+        self.note.setVisible(bool(html))
+
+    def _thetas(self):
+        out = []
+        for s in re.split(r"[,\s]+", self.ed_lines.text().strip()):
+            try:
+                v = float(s)
+                if 0 < v < 180:
+                    out.append(v)
+            except ValueError:
+                pass
+        return out
+
+    # light (b) and heavy (B) particle of one level at one thetaCM, as heliosmatics.js's table
+    # (header label as HTML, drawn by RichHeader; tooltip)
+    ORBIT_COLS = [("E<sub>b</sub> [MeV]", "light particle: lab kinetic energy"),
+                  ("Z<sub>b0</sub> [mm]", "light particle: z after one full cyclotron turn (back on the axis)"),
+                  ("Z<sub>b</sub> [mm]", "light particle: z where it hits the array (distance from the axis of the array on its side)"),
+                  ("2ρ<sub>b</sub> [mm]", "light particle: orbit diameter"),
+                  ("θLab<sub>b</sub> [deg]", "light particle: lab angle to the beam"),
+                  ("T<sub>b</sub> [ns]", "light particle: cyclotron period"),
+                  ("E<sub>B</sub> [MeV]", "heavy recoil: lab kinetic energy"),
+                  ("θLab<sub>B</sub> [deg]", "heavy recoil: lab angle to the beam"),
+                  ("Z<sub>B0</sub>/2 [mm]", "heavy recoil: z of half a turn (farthest from the axis)"),
+                  ("2ρ<sub>B</sub> [mm]", "heavy recoil: orbit diameter")]
+
+    @staticmethod
+    def _orbit_values(K, Ex, th, arrays):
+        """The ORBIT_COLS texts for level Ex at thetaCM th; Zb on the array on the light particle's side."""
+        if not (Ex <= K.max_Ex() and 0 < th < 180):
+            return ["—"] * len(KinematicsTab.ORBIT_COLS)
+        L, H = K.light(Ex, th), K.heavy(Ex, th)
+        z0 = float(L["z0"])
+        side = [A for A in arrays if A.firstPos * z0 > 0]
+        zb = float(K.z_hit(Ex, th, side[0].perp)) if side else float("nan")
+        vals = [(float(L["e"]), 3), (z0, 1), (zb, 1), (2 * float(L["rho"]), 1), (float(L["thetaLab"]), 2),
+                (float(L["t0"]), 2), (float(H["e"]), 3), (float(H["thetaLab"]), 2), (float(H["z0"]) / 2, 2),
+                (2 * float(H["rho"]), 2)]
+        return [f"{v:.{d}f}" if np.isfinite(v) else "—" for v, d in vals]
+
+    def redraw(self):
+        cfg = self.dcfg
+        if cfg is None or not cfg.reactions or self.cmb.currentIndex() < 0:
+            return
+        self.dirty = False
+        R = cfg.reactions[self.cmb.currentIndex()]
+        try:
+            K = kinematics.Kinematics(cfg, R)
+        except Exception as e:
+            self._note(f'<span style="color:#ec4647">{_html(str(e))}</span>')
+            return
+        arrays = kinematics.reaching_arrays(cfg, R) if R.enabled else [A for A in cfg.arrays if A.enabled]
+        spans = {A.name: kinematics.detector_spans(A) for A in arrays}
+        allz = [z for s in spans.values() for p in s for z in p]
+        zmax = 1.15 * max([abs(z) for z in allz] + [abs(cfg.recoil_pos), 300.0])
+        lo = -zmax if (not allz or min(allz) < 0) else 0
+        hi = zmax if (not allz or max(allz) > 0) else 0
+        z = np.linspace(lo, hi, 800)
+        # default views (curves are drawn wider, for zooming out): e-z and thetaCM-z over the arrays +-10 %,
+        # r-z over the arrays and the recoil detector +-10 %
+        def padded(vals, fallback):
+            if not vals:
+                return fallback
+            a, b = min(vals), max(vals)
+            d = 0.1 * (b - a) if b > a else 50.0
+            return (a - d, b + d)
+        xE = padded(allz, (lo, hi))
+        xR = padded(allz + ([cfg.recoil_pos] if cfg.recoil_pos else []), (lo, hi))
+        inE = lambda v: (v >= xE[0]) & (v <= xE[1])                     # noqa: E731
+        rows = sorted(self._cur_levels(), key=lambda L: L[0])
+        # a state listed twice (e.g. to see its orbits at two thetaCM) is one level: one e-z / thetaCM-z
+        # curve and one colour; every row gets its own r-z orbit
+        levels = []
+        for L in rows:
+            if L[0] <= K.max_Ex() and not any(abs(L[0] - e) <= dwbainput.TOL for e in levels):
+                levels.append(L[0])
+        levels = levels or [0.0]
+        nL = len(levels)
+        color_of = lambda ex: series_color(min(range(nL), key=lambda i: abs(levels[i] - ex)), nL)   # noqa: E731
+
+        fig = self.plot.fig
+        fig.clear()
+        gs = fig.add_gridspec(1, 3, width_ratios=[1, 1, 1])     # e-z : thetaCM-z : r-z share the width equally
+        axE, axT, axR = fig.add_subplot(gs[0]), fig.add_subplot(gs[1]), fig.add_subplot(gs[2])
+
+        def shade(ax):
+            for A in arrays:
+                for (z1, z2) in spans[A.name]:
+                    ax.axvspan(min(z1, z2), max(z1, z2), color="#d7d7d7", alpha=0.45, lw=0, zorder=0)
+
+        # ---- e-z
+        shade(axE)
+        emax = 0
+        for i, Ex in enumerate(levels):
+            col = series_color(i, nL)
+            for A in arrays or [None]:
+                a = A.perp if A else 0.0
+                zz, ee = K.ez_curve(Ex, a, n=600)
+                if A is not None:
+                    keep = zz < 0 if A.firstPos < 0 else zz > 0
+                    zz, ee = zz[keep], ee[keep]
+                m = (zz >= lo) & (zz <= hi)
+                if not m.any():
+                    continue
+                axE.plot(zz[m], ee[m], color=col, label=f"Ex {Ex:g}" if A is (arrays or [None])[0] else None)
+                v = m & inE(zz)
+                if not v.any():
+                    continue
+                emax = max(emax, float(np.nanmax(ee[v])))
+                if nL > len(SERIES):
+                    k = int(np.nanargmax(np.where(v, ee, -np.inf)))   # high-e end in view: the curves are apart there
+                    axE.annotate(f"{Ex:g}", (zz[k], ee[k]), fontsize=7, color=TEXT2, xytext=(2, 0), textcoords="offset points")
+        ytop = (emax or 10) * 1.1
+        for deg in self._thetas():
+            e = K.thetacm_line(deg, z)
+            side = np.sign(float(K.light(levels[0], deg)["z0"]))       # a thetaCM goes to one side only
+            ok = np.isfinite(e) & (e > 0) & (z * side > 0)
+            if ok.any():
+                axE.plot(z[ok], e[ok], color=NEUTRAL, lw=0.9, ls="--")
+                vis = np.flatnonzero(ok & (e < 0.97 * ytop) & inE(z))
+                if len(vis):
+                    k = vis[np.argmax(np.abs(z[vis]))]          # where the line leaves the plot
+                    axE.annotate(f"{deg:g}°", (z[k], e[k]), fontsize=8, color=TEXT2, xytext=(3, 0),
+                                 textcoords="offset points", va="bottom", ha="left" if z[k] < 0 else "right")
+        if self.chk_bore.isChecked():
+            axE.plot(z, K.bore_line(z), color="#ec4647", lw=1.0, ls=":", label="bore")
+        axE.set_xlim(*xE)
+        axE.set_ylim(0, ytop)
+        axE.set_xlabel("z [mm]")
+        axE.set_ylabel("e [MeV]")
+        axE.set_title(f"{R.name}  @ {cfg.beam_E_MeVu:g} MeV/u,  B = {cfg.B_T:g} T")
+        if nL <= len(SERIES):
+            axE.legend(loc="best")
+
+        # ---- thetaCM-z
+        shade(axT)
+        th = np.linspace(0.2, 179.8, 900)
+        for i, Ex in enumerate(levels):
+            for A in arrays or [None]:
+                zz = K.z_hit(Ex, th, A.perp if A else 0.0)
+                if A is not None:
+                    zz = np.where((zz < 0) if A.firstPos < 0 else (zz > 0), zz, np.nan)
+                axT.plot(zz, th, color=series_color(i, nL))
+        axT.set_xlim(*xE)
+        axT.set_ylim(0, 180)
+        axT.set_xlabel("z [mm]")
+        axT.set_ylabel("θCM [deg]")
+        axT.set_title("θCM of the first-loop hit")
+
+        # ---- r-z
+        rlo = min(lo, cfg.recoil_pos * 1.1) if cfg.recoil_pos else lo
+        rhi = max(hi, cfg.recoil_pos * 1.1) if cfg.recoil_pos else hi
+        zr = np.linspace(rlo, rhi, 1500)
+        rtop = 0.0
+        for Ex, deg in ([(L[0], L[3]) for L in rows if L[0] <= K.max_Ex()] or [(0.0, TH_RZ)]):
+            col = color_of(Ex)
+            z0 = float(K.light(Ex, deg)["z0"])
+            rl = np.where(np.abs(zr) <= abs(z0), K.rz_light(Ex, deg, zr), np.nan)      # first loop
+            rh = K.rz_heavy(Ex, deg, zr)
+            axR.plot(zr, rl, color=col)
+            axR.plot(zr, rh, color=col, ls="--", lw=1.1)
+            vr = (zr >= xR[0]) & (zr <= xR[1])
+            rtop = max(rtop, np.nanmax(np.r_[rl[vr], rh[vr], 0]))
+        for A in arrays:
+            for (z1, z2) in spans[A.name]:
+                axR.plot([z1, z2], [A.perp, A.perp], color="#222222", lw=3, solid_capstyle="butt")
+        if cfg.recoil_pos:
+            axR.plot([cfg.recoil_pos] * 2, [cfg.recoil_innerR, cfg.recoil_outerR], color="#222222", lw=3, solid_capstyle="butt")
+        if rtop > 0.8 * cfg.bore_mm:
+            axR.axhline(cfg.bore_mm, color="#ec4647", lw=1.0, ls=":")
+        rmax = min(1.08 * max([rtop, 20.0] + [A.perp for A in arrays] + [cfg.recoil_outerR or 0]), 1.05 * cfg.bore_mm)
+        axR.set_xlim(*xR)
+        axR.set_ylim(0, rmax)
+        axR.set_xlabel("z [mm]")
+        axR.set_ylabel("r [mm]")
+        axR.set_title("orbits at each level's θCM (table)\nsolid: light, dashed: heavy", fontsize=9)
+        self.plot.remember_view()
+        self.plot.canvas.draw_idle()
+
+        # ---- levels table: Ex, width, thetaCM for r-z (editable), source, thetaCM covered by each array, then
+        #      the light (b) and heavy (B) particle at the row's thetaCM (as heliosmatics)
+        self.table.blockSignals(True)
+        self.table.clear()
+        self.table.setRowCount(len(rows))
+        n0 = 4 + len(arrays)                         # first heliosmatics column
+        self.table.setColumnCount(n0 + len(self.ORBIT_COLS))
+        self.table.setHorizontalHeaderLabels(["Ex [MeV]", "width [MeV]", "θCM for r–z", "from"]
+                                             + [("θCM on array" + (f" ({A.name})" if len(arrays) > 1 else "")) for A in arrays]
+                                             + [h for h, _ in self.ORBIT_COLS])
+        for c, (_, tip) in enumerate(self.ORBIT_COLS):
+            self.table.horizontalHeaderItem(n0 + c).setToolTip(tip + " (at the row's θCM for r–z)")
+        ro = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled
+        import nucdata
+        S = nucdata.separation_energies(R.heavyA, R.heavyZ)
+        thr = nucdata.particle_threshold(R.heavyA, R.heavyZ)
+        sname = min((k for k in ("Sn", "Sp", "Sa") if k in S), key=lambda k: S[k], default="")
+        for r, (Ex, jp, src, th, width) in enumerate(rows):
+            self.table.setItem(r, 0, QtWidgets.QTableWidgetItem(f"{Ex:.4f}".rstrip("0").rstrip(".") if Ex else "0"))
+            it = QtWidgets.QTableWidgetItem(f"{width:g}")
+            unbound = Ex >= thr
+            if unbound and width == 0:
+                it.setBackground(QtGui.QColor("#fdf0d5"))
+                it.setToolTip(f"unbound: above {sname} = {thr:.3f} MeV. Give its natural width (sigma in config.jsonc).")
+            elif not unbound and width > 0:
+                it.setBackground(QtGui.QColor("#fdf0d5"))
+                it.setToolTip(f"bound (below {sname} = {thr:.3f} MeV): its natural width is 0.")
+            else:
+                it.setToolTip("natural width of the state = sigma in config.jsonc; 0 for a bound state"
+                              + (f" (below {sname} = {thr:.3f} MeV)" if np.isfinite(thr) else ""))
+            self.table.setItem(r, 1, it)
+            it = QtWidgets.QTableWidgetItem(f"{th:g}°")
+            it.setToolTip("thetaCM of this level's orbits on the r-z plot (not written to the config)")
+            self.table.setItem(r, 2, it)
+            it = QtWidgets.QTableWidgetItem(src)
+            it.setFlags(ro)
+            if jp:
+                it.setToolTip(f"Jπ {jp}")
+            self.table.setItem(r, 3, it)
+            for j, A in enumerate(arrays):
+                if Ex > K.max_Ex():
+                    txt = "above the kinematic limit"
+                else:
+                    zs = [v for p in spans[A.name] for v in p]
+                    t1, t2 = K.thetacm_range(Ex, A.perp, min(zs), max(zs), step=0.1)
+                    txt = "—" if not np.isfinite(t1) else f"{t1:.1f}° – {t2:.1f}°"
+                it = QtWidgets.QTableWidgetItem(txt)
+                it.setFlags(ro)
+                self.table.setItem(r, 4 + j, it)
+            for c, txt in enumerate(self._orbit_values(K, Ex, th, arrays)):
+                it = QtWidgets.QTableWidgetItem(txt)
+                it.setFlags(ro)
+                it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(r, n0 + c, it)
+        self.table.resizeColumnsToContents()
+        self.table.blockSignals(False)
+        self._update_status()
+
+
+# ================================================================= Simulate tab
+class CheckerEditor(QtWidgets.QWidget):
+    """simChecker.jsonc editor (next to the config): validated as you type with SimChecker.C's rules."""
+    changed = QtCore.pyqtSignal(object)        # configcheck.SimCheckerConfig or None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.path = None
+        self.cfg = None
+        self.lbl = QtWidgets.QLabel()
+        self.lbl.setWordWrap(True)
+        bar = QtWidgets.QHBoxLayout()
+        for text, fn in [("Save", self.save), ("Reload", self.reload)]:
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        bar.addWidget(self.lbl, 1)
+        self.editor = CodeEditor()
+        self.hl = JsoncHighlighter(self.editor.document())
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        title = QtWidgets.QLabel("<b>Plot settings</b>: simChecker.jsonc — pads, gate, ranges of the Sim Result tab "
+                                 "(and of SimChecker in ROOT)")
+        title.setWordWrap(True)
+        lay.addWidget(title)
+        lay.addLayout(bar)
+        lay.addWidget(self.editor, 1)
+        lay.addWidget(self.status)
+        self.timer = QtCore.QTimer(self, singleShot=True, interval=400)
+        self.timer.timeout.connect(self.validate)
+        self.editor.textChanged.connect(self.timer.start)
+
+    def load(self, path):
+        """path = <config folder>/simChecker.jsonc; when missing, start from working/simChecker.jsonc (unsaved)."""
+        self.path = Path(path).resolve()
+        if self.path.is_file():
+            text, new = self.path.read_text(encoding="utf-8"), False
+        else:
+            tpl = REPO / "working" / "simChecker.jsonc"
+            text, new = (tpl.read_text(encoding="utf-8") if tpl.is_file() else ""), True
+        self.editor.setPlainText(text)
+        self.editor.document().setModified(False)     # a template you did not edit is not "unsaved"
+        self.is_new = new
+        self.lbl.setText(str(self.path) + ("  (new: from working/simChecker.jsonc, not saved)" if new else ""))
+        self.validate()
+
+    def reload(self):
+        if self.path and self.maybe_save():
+            self.load(self.path)
+
+    def save(self):
+        try:
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(self.editor.toPlainText(), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {self.path}:\n{e.strerror}")
+            return False
+        self.editor.document().setModified(False)
+        self.lbl.setText(str(self.path))
+        return True
+
+    def maybe_save(self):
+        if not unsaved(self.editor, self.path):
+            return True
+        r = QtWidgets.QMessageBox.question(
+            self, "SolSim", f"{self.path.name} has unsaved changes. Save them?",
+            QtWidgets.QMessageBox.StandardButton.Save | QtWidgets.QMessageBox.StandardButton.Discard
+            | QtWidgets.QMessageBox.StandardButton.Cancel)
+        if r == QtWidgets.QMessageBox.StandardButton.Save:
+            return self.save()
+        return r == QtWidgets.QMessageBox.StandardButton.Discard
+
+    def validate(self):
+        text = self.editor.toPlainText()
+        try:
+            self.cfg = configcheck.load_simchecker_text(text, self.path.name if self.path else "simChecker.jsonc")
+        except jsonc.Error as e:
+            self.cfg = None
+            line = e.line
+            if not line:
+                keys = parse_path(e.msg.split(": ", 1)[0])
+                pos = locate(text, keys) if keys else None
+                line = text.count("\n", 0, pos) + 1 if pos is not None else 0
+            self.editor.mark_line(line)
+            self.status.setText(f'<b style="color:#ec4647">✖ error</b>{f" (line {line})" if line else ""}: {_html(e.msg)}')
+            self.changed.emit(None)
+            return
+        self.editor.mark_line(None)
+        c = self.cfg
+        self.status.setText(f'<b style="color:#008a17">✔ valid</b> — {len(c.canvas)} × {len(c.canvas[0])} pads, '
+                            f'gate "{_html(c.gate)}"')
+        self.changed.emit(c)
+
+
+class MatchDialog(QtWidgets.QDialog):
+    """config.jsonc levels <-> DWBA channels, shown when something needs a decision before a run
+    (greatPlan.md S6b). Per row: an Ex mismatch, several channels for one level, an ELab that is not the
+    beam energy. Buttons: Update config.jsonc (add the DWBA states it lacks) / Run as is / Add missing
+    channels in DWBA tab / Cancel. Afterwards: self.action, self.choices."""
+    COLS = ["reaction", "config Ex", "DWBA channel", "status", "decision", "ELab"]
+
+    def __init__(self, m, cfg, source, stale="", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Simulate: config.jsonc levels and DWBA channels")
+        self.m, self.cfg = m, cfg
+        self.action = "cancel"
+        self.choices = {i: dwbainput.default_choice(r) for i, r in enumerate(m.rows)}
+        head = QtWidgets.QLabel()
+        head.setWordWrap(True)
+        txt = (f"<b>config.jsonc decides what is simulated</b>; the DWBA ({_html(source)}) gives the θCM distribution "
+               "and the cross-section of each level it has a channel for (same reaction, |ΔEx| ≤ 1 keV).")
+        if stale:
+            txt += f'<br><span style="color:#b5520f">{_html(stale)}</span>'
+        rules = dwbainput.yield_rule(m, cfg)
+        if rules:
+            txt += "<br><b>Yield rule</b>: " + "<br>".join(_html(r) for r in rules)
+        head.setText(txt)
+        self.table = QtWidgets.QTableWidget(len(m.rows), len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().setVisible(False)
+        ro = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled
+        for i, r in enumerate(m.rows):
+            ex = f"{r.Ex:.3f}" if (r.Ex is not None and r.k is not None) else ""
+            ch = "\n".join(c.label() + (f"  ({c.xsec:.4g} mb)" if c.xsec is not None else "") for c in r.chans)
+            st = dwbainput.kind_text(r.kind) + (f" ({r.note})" if r.note and r.kind in ("near", "extra", "disabled", "unused") else "")
+            for c, t in enumerate([r.reaction, ex, ch, st]):
+                it = QtWidgets.QTableWidgetItem(t)
+                it.setFlags(ro)
+                if c == 3 and (r.kind in dwbainput.FLAGS or r.elab_bad):
+                    it.setBackground(QtGui.QColor("#fde2e2" if r.kind in ("dup", "nochannel") else "#fdf0d5"))
+                self.table.setItem(i, c, it)
+            if r.kind == "near":
+                cb = QtWidgets.QComboBox()
+                cb.addItem("different states", "different")
+                cb.addItem(f"same state, Ex = {r.Ex:.3f} (config): edit the DWBA channel", "config")
+                cb.addItem(f"same state, Ex = {r.ch.Ex:.3f} (DWBA): edit config.jsonc", "dwba")
+                cb.currentIndexChanged.connect(lambda _, i=i, cb=cb: self._set(i, "ex", cb.currentData()))
+                self.table.setCellWidget(i, 4, cb)
+            elif r.kind == "dup":
+                cb = QtWidgets.QComboBox()
+                cb.addItem("pick the channel to keep…", None)
+                for n, c in enumerate(r.chans):
+                    cb.addItem(f"keep {c.label()}", n)
+                cb.currentIndexChanged.connect(lambda _, i=i, cb=cb: self._set(i, "keep", cb.currentData()))
+                self.table.setCellWidget(i, 4, cb)
+            if r.elab_bad:
+                cb = QtWidgets.QComboBox()
+                e = r.ch.elab_u
+                cb.addItem(f"{e:g} MeV/u ≠ beam {cfg.beam_E_MeVu:g}: run anyway", "anyway")
+                cb.addItem(f"set the channel's ELab to {cfg.beam_E_MeVu:g}MeV/u", "fix")
+                cb.currentIndexChanged.connect(lambda _, i=i, cb=cb: self._set(i, "elab", cb.currentData()))
+                self.table.setCellWidget(i, 5, cb)
+        self.table.resizeColumnsToContents()
+        self.table.resizeRowsToContents()
+        self.why = QtWidgets.QLabel()
+        self.why.setWordWrap(True)
+        self.btn_update = QtWidgets.QPushButton("Update config.jsonc && run")
+        self.btn_update.setToolTip("add the DWBA states config.jsonc lacks (and reactions only in DWBA) as levels\n"
+                                   "[Ex, 1, 1, 0] // Jπ (DWBA); nothing is removed; levels without a channel stay isotropic")
+        self.btn_asis = QtWidgets.QPushButton("Run as is")
+        self.btn_asis.setToolTip("matched levels use DWBA, the others are isotropic; DWBA-only states are not simulated")
+        self.btn_add = QtWidgets.QPushButton("Add missing channels in DWBA tab")
+        self.btn_add.setToolTip("new DWBA channels for the config levels without one; fill in gs-spin, orbital, spin-π")
+        b_cancel = QtWidgets.QPushButton("Cancel")
+        self.btn_update.clicked.connect(lambda: self._done("update"))
+        self.btn_asis.clicked.connect(lambda: self._done("asis"))
+        self.btn_add.clicked.connect(lambda: self._done("add"))
+        b_cancel.clicked.connect(self.reject)
+        self.btn_add.setEnabled(any(r.kind in ("iso", "nochannel") for r in m.rows))
+        has_new = any(r.kind in ("extra", "near", "new") for r in m.rows)
+        self.btn_update.setEnabled(has_new)
+        bar = QtWidgets.QHBoxLayout()
+        for b in (self.btn_update, self.btn_asis, self.btn_add):
+            bar.addWidget(b)
+        bar.addStretch(1)
+        bar.addWidget(b_cancel)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(head)
+        lay.addWidget(self.table, 1)
+        lay.addWidget(self.why)
+        lay.addLayout(bar)
+        self.resize(1050, 520)
+        self._check()
+
+    def _set(self, i, key, value):
+        self.choices.setdefault(i, {})[key] = value
+        self._check()
+
+    def _check(self):
+        why = []
+        if dwbainput.undecided(self.m, self.choices):
+            why.append("a level has several DWBA channels: pick the one to keep")
+        if dwbainput.no_channel(self.m, self.choices):
+            why.append("a reaction has no DWBA channel while others have, so its yield relative to theirs is unknown: "
+                       "add its channels (button below), disable it, or untick DWBA")
+        ok = not why
+        has_new = any(r.kind in ("extra", "near", "new") for r in self.m.rows)
+        self.btn_asis.setEnabled(ok)
+        self.btn_update.setEnabled(ok and has_new)
+        self.why.setText("" if ok else '<span style="color:#ec4647">' + _html("; ".join(why)) + "</span>")
+
+    def _done(self, action):
+        self.action = action
+        self.accept()
+
+
+class SimulateTab(QtWidgets.QWidget):
+    finished_ok = QtCore.pyqtSignal(object)    # output path
+
+    def __init__(self, setup, dwba_tab, parent=None):
+        super().__init__(parent)
+        self.setup = setup
+        self.dwba_tab = dwba_tab
+        self.lbl_cfg = QtWidgets.QLabel()
+        self.sp_ev = QtWidgets.QSpinBox(minimum=1, maximum=2000000000, value=100000, singleStep=10000)
+        self.sp_ev.setGroupSeparatorShown(True)
+        self.sp_seed = QtWidgets.QSpinBox(minimum=0, maximum=2147483647, value=0)
+        self.sp_seed.setToolTip("0 = a new seed every run")
+        for sp in (self.sp_ev, self.sp_seed):
+            sp.setMinimumWidth(160)
+        self.ed_out = QtWidgets.QLineEdit("transfer.root")
+        self.chk_dwba = QtWidgets.QCheckBox("DWBA")
+        self.chk_dwba.setToolTip("off: isotropic thetaCM; \"weight\" numbers set the reaction ratios, the level\n"
+                                 "xsec x SF the level ratios. On: the levels of config.jsonc with a DWBA channel take\n"
+                                 "its thetaCM distribution and cross-section; the reaction ratios follow the cross-sections")
+        self.ed_dwba = QtWidgets.QLineEdit("DWBA.root")
+        self.ed_dwba.setToolTip("relative to the config's folder.\n"
+                                ".root: from `Solaris dwba` (ExtractXSec) or ExtractXSecFromText.\n"
+                                ".txt: a cross-section table, converted with ExtractXSecFromText before the run:\n"
+                                "   # reaction: 32Si(d,p)33Si\n   angle  Ex=0.000  Ex=1.010 ...\n"
+                                "   0      12.3      4.56 ...        (dsigma/dOmega [mb/sr], one row per angle)\n"
+                                "One reaction per .txt file.")
+        b_dwba = QtWidgets.QPushButton("…")
+        b_dwba.setMaximumWidth(30)
+        b_dwba.clicked.connect(self._browse_dwba)
+        self.chk_cal = QtWidgets.QCheckBox("Run DWBA first")
+        self.chk_cal.setToolTip("before the simulation, run `Solaris dwba` on the DWBA tab's input (its angles;\n"
+                                "extract: xsec) and use the .root it makes. A hand-edited .in: ptolemy runs on it.\n"
+                                "Skipped when the .root is newer than the DWBA input and the .in (or the edited .in).")
+        self.chk_cal.toggled.connect(self._cal_toggled)
+        self.lbl_dwba = QtWidgets.QLabel()
+        self.lbl_dwba.setWordWrap(True)
+        self.lbl_dwba.setVisible(False)
+        self.btn_run = QtWidgets.QPushButton("Run simulation")
+        self.btn_run.clicked.connect(self.run)
+        self.btn_stop = QtWidgets.QPushButton("Stop", enabled=False)
+        self.prog = QtWidgets.QProgressBar()
+        self.proc = ProcessLog()
+        self.proc.line.connect(self._line)
+        self.proc.done.connect(self._done)
+        self.btn_stop.clicked.connect(self.proc.stop)
+        self.mode = None
+        self.out_path = None
+        self._use = False
+
+        form = QtWidgets.QFormLayout()
+        form.addRow("config", self.lbl_cfg)
+        form.addRow("events", self.sp_ev)
+        form.addRow("seed", self.sp_seed)
+        form.addRow("output", self.ed_out)
+        drow = QtWidgets.QHBoxLayout()
+        drow.addWidget(self.chk_dwba)
+        drow.addWidget(self.ed_dwba, 1)
+        drow.addWidget(b_dwba)
+        drow.addWidget(self.chk_cal)
+        form.addRow("θCM weights", drow)
+        form.addRow("", self.lbl_dwba)
+        btns = QtWidgets.QHBoxLayout()
+        btns.addWidget(self.btn_run)
+        btns.addWidget(self.btn_stop)
+        btns.addWidget(self.prog, 1)
+        left = QtWidgets.QWidget()
+        ll = QtWidgets.QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addLayout(form)
+        ll.addLayout(btns)
+        ll.addWidget(self.proc, 1)
+
+        self.checker = CheckerEditor()
+        split = QtWidgets.QSplitter()
+        split.addWidget(left)
+        split.addWidget(self.checker)
+        split.setStretchFactor(0, 1)          # run controls 1/3, plot settings 2/3
+        split.setStretchFactor(1, 2)
+        split.setSizes([450, 900])
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(split)
+
+    def set_config(self, cfg, raw):
+        self.lbl_cfg.setText(str(self.setup.path))
+        if raw and isinstance(raw.get("simulation"), dict):
+            s = raw["simulation"]
+            for key, sp in (("events", self.sp_ev), ("seed", self.sp_seed)):
+                v = s.get(key)
+                if isinstance(v, int) and v != sp.property("fromConfig"):   # keep what you typed until the config changes
+                    sp.setProperty("fromConfig", v)
+                    sp.setValue(v)
+
+    def set_path(self, cfg_path):
+        self.lbl_cfg.setText(str(cfg_path))
+        self.checker.load(Path(cfg_path).parent / "simChecker.jsonc")
+
+    def use_dwba(self, path):
+        try:
+            rel = os.path.relpath(path, self.setup.path.parent)
+        except ValueError:
+            rel = str(path)
+        self.ed_dwba.setText(rel)
+        self.chk_dwba.setChecked(True)
+
+    def _browse_dwba(self):
+        f, _ = QtWidgets.QFileDialog.getOpenFileName(self, "θCM distributions", str(self.setup.path.parent),
+                                                     "DWBA (*.root *.txt);;All (*)")
+        if f:
+            self.use_dwba(f)
+
+    def _busy(self, mode):
+        self.mode = mode
+        self.btn_run.setEnabled(mode is None)
+        self.btn_stop.setEnabled(mode is not None)
+
+    def _cal_toggled(self, on):
+        if on:
+            self.chk_dwba.setChecked(True)
+            d = self.dwba_tab
+            if d.path is not None:
+                self.use_dwba(d._root())
+        self.ed_dwba.setEnabled(not on)
+
+    def _dwba_state(self, html):
+        """A note under the θCM row ("" hides it): e.g. why the DWBA option does not apply."""
+        self.lbl_dwba.setText(html)
+        self.lbl_dwba.setVisible(bool(html))
+
+    def dwba_channels(self):
+        """(channels, source label, stale note) of the θCM source, or raises ValueError with a message."""
+        import nucdata
+        mt = nucdata.MassTable()
+        d = self.dwba_tab
+        if self.chk_cal.isChecked():
+            if d.path is None:
+                raise ValueError("Run DWBA first: no DWBA input in the DWBA tab")
+            if d.in_edited():
+                return (dwbainput.channels_from_in(d.in_editor.toPlainText(), mt),
+                        d.path.name + ".in (hand-edited, DWBA tab)", "")
+            return dwbainput.channels_from_text(d.editor.toPlainText(), mt), d.path.name + " (DWBA tab, calculated first)", ""
+        f = Path(self.ed_dwba.text().strip() or "DWBA.root")
+        f = f if f.is_absolute() else self.setup.path.parent / f
+        if not f.is_file():
+            raise ValueError(f"θCM weights: {f} not found (tick \"Run DWBA first\" to make it)")
+        if f.suffix.lower() == ".txt":
+            return dwbainput.channels_from_table(f), f.name, ""
+        chans = dwbainput.channels_from_root(f, mt)
+        stale = ""
+        src = f.with_suffix("") if f.suffix == ".root" else None
+        if src is not None and src.is_file():
+            if not dwbainput.same_channels(chans, dwbainput.channels_from_text(src.read_text(errors="replace"), mt)):
+                stale = (f"{f.name} is older than its input {src.name}: their channels differ. "
+                         'Tick "Run DWBA first" to calculate it again.')
+        return chans, f.name, stale
+
+    def run(self):
+        if self.proc.running():
+            return
+        if not self.setup.maybe_save():
+            return
+        if self.setup.cfg is None or self.setup.raw is None:
+            QtWidgets.QMessageBox.warning(self, "Simulate", "The config has errors; fix them in the Setup tab first.")
+            return
+        self._dwba_state("")
+        self.proc.log.clear()
+        use_dwba = self.chk_dwba.isChecked()
+        if use_dwba:
+            d = self.dwba_tab
+            if self.chk_cal.isChecked() and d.in_edited():
+                # the hand-edited .in is what runs: the DWBA input and its channel table do not matter
+                if not d.maybe_save_in(" (the simulation runs ptolemy on it)"):
+                    return
+                errs, _ = dwbainput.check_in(d.in_editor.toPlainText())
+                if errs:
+                    QtWidgets.QMessageBox.warning(self, "Simulate", f"{d.path.name}.in (hand-edited) cannot run:\n\n"
+                                                  + "\n".join(errs))
+                    return
+            elif self.chk_cal.isChecked():
+                if d.channels.n_bad:
+                    QtWidgets.QMessageBox.warning(self, "Simulate", "DWBA tab: some channels have problems (red cells). "
+                                                  "Fix them, or untick \"Run DWBA first\".")
+                    return
+                if d.channels.unwritten():
+                    QtWidgets.QMessageBox.warning(self, "Simulate", "DWBA tab: the channel table has changes not written "
+                                                  "to the DWBA file (Write to DWBA file).")
+                    return
+                if d.sp_min.value() >= d.sp_max.value():
+                    QtWidgets.QMessageBox.warning(self, "Simulate", "DWBA tab: angle min must be below max")
+                    return
+            try:
+                chans, source, stale = self.dwba_channels()
+            except (ValueError, OSError, KeyError) as e:
+                QtWidgets.QMessageBox.warning(self, "Simulate", str(e))
+                return
+            m = dwbainput.match(self.setup.cfg, chans)
+            if not m.usable:
+                self._dwba_state('<span style="color:#ec4647">DWBA not applied: ' + _html(source) +
+                                 " has no transfer channel for any enabled reaction. The run uses isotropic θCM and the "
+                                 '"weight" numbers.</span>')
+                use_dwba = False
+            elif m.needs_decision() or stale:
+                dlg = MatchDialog(m, self.setup.cfg, source, stale, self)
+                if not dlg.exec() or dlg.action == "cancel":
+                    return
+                if dlg.action == "add":
+                    self.dwba_tab.channels.add_rows(dwbainput.missing_channels(m, self.setup.cfg, None))
+                    self.request_tab.emit(self.dwba_tab)
+                    return
+                if not self._apply(m, dlg.choices, dlg.action == "update"):
+                    return
+        self._go(use_dwba)
+
+    request_tab = QtCore.pyqtSignal(object)        # show this tab (MainWindow)
+
+    def _apply(self, m, choices, update):
+        """The dialog's decisions as edits of config.jsonc and the DWBA input (both saved, undoable)."""
+        cfg = self.setup.cfg
+        ed = self.setup.editor
+        try:
+            text, rep = dwbainput.apply_config(ed.toPlainText(), str(self.setup.path), m, cfg, choices, update)
+        except jsonc.Error as e:
+            QtWidgets.QMessageBox.warning(self, "Simulate", f"config.jsonc: {e}")
+            return False
+        if text != ed.toPlainText():
+            ed.set_text_undoable(text)
+            if not self.setup.save():
+                return False
+            self.setup.validate()
+            self.proc.append(f"config.jsonc: {rep['ex']} Ex changed, {rep['levels']} level(s) and "
+                             f"{len(rep['reactions'])} reaction(s) added (saved; Ctrl+Z in Setup, then Save, undoes)\n")
+        if dwbainput.dwba_edits_needed(m, choices):
+            d = self.dwba_tab
+            if self.chk_cal.isChecked() and d.in_edited():
+                QtWidgets.QMessageBox.warning(self, "Simulate", f"These decisions change DWBA channels, but they come from "
+                                              f"the hand-edited {d.path.name}.in, which SolSim does not edit. Change the "
+                                              ".in in the DWBA tab yourself, or pick \"different state\" / keep the ELab.")
+                return False
+            if d.path is None:
+                QtWidgets.QMessageBox.warning(self, "Simulate", "These decisions change the DWBA input, but the DWBA tab "
+                                              "has none open.")
+                return False
+            if not self.chk_cal.isChecked():
+                # the channels came from a .root: its input must be the DWBA tab's file to edit it
+                f = Path(self.ed_dwba.text().strip())
+                f = f if f.is_absolute() else self.setup.path.parent / f
+                if f.resolve() != d._root().resolve():
+                    QtWidgets.QMessageBox.warning(self, "Simulate", f"These decisions change the DWBA input of {f.name}, "
+                                                  f"which is not the DWBA tab's file ({d.path.name}). Open it there first.")
+                    return False
+            new = dwbainput.apply_dwba(d.editor.toPlainText(), m, cfg, choices)
+            if new != d.editor.toPlainText():
+                d.editor.set_text_undoable(new)
+                if not d.save():
+                    return False
+                d.channels.follow(new)
+            if not self.chk_cal.isChecked():
+                self.chk_cal.setChecked(True)
+                self.proc.append("The DWBA input changed: \"Run DWBA first\" ticked, so it is calculated again.\n")
+        return True
+
+    def _go(self, use_dwba):
+        """Start the run: the DWBA calculation first when ticked, then the simulation."""
+        self._use = use_dwba
+        if use_dwba and self.chk_cal.isChecked():
+            d = self.dwba_tab
+            if not d.save_if_needed():
+                return
+            edited = d.in_edited()
+            fresh = self.dwba_fresh()
+            if fresh:
+                self.use_dwba(d._root())
+                self.proc.append(f"{fresh}: not calculated again. θCM weights: {self.ed_dwba.text()}\n")
+                self._sim()
+                return
+            self._busy("dwba")
+            self.prog.setRange(0, 0)                  # busy; ptolemy gives no progress
+            if edited:
+                self.proc.append(f"{d.path.name}.in is hand-edited: ptolemy runs on it (no InFileCreator)\n")
+                self.proc.start(solaris_cmd("dwba", d._output(".in"), "--extract", "xsec"), d.path.parent)
+            else:
+                self.proc.start(solaris_cmd("dwba", d.path, "--angles", d.sp_min.value(), d.sp_max.value(), d.sp_step.value(),
+                                            "--extract", "xsec"), d.path.parent)
+            return
+        self._sim()
+
+    def dwba_fresh(self):
+        """Why the DWBA tab's .root needs no new calculation ("" when it does): it is newer than its
+        sources. Sources: the hand-edited .in; else the DWBA input and the .in, whose angles must also be
+        the DWBA tab's."""
+        d = self.dwba_tab
+        root, inf = d._root(), d._output(".in")
+        if not root.is_file():
+            return ""
+        t = root.stat().st_mtime
+        if d.in_edited():
+            srcs = [inf]
+        else:
+            srcs = [d.path, inf]
+            ang = dwbainput.in_angles(inf.read_text(errors="replace")) if inf.is_file() else None
+            want = (d.sp_min.value(), d.sp_max.value(), d.sp_step.value())
+            if ang is None or any(abs(a - b) > 1e-6 for a, b in zip(ang, want)):
+                return ""
+        if not all(s.is_file() and s.stat().st_mtime < t for s in srcs):
+            return ""
+        return f"{root.name} is newer than " + " and ".join(s.name for s in srcs)
+
+    def _sim(self):
+        cfgp = self.setup.path
+        out = Path(self.ed_out.text().strip() or "transfer.root")
+        self.out_path = out if out.is_absolute() else cfgp.parent / out
+        args = ["sim", cfgp, "--no-plot", "--out", self.out_path, "--events", self.sp_ev.value(), "--seed", self.sp_seed.value()]
+        if self._use:
+            args += ["--dwba", self.ed_dwba.text().strip() or "DWBA.root"]
+        self._busy("sim")
+        self.prog.setRange(0, 100)
+        self.prog.setValue(0)
+        self.proc.start(solaris_cmd(*args), cfgp.parent)
+
+    def _line(self, ln):
+        m = re.search(r"\[\s*(\d+)%\]", ln)
+        if m and self.mode == "sim":
+            self.prog.setValue(int(m.group(1)))
+
+    def _done(self, code):
+        mode = self.mode
+        self._busy(None)
+        self.prog.setRange(0, 100)
+        if mode == "dwba":
+            self.prog.setValue(100 if code == 0 else 0)
+            root = self.dwba_tab._root()
+            self.dwba_tab._done(code)            # refresh its plot and buttons
+            if code == 0 and root.is_file():
+                self.use_dwba(root)
+                self.proc.append(f"θCM weights: {self.ed_dwba.text()}; now the simulation\n")
+                self._sim()
+            else:
+                self.proc.append("The DWBA calculation failed; the simulation does not run.\n")
+        elif code == 0 and self.out_path and self.out_path.is_file():
+            self.prog.setValue(100)
+            self.finished_ok.emit(self.out_path)
+
+
+# ================================================================= DWBA tab
+def read_xsec_txt(path):
+    """DWBA.Xsec.txt -> (reaction labels, column names, angles, [sigma columns])."""
+    labels, header, rows = [], None, []
+    for ln in Path(path).read_text(errors="replace").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            labels.append(s[1:].strip())
+        elif header is None:
+            header = s.split()
+        else:
+            try:
+                rows.append([float(x) for x in s.split()])
+            except ValueError:
+                pass
+    a = np.array(rows) if rows else np.zeros((0, 1))
+    return labels, header or [], a[:, 0] if len(a) else np.array([]), [a[:, k] for k in range(1, a.shape[1])] if len(a) else []
+
+
+# DWBA channel lines, their checks and matching with config.jsonc: dwbainput.py
+from dwbainput import (CH_COLS, POT_CODES, _POT_GUESS, potential_refs, is_channel_line, parse_channel,  # noqa: E402,F401
+                       format_channel, channels_of, write_channels, check_channel, spin_mismatch)
+import dwbainput  # noqa: E402
+
+
+class IaeaChannelsDialog(QtWidgets.QDialog):
+    """Pick IAEA levels of a reaction's heavy recoil and make DWBA channels of them. Each level shows
+    the spin-pi and orbital the channel would get (orbital: a shell-model guess); levels that already
+    have a channel of that reaction are shown but cannot be picked. .chosen: the channel dicts to add."""
+
+    COLS = ["", "Ex [MeV]", "IAEA Jπ", "spin-π", "orbital", "note"]
+
+    def __init__(self, table, reactions, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Add IAEA levels as DWBA channels")
+        self.resize(720, 520)
+        self.ct = table
+        self.chosen = []
+        self.cands = []                  # (channel dict, pickable)
+        self._worker = None
+        self.cmb_rx = QtWidgets.QComboBox(editable=True)
+        self.cmb_rx.addItems(reactions)
+        self.cmb_rx.setMinimumWidth(170)
+        self.cmb_rx.setToolTip("levels of the heavy recoil (the last nucleus) of this reaction")
+        self.cmb_flt = QtWidgets.QComboBox()
+        self.cmb_flt.addItems(["all", "known", "+", "-", "+all", "-all"])
+        self.cmb_flt.setToolTip("all: every level; known: firm Jπ; + / -: firm parity; +all / -all: firm or tentative parity")
+        self.sp_max = QtWidgets.QDoubleSpinBox(minimum=0, maximum=50, value=5, decimals=2, singleStep=0.5, suffix=" MeV")
+        self.btn_load = QtWidgets.QPushButton("Load")
+        self.btn_load.setToolTip("IAEA LiveChart levels, from the cache (iaea/ next to the config) when there")
+        self.btn_load.clicked.connect(self.load)
+        top = QtWidgets.QHBoxLayout()
+        for w in [QtWidgets.QLabel("reaction"), self.cmb_rx, QtWidgets.QLabel("filter"), self.cmb_flt,
+                  QtWidgets.QLabel("Ex ≤"), self.sp_max, self.btn_load]:
+            top.addWidget(w)
+        top.addStretch(1)
+        self.info = QtWidgets.QLabel(wordWrap=True)
+        self.table = QtWidgets.QTableWidget(0, len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.itemChanged.connect(lambda _: self._count())
+        note = QtWidgets.QLabel('<span style="color:#666666">The orbital is a guess (lowest l that the spins and '
+                                'parities allow, node from the shell filling); check it, and fill the cells that '
+                                'stay red, in the channel table. gs-spin, ELab and potentials come from a channel '
+                                'of the same reaction, else from config.jsonc.</span>', wordWrap=True)
+        b_all = QtWidgets.QPushButton("Check all")
+        b_all.clicked.connect(lambda: self._check_all(True))
+        b_none = QtWidgets.QPushButton("Check none")
+        b_none.clicked.connect(lambda: self._check_all(False))
+        self.btn_add = QtWidgets.QPushButton("Add checked", enabled=False)
+        self.btn_add.setDefault(True)
+        self.btn_add.clicked.connect(self._accept)
+        b_cancel = QtWidgets.QPushButton("Cancel")
+        b_cancel.clicked.connect(self.reject)
+        bot = QtWidgets.QHBoxLayout()
+        for w in [b_all, b_none]:
+            bot.addWidget(w)
+        bot.addStretch(1)
+        bot.addWidget(self.btn_add)
+        bot.addWidget(b_cancel)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addLayout(top)
+        lay.addWidget(self.info)
+        lay.addWidget(self.table, 1)
+        lay.addWidget(note)
+        lay.addLayout(bot)
+        if reactions:
+            QtCore.QTimer.singleShot(0, self.load)
+
+    def load(self):
+        import nucdata
+        rx = self.cmb_rx.currentText().strip()
+        m = dwbainput._RX.fullmatch(rx)
+        mt = self.ct._mt()
+        az = [mt.lookup(x) for x in m.groups()] if m else []
+        if not m or any(a is None for a in az):
+            self.info.setText('<span style="color:#ec4647">a reaction like 32Si(d,p)33Si</span>')
+            return
+        (At, Zt), _, _, (A, Z) = az
+        flt, mx = self.cmb_flt.currentText(), self.sp_max.value()
+        setup = getattr(self.ct.tab, "setup", None)
+        cache = nucdata.cache_dir(str(setup.path) if setup and setup.path else None)
+        self.btn_load.setEnabled(False)
+        self.info.setText(f"loading the levels of {mt.name(A, Z)} …")
+
+        def job():
+            info = {}
+            lv = nucdata.iaea_levels(A, Z, mt, cache=cache, info=info)
+            try:                                       # target gs Jpi: for gs-spin and the parity of the guess
+                tl = nucdata.iaea_levels(At, Zt, mt, cache=cache)
+                gs = min(tl, key=lambda L: L.Ex).jp if tl else ""
+            except nucdata.IAEAError:
+                gs = ""
+            thr = nucdata.particle_threshold(A, Z, mt)
+            return rx, nucdata.filter_levels(lv, flt, mx), gs, thr, info
+
+        self._worker = Worker(job, self)
+        self._worker.finished_with.connect(self._loaded)
+        self._worker.start()
+
+    def _loaded(self, res, err):
+        self.btn_load.setEnabled(True)
+        if err is not None:
+            self.info.setText(f'<span style="color:#ec4647">{err}</span>')
+            return
+        rx, levels, gs, thr, info = res
+        mt = self.ct._mt()
+        template = self.ct.template(rx)
+        chans = dwbainput.channels_from_levels(rx, levels, template, mt, gs)
+        have = [float(c["Ex [MeV]"]) for c in self.ct.rows if c["reaction"] == rx and _num(c["Ex [MeV]"]) is not None]
+        self.cands = []
+        t = self.table
+        t.blockSignals(True)
+        t.setRowCount(len(levels))
+        for r, (L, ch) in enumerate(zip(levels, chans)):
+            dup = any(abs(L.Ex - e) <= dwbainput.TOL for e in have)
+            self.cands.append((ch, not dup))
+            notes = ch["comment"].replace("IAEA", "").strip(", ")
+            notes = ", ".join(x for x in [("already a channel" if dup else ""), ("unbound" if L.Ex >= thr else ""), notes] if x)
+            vals = ["", f"{L.Ex:.3f}", L.jp or "—", ch["spin-π (Ex)"], ch["orbital"], notes]
+            for c, v in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(v)
+                if c == 0:
+                    it.setFlags(Qt.ItemFlag.ItemIsUserCheckable | (Qt.ItemFlag.ItemIsEnabled if not dup else Qt.ItemFlag.NoItemFlags))
+                    it.setCheckState(Qt.CheckState.Checked if not dup else Qt.CheckState.Unchecked)
+                if dup:
+                    it.setForeground(QtGui.QColor(NEUTRAL))
+                elif c in (3, 4) and not v:
+                    it.setBackground(QtGui.QColor("#fde2e2"))
+                t.setItem(r, c, it)
+        t.resizeColumnsToContents()
+        t.blockSignals(False)
+        where = "fetched from IAEA, cached in" if info.get("fetched") else "from the cache"
+        if gs:
+            gs_txt = f"target gs {gs}"
+        elif any(c["orbital"] for c in chans):
+            gs_txt = "target gs Jπ not available: 0+ taken (even-even)"
+        else:
+            gs_txt = "target gs Jπ unknown: orbitals not guessed"
+        self.info.setText(f"{mt.name(*mt.lookup(rx.split(')')[-1]))}: {len(levels)} level(s) pass the filter "
+                          f"({where} {info.get('path')}); {gs_txt}; particle threshold {thr:.3f} MeV")
+        self._count()
+
+    def _check_all(self, on):
+        for r in range(self.table.rowCount()):
+            it = self.table.item(r, 0)
+            if it.flags() & Qt.ItemFlag.ItemIsEnabled:
+                it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+
+    def _picked(self):
+        return [self.cands[r][0] for r in range(self.table.rowCount())
+                if self.cands[r][1] and self.table.item(r, 0).checkState() == Qt.CheckState.Checked]
+
+    def _count(self):
+        n = len(self._picked())
+        self.btn_add.setEnabled(n > 0)
+        self.btn_add.setText(f"Add {n} channel(s)" if n else "Add checked")
+
+    def _accept(self):
+        self.chosen = self._picked()
+        self.accept()
+
+
+def _num(s):
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+class ChannelTable(QtWidgets.QWidget):
+    """The channels of the DWBA input as a table; "Write to DWBA file" puts them into the editor and saves."""
+    written = QtCore.pyqtSignal()
+
+    def __init__(self, dwba_tab, parent=None):
+        super().__init__(parent)
+        self.tab = dwba_tab
+        self.refs = potential_refs()
+        self.mt = None
+        self.rows = []                 # list of channel dicts
+        self.synced = []               # the channels of the editor text the table last followed
+        self.n_bad = 0
+        bar = QtWidgets.QHBoxLayout()
+        b_add = QtWidgets.QPushButton("Add Channel")
+        b_add.setToolTip("a new row: a copy of the selected (or last) channel, or one made from the config's first\n"
+                         "enabled reaction and beam energy")
+        b_add.clicked.connect(self.add)
+        b_iaea = QtWidgets.QPushButton("Add IAEA levels…")
+        b_iaea.setToolTip("channels for IAEA levels of a reaction's heavy recoil: pick the levels; spin-π from IAEA,\n"
+                          "the orbital guessed from the spins and parities, the rest from a channel of that reaction")
+        b_iaea.clicked.connect(self.add_iaea)
+        b_del = QtWidgets.QPushButton("Remove")
+        b_del.clicked.connect(self.remove)
+        b_reset = QtWidgets.QPushButton("Reset to file")
+        b_reset.setToolTip("the channels of the DWBA text again (drops edits not written)")
+        b_reset.clicked.connect(self.reset)
+        self.btn_write = QtWidgets.QPushButton("Write to DWBA file")
+        self.btn_write.setToolTip("replace the channel lines of the DWBA input by these rows (comments and the header\n"
+                                  "stay) and save it; Ctrl+Z in the editor (then Save) takes it back")
+        self.btn_write.clicked.connect(self.write)
+        self.status = QtWidgets.QLabel()
+        for w in [b_add, b_iaea, b_del, b_reset, self.btn_write]:
+            bar.addWidget(w)
+        bar.addWidget(self.status, 1)
+        self.table = QtWidgets.QTableWidget(0, len(CH_COLS))
+        self.table.setHorizontalHeaderLabels(CH_COLS)
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.itemChanged.connect(self._edited)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(bar)
+        lay.addWidget(self.table, 1)
+
+    # ---- model <-> table
+    def _pot_combo(self, r, key):
+        cb = QtWidgets.QComboBox()
+        cb.addItem("", "")
+        for c, ref in self.refs.items():
+            short = re.split(r"\s+\(?\d{4}", ref)[0].strip()          # authors, without year and ranges
+            cb.addItem(f"{c}  {short}"[:30], c)
+            cb.setItemData(cb.count() - 1, ref, Qt.ItemDataRole.ToolTipRole)
+        i = cb.findData(self.rows[r][key])
+        cb.setCurrentIndex(max(i, 0))
+        cb.currentIndexChanged.connect(lambda _, cb=cb, r=r, key=key: self._set(r, key, cb.currentData()))
+        return cb
+
+    def fill(self):
+        if self.mt is None:
+            import nucdata
+            self.mt = nucdata.MassTable()
+        t = self.table
+        t.blockSignals(True)
+        t.clearContents()
+        t.setRowCount(len(self.rows))
+        n_bad = 0
+        for r, ch in enumerate(self.rows):
+            bad = check_channel(ch, self.mt)
+            n_bad += bool(bad)
+            for c, key in enumerate(CH_COLS):
+                if key in ("in potential", "out potential"):
+                    t.setCellWidget(r, c, self._pot_combo(r, key))
+                    it = QtWidgets.QTableWidgetItem("")
+                else:
+                    it = QtWidgets.QTableWidgetItem(ch[key])
+                if key in bad:
+                    it.setBackground(QtGui.QColor("#fde2e2"))
+                    it.setToolTip(bad[key])
+                t.setItem(r, c, it)
+        t.resizeColumnsToContents()
+        for key in ("in potential", "out potential"):
+            t.setColumnWidth(CH_COLS.index(key), 210)
+        t.blockSignals(False)
+        self.n_bad = n_bad
+        self._status()
+
+    def _set(self, r, key, value):
+        if 0 <= r < len(self.rows) and self.rows[r][key] != value:
+            self.rows[r][key] = value
+            self.fill()
+
+    def _edited(self, item):
+        key = CH_COLS[item.column()]
+        if key in ("in potential", "out potential"):
+            return
+        self._set(item.row(), key, item.text().strip().replace(" ", ""))
+
+    def _status(self):
+        differs = [format_channel(c) for c in self.rows] != [format_channel(c) for c in self.synced]
+        if self.n_bad:
+            self.status.setText(f'<span style="color:#ec4647">{self.n_bad} channel(s) with problems (red cells; '
+                                f'the tooltip says why)</span>')
+        elif differs:
+            self.status.setText('<span style="color:#b5520f">channels changed, not in the DWBA file yet</span>')
+        elif self.tab.editor.document().isModified():
+            self.status.setText('<span style="color:#008a17">channels = the editor</span> '
+                                '<span style="color:#b5520f">(not saved)</span>')
+        else:
+            self.status.setText('<span style="color:#008a17">✔ channels = DWBA file</span>')
+        self.btn_write.setEnabled(differs and not self.n_bad)
+        self.btn_write.setText("Write to DWBA file" + (" *" if differs else ""))
+
+    # ---- following the editor
+    def follow(self, text):
+        """The editor text changed (loaded, typed, written): follow it unless the table has edits not written."""
+        new = channels_of(text)
+        if self.synced is not None and [format_channel(c) for c in self.rows] != [format_channel(c) for c in self.synced]:
+            self.synced = new
+            self._status()
+            return
+        self.rows = [dict(c) for c in new]
+        self.synced = new
+        self.fill()
+
+    def reset(self):
+        self.rows = [dict(c) for c in channels_of(self.tab.editor.toPlainText())]
+        self.synced = [dict(c) for c in self.rows]
+        self.fill()
+
+    # ---- edits
+    def _mt(self):
+        if self.mt is None:
+            import nucdata
+            self.mt = nucdata.MassTable()
+        return self.mt
+
+    def _cfg(self):
+        return self.tab.setup.cfg if getattr(self.tab, "setup", None) else None
+
+    def _new_channel(self, R=None):
+        """A channel made from config reaction R (default: the first enabled one) and the beam energy."""
+        ch = {k: "" for k in CH_COLS}
+        ch.update({"gs-spin": "0", "orbital": "0d5/2", "spin-π (Ex)": "5/2+", "Ex [MeV]": "0.000", "comment": ""})
+        cfg = self._cfg()
+        if R is None and cfg:
+            R = next((R for R in cfg.reactions if R.enabled), None)
+        if R is not None:
+            mt = self._mt()
+            light, target = mt.name(R.lightA, R.lightZ), mt.name(cfg.targetA, cfg.targetZ)
+            ch["reaction"] = R.name
+            ch["ELab"] = f"{cfg.beam_E_MeVu:g}MeV/u"
+            ch["in potential"] = _POT_GUESS.get(target, "")
+            ch["out potential"] = _POT_GUESS.get(light, "")
+        return ch
+
+    def template(self, reaction):
+        """Defaults for a new channel of `reaction`: its last channel in the table, else the config
+        reaction of that name, else the last channel; spin, orbital and Ex left for the caller."""
+        same = [c for c in self.rows if c["reaction"] == reaction]
+        cfg = self._cfg()
+        R = next((R for R in cfg.reactions if R.name == reaction), None) if cfg else None
+        if same:
+            t = dict(same[-1])
+        elif R is not None:
+            t = self._new_channel(R)
+            t["gs-spin"] = ""
+        else:
+            t = dict(self.rows[-1]) if self.rows else self._new_channel()
+            t["gs-spin"] = ""
+        t.update({"reaction": reaction, "orbital": t["orbital"] if re.fullmatch(r"\d+L=\d+", t["orbital"]) else "",
+                  "spin-π (Ex)": "", "Ex [MeV]": "", "comment": ""})
+        return t
+
+    def add_iaea(self):
+        """'Add IAEA levels…': the reactions offered are those of the table, then the config's (transfer first)."""
+        names = []
+        for c in self.rows:
+            if c["reaction"] and c["reaction"] not in names:
+                names.append(c["reaction"])
+        cfg = self._cfg()
+        for R in (cfg.reactions if cfg else []):
+            if R.name not in names:
+                names.append(R.name)
+        sel = sorted({ix.row() for ix in self.table.selectedIndexes()})
+        if sel and self.rows[sel[-1]]["reaction"] in names:                  # the selected row's reaction first
+            names.insert(0, names.pop(names.index(self.rows[sel[-1]]["reaction"])))
+        else:
+            names.sort(key=lambda n: not dwbainput._is_transfer(n))
+        dlg = IaeaChannelsDialog(self, names, self)
+        if dlg.exec() and dlg.chosen:
+            self.add_rows(sorted(dlg.chosen, key=lambda c: float(c["Ex [MeV]"])))
+            self.status.setText(self.status.text() + f'  <span style="color:#666666">({len(dlg.chosen)} IAEA channel(s) '
+                                                     f'added: check the orbitals, then Write)</span>')
+
+    def add(self):
+        sel = sorted({ix.row() for ix in self.table.selectedIndexes()})
+        if self.rows:
+            ch = dict(self.rows[sel[-1] if sel else -1])
+            ch["comment"] = ""
+        else:
+            ch = self._new_channel()
+        self.rows.insert((sel[-1] + 1) if sel else len(self.rows), ch)
+        self.fill()
+        r = (sel[-1] + 1) if sel else len(self.rows) - 1
+        self.table.setCurrentCell(r, CH_COLS.index("Ex [MeV]"))
+
+    def add_rows(self, chs):
+        """Append channel dicts (e.g. the config levels without a channel); empty cells show red until filled."""
+        n0 = len(self.rows)
+        self.rows += [dict(c) for c in chs]
+        self.fill()
+        if chs:
+            self.table.setCurrentCell(n0, CH_COLS.index("gs-spin"))
+
+    def unwritten(self):
+        return [format_channel(c) for c in self.rows] != [format_channel(c) for c in (self.synced or [])]
+
+    def remove(self):
+        for r in sorted({ix.row() for ix in self.table.selectedIndexes()}, reverse=True):
+            if 0 <= r < len(self.rows):
+                self.rows.pop(r)
+        self.fill()
+
+    def write(self):
+        if self.n_bad or self.tab.path is None:
+            return
+        ed = self.tab.editor
+        new = write_channels(ed.toPlainText(), self.rows)
+        self.synced = [dict(c) for c in self.rows]          # what the text is about to hold
+        if new != ed.toPlainText():
+            ed.set_text_undoable(new)
+        self.tab.save()
+        self.follow(ed.toPlainText())
+        self.written.emit()
+
+
+class FileViewer(QtWidgets.QDialog):
+    """A read-only window on a text file (the DWBA .in / .out / .Xsec.txt), with find; it reloads itself
+    when the file changes on disk (after a run)."""
+
+    def __init__(self, path, parent=None):
+        super().__init__(parent)
+        self.path = Path(path)
+        self.setWindowTitle(self.path.name)
+        self.resize(900, 700)
+        self.text = QtWidgets.QPlainTextEdit(readOnly=True)
+        self.text.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        f = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        self.text.setFont(f)
+        self.lbl = QtWidgets.QLabel()
+        self.ed_find = QtWidgets.QLineEdit(placeholderText="find (Enter: next, Shift+Enter: previous)")
+        self.ed_find.returnPressed.connect(lambda: self.find(back=bool(QtWidgets.QApplication.keyboardModifiers()
+                                                                          & Qt.KeyboardModifier.ShiftModifier)))
+        b_reload = QtWidgets.QPushButton("Reload")
+        b_reload.clicked.connect(self.reload)
+        b_end = QtWidgets.QPushButton("End")
+        b_end.setToolTip("jump to the end (ptolemy writes its errors and the CPU time there)")
+        b_end.clicked.connect(lambda: self.text.moveCursor(QtGui.QTextCursor.MoveOperation.End))
+        bar = QtWidgets.QHBoxLayout()
+        bar.addWidget(self.lbl, 1)
+        bar.addWidget(self.ed_find)
+        bar.addWidget(b_end)
+        bar.addWidget(b_reload)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addWidget(self.text, 1)
+        QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Find, self, activated=self.ed_find.setFocus)
+        self.watch = QtCore.QFileSystemWatcher(self)
+        self.watch.fileChanged.connect(lambda _: QtCore.QTimer.singleShot(300, self.reload))
+        self.mtime = None
+        self.reload()
+
+    def reload(self):
+        p = self.path
+        if not p.is_file():
+            self.lbl.setText(f'<span style="color:#ec4647">{_html(str(p))} not found</span>')
+            self.text.setPlainText("")
+            return
+        st = p.stat()
+        if self.mtime == st.st_mtime and self.text.toPlainText():
+            return
+        self.mtime = st.st_mtime
+        bar = self.text.verticalScrollBar()
+        pos = bar.value()
+        self.text.setPlainText(p.read_text(errors="replace"))
+        bar.setValue(pos)
+        when = QtCore.QDateTime.fromSecsSinceEpoch(int(st.st_mtime)).toString("yyyy-MM-dd hh:mm:ss")
+        self.lbl.setText(f"{_html(str(p))}  ({st.st_size / 1024:.0f} kB, {when})")
+        if str(p) not in self.watch.files():
+            self.watch.addPath(str(p))
+
+    def find(self, back=False):
+        s = self.ed_find.text()
+        if not s:
+            return
+        flag = QtGui.QTextDocument.FindFlag.FindBackward if back else QtGui.QTextDocument.FindFlag(0)
+        if not self.text.find(s, flag):                          # wrap around
+            self.text.moveCursor(QtGui.QTextCursor.MoveOperation.End if back else QtGui.QTextCursor.MoveOperation.Start)
+            if not self.text.find(s, flag):
+                self.lbl.setText(f'<span style="color:#ec4647">"{_html(s)}" not found</span>')
+
+
+class PtolemyHighlighter(QtGui.QSyntaxHighlighter):
+    """ptolemy input: block title lines ($====…) bold, $ comments grey, the REACTION / CHANNEL lines blue."""
+
+    def __init__(self, doc):
+        super().__init__(doc)
+        self.f_title = QtGui.QTextCharFormat()
+        self.f_title.setForeground(QtGui.QColor("#1757ac"))
+        self.f_title.setFontWeight(QtGui.QFont.Weight.Bold)
+        self.f_com = QtGui.QTextCharFormat()
+        self.f_com.setForeground(QtGui.QColor(TEXT2))
+        self.f_key = QtGui.QTextCharFormat()
+        self.f_key.setForeground(QtGui.QColor("#257de0"))
+
+    def highlightBlock(self, text):
+        if text.startswith(dwbainput.IN_TITLE):
+            self.setFormat(0, len(text), self.f_title)
+            return
+        if re.match(r"\s*(REACTION:|CHANNEL\s)", text):
+            self.setFormat(0, len(text), self.f_key)
+        i = text.find("$")
+        if i >= 0:
+            self.setFormat(i, len(text) - i, self.f_com)
+
+
+class DwbaTab(QtWidgets.QWidget):
+    use_in_sim = QtCore.pyqtSignal(object)
+    OUTPUTS = [(".out", "ptolemy's output"),
+               (".Xsec.txt", "the cross-sections ExtractXSec wrote (angle, one column per channel)")]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.path = None
+        bar = QtWidgets.QHBoxLayout()
+        for text, fn in [("Open…", self.open), ("Save", self.save), ("Save as…", self.save_as)]:
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(fn)
+            bar.addWidget(b)
+        bar.addSpacing(16)
+        self.btn_view = {}
+        self.viewers = {}
+        for ext, tip in self.OUTPUTS:
+            b = QtWidgets.QPushButton(f"View {ext}")
+            b.setToolTip(f"<file>{ext}: {tip} (read-only window; reloads after a run)")
+            b.clicked.connect(lambda _, ext=ext: self.view(ext))
+            bar.addWidget(b)
+            self.btn_view[ext] = b
+        self.lbl = QtWidgets.QLabel()
+        bar.addStretch(1)
+        bar.addWidget(self.lbl)
+        self.editor = CodeEditor()
+        self.hl = HashCommentHighlighter(self.editor.document())
+
+        # the ptolemy input <file>.in: its own sub-tab, editable; hand edits are protected (dwbainput.in_state)
+        self.in_editor = CodeEditor()
+        self.in_editor.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        self.in_hl = PtolemyHighlighter(self.in_editor.document())
+        b_in_save = QtWidgets.QPushButton("Save")
+        b_in_save.setToolTip("save the .in (Ctrl+S here); a change from InFileCreator's output makes it hand-edited")
+        b_in_save.clicked.connect(self.save_in)
+        b_in_reload = QtWidgets.QPushButton("Reload")
+        b_in_reload.setToolTip("the .in from disk again (drops unsaved edits)")
+        b_in_reload.clicked.connect(lambda: self.load_in(force=True))
+        self.lbl_in = QtWidgets.QLabel()
+        self.lbl_in.setWordWrap(True)
+        in_bar = QtWidgets.QHBoxLayout()
+        in_bar.addWidget(b_in_save)
+        in_bar.addWidget(b_in_reload)
+        in_bar.addWidget(self.lbl_in, 1)
+        in_page = QtWidgets.QWidget()
+        il = QtWidgets.QVBoxLayout(in_page)
+        il.setContentsMargins(0, 0, 0, 0)
+        il.addLayout(in_bar)
+        il.addWidget(self.in_editor, 1)
+        QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Save, self.in_editor, activated=self.save_in,
+                        context=Qt.ShortcutContext.WidgetShortcut)
+        self.in_editor.document().modificationChanged.connect(lambda _: self._in_status())
+        self.in_timer = QtCore.QTimer(self, singleShot=True, interval=400)
+        self.in_timer.timeout.connect(self._in_status)
+        self.in_editor.textChanged.connect(self.in_timer.start)
+        self.ed_tabs = QtWidgets.QTabWidget()
+        self.ed_tabs.addTab(self.editor, "DWBA")
+        self.ed_tabs.addTab(in_page, "DWBA.in")
+
+        self.sp_min = QtWidgets.QDoubleSpinBox(minimum=0, maximum=180, value=0, suffix="°")
+        self.sp_max = QtWidgets.QDoubleSpinBox(minimum=0, maximum=180, value=180, suffix="°")
+        self.sp_step = QtWidgets.QDoubleSpinBox(minimum=0.1, maximum=30, value=1, suffix="°")
+        self.cmb_ex = QtWidgets.QComboBox()
+        self.cmb_ex.addItems(["xsec", "ratio", "rutherford"])
+        self.btn_run = QtWidgets.QPushButton("Run DWBA")
+        self.btn_run.setToolTip("InFileCreator (writes the .in from the DWBA input) -> ptolemy -> ExtractXSec;\n"
+                                "asks first when the .in is hand-edited")
+        self.btn_run.clicked.connect(self.run)
+        self.btn_run_in = QtWidgets.QPushButton("Run ptolemy on .in", enabled=False)
+        self.btn_run_in.setToolTip("ptolemy -> ExtractXSec on the .in as it is (DWBA.in sub-tab; saved first); no\n"
+                                   "InFileCreator, so hand edits stay. The angles are the .in's own (anglemin= lines).")
+        self.btn_run_in.clicked.connect(self.run_in)
+        self.btn_extract = QtWidgets.QPushButton("Extract Xsec", enabled=False)
+        self.btn_extract.setToolTip("only ExtractXSec: .Xsec.txt and .root again from the existing .out with this\n"
+                                    "extract choice (xsec / ratio / rutherford); ptolemy is not run again")
+        self.btn_extract.clicked.connect(self.extract)
+        self.btn_stop = QtWidgets.QPushButton("Stop", enabled=False)
+        self.btn_use = QtWidgets.QPushButton("Use in simulation", enabled=False)
+        self.btn_use.clicked.connect(lambda: self.use_in_sim.emit(self._root()))
+        self.chk_log = QtWidgets.QCheckBox("log y", checked=True)
+        self.chk_log.toggled.connect(self.plot_xsec)
+        ctl = QtWidgets.QHBoxLayout()
+        for w in [QtWidgets.QLabel("angles"), self.sp_min, self.sp_max, QtWidgets.QLabel("step"), self.sp_step,
+                  QtWidgets.QLabel(" extract"), self.cmb_ex, self.btn_run, self.btn_run_in, self.btn_extract, self.btn_stop,
+                  self.btn_use, self.chk_log]:
+            ctl.addWidget(w)
+        ctl.addStretch(1)
+        self.proc = ProcessLog()
+        self.btn_stop.clicked.connect(self.proc.stop)
+        self.proc.done.connect(self._done)
+        self.plot = PlotPanel(figsize=(7, 4))
+
+        right = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        right.addWidget(self.plot)
+        right.addWidget(self.proc)
+        right.setStretchFactor(0, 3)
+        right.setStretchFactor(1, 1)
+        split = QtWidgets.QSplitter()
+        split.addWidget(self.ed_tabs)
+        split.addWidget(right)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 1)
+        split.setSizes([1000, 1000])            # editor : plot = 1 : 1 (scaled to the real width)
+        self.ed_tabs.setMinimumWidth(200)
+        right.setMinimumWidth(200)
+        self.split_bottom = split
+        self.setup = None                       # SetupTab (defaults of a new channel), set by MainWindow
+        self.channels = ChannelTable(self)
+        self.ch_timer = QtCore.QTimer(self, singleShot=True, interval=400)
+        self.ch_timer.timeout.connect(lambda: self.channels.follow(self.editor.toPlainText()))
+        self.editor.textChanged.connect(self.ch_timer.start)
+        self.editor.document().modificationChanged.connect(lambda _: (self.channels._status(), self._in_status()))
+        vsplit = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        vsplit.addWidget(self.channels)
+        vsplit.addWidget(split)
+        vsplit.setStretchFactor(0, 1)
+        vsplit.setStretchFactor(1, 2)
+        vsplit.setSizes([300, 550])
+        self.channels.table.setMinimumHeight(120)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addLayout(ctl)
+        lay.addWidget(vsplit, 1)
+
+    def _root(self):
+        return self.path.with_name(self.path.name + ".root")
+
+    def _output(self, ext):
+        return self.path.with_name(self.path.name + ext) if self.path else None
+
+    def _files_state(self):
+        """View buttons, Run ptolemy on .in and Extract Xsec follow which files exist."""
+        for ext, b in self.btn_view.items():
+            f = self._output(ext)
+            b.setEnabled(bool(f and f.is_file()))
+        idle = not self.proc.running()
+        out, inf = self._output(".out"), self._output(".in")
+        self.btn_extract.setEnabled(bool(out and out.is_file()) and idle)
+        self.btn_run_in.setEnabled(bool(inf and (inf.is_file() or self.in_editor.toPlainText().strip())) and idle)
+        self.btn_run.setEnabled(idle)
+
+    def _busy(self):
+        for b in (self.btn_run, self.btn_run_in, self.btn_extract):
+            b.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.proc.log.clear()
+
+    # ---- the ptolemy input <file>.in
+    def in_state(self):
+        """"none" / "generated" / "edited" for the .in, counting unsaved edits in its sub-tab."""
+        if self.path is None:
+            return "none"
+        if self.in_editor.document().isModified():
+            return dwbainput.in_state(self.path, self.in_editor.toPlainText())
+        return dwbainput.in_state(self.path)
+
+    def in_edited(self):
+        return self.in_state() == "edited"
+
+    def load_in(self, force=False):
+        """The .in into its sub-tab (after load and after runs); unsaved edits are kept unless force."""
+        if self.path is None:
+            return
+        if self.in_editor.document().isModified() and not force:
+            self._in_status()
+            return
+        f = self._output(".in")
+        text = f.read_text(errors="replace") if f.is_file() else ""
+        if text != self.in_editor.toPlainText():
+            bar = self.in_editor.verticalScrollBar()
+            pos = bar.value()
+            self.in_editor.setPlainText(text)
+            bar.setValue(pos)
+        self.in_editor.document().setModified(False)
+        self._in_status()
+
+    def save_in(self):
+        if self.path is None:
+            return False
+        f = self._output(".in")
+        try:
+            f.write_text(self.in_editor.toPlainText())
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {f}:\n{e.strerror}")
+            return False
+        self.in_editor.document().setModified(False)
+        self._in_status()
+        self._files_state()
+        return True
+
+    def maybe_save_in(self, why=""):
+        """Unsaved .in edits: Save / Discard (reload from disk) / Cancel. True to go on."""
+        if self.path is None or not self.in_editor.document().isModified():
+            return True
+        r = QtWidgets.QMessageBox.question(
+            self, "SolSim", f"{self.path.name}.in has unsaved edits{why}. Save them?",
+            QtWidgets.QMessageBox.StandardButton.Save | QtWidgets.QMessageBox.StandardButton.Discard
+            | QtWidgets.QMessageBox.StandardButton.Cancel)
+        if r == QtWidgets.QMessageBox.StandardButton.Save:
+            return self.save_in()
+        if r == QtWidgets.QMessageBox.StandardButton.Discard:
+            self.load_in(force=True)
+            return True
+        return False
+
+    def _in_status(self):
+        if self.path is None:
+            return
+        name = self.path.name + ".in"
+        st = self.in_state()
+        mod = self.in_editor.document().isModified()
+        text = self.in_editor.toPlainText()
+        if st == "none" and not text.strip():
+            note = '<span style="color:#666666">not made yet: Run DWBA writes it (InFileCreator)</span>'
+        elif st == "edited":
+            note = ('<span style="color:#b5520f">✎ hand-edited: Run DWBA asks before InFileCreator overwrites it; '
+                    '"Run ptolemy on .in" keeps it</span>')
+        else:
+            note = '<span style="color:#008a17">= InFileCreator output</span>'
+        if mod:
+            note += ' <span style="color:#b5520f">(not saved)</span>'
+        errs, warns = dwbainput.check_in(text) if text.strip() else ([], [])
+        if errs:
+            note += f'<br><span style="color:#ec4647">{_html(errs[0])}' + (f" (+{len(errs) - 1} more)" if len(errs) > 1 else "") + "</span>"
+        elif warns:
+            note += f'<br><span style="color:#b5520f">{_html(warns[0])}</span>'
+        ang = dwbainput.in_angles(text)
+        if ang:
+            note += f'  <span style="color:#666666">angles {ang[0]:g}–{ang[1]:g}° step {ang[2]:g} (from the .in)</span>'
+        self.lbl_in.setText(note)
+        self.ed_tabs.setTabText(1, name + (" ✎" if st == "edited" else "") + (" *" if mod else ""))
+        self.ed_tabs.setTabText(0, self.path.name + (" *" if self.editor.document().isModified() else ""))
+
+    def run_in(self):
+        """ptolemy -> ExtractXSec on the .in as it is (no InFileCreator)."""
+        if self.proc.running() or self.path is None:
+            return
+        if self.in_editor.document().isModified() and not self.save_in():
+            return
+        errs, _ = dwbainput.check_in(self.in_editor.toPlainText())
+        if errs:
+            QtWidgets.QMessageBox.warning(self, "DWBA", f"{self.path.name}.in cannot run:\n\n" + "\n".join(errs))
+            return
+        self._busy()
+        self.proc.start(solaris_cmd("dwba", self._output(".in"), "--extract", self.cmb_ex.currentText()), self.path.parent)
+
+    def ask_overwrite_in(self):
+        """The .in is hand-edited: "overwrite" (InFileCreator), "in" (run the edited .in) or None (cancel)."""
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("DWBA")
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setText(f"{self.path.name}.in is hand-edited.")
+        box.setInformativeText("InFileCreator would overwrite it with what the DWBA input says. "
+                               "Run ptolemy on the edited .in instead?")
+        b_in = box.addButton("Run ptolemy on the edited .in", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        b_ow = box.addButton("Overwrite with InFileCreator", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(b_in)
+        box.exec()
+        return {b_in: "in", b_ow: "overwrite"}.get(box.clickedButton())
+
+    def save_if_needed(self):
+        """Save the DWBA input only when it changed (or is new), so its time stamp stays meaningful."""
+        if self.path is not None and (self.editor.document().isModified() or not self.path.is_file()):
+            return self.save()
+        return True
+
+    def view(self, ext):
+        f = self._output(ext)
+        if f is None:
+            return
+        v = self.viewers.get(ext)
+        if v is None or v.path != f:
+            if v is not None:
+                v.close()
+            v = self.viewers[ext] = FileViewer(f, self)
+        else:
+            v.reload()
+        v.show()
+        v.raise_()
+        v.activateWindow()
+
+    def extract(self):
+        """Only ExtractXSec on the existing .out (another extract choice, no ptolemy run)."""
+        if self.proc.running() or self.path is None:
+            return
+        self._busy()
+        self.proc.start(solaris_cmd("dwba", self.path, "--steps", "extract", "--extract", self.cmb_ex.currentText()),
+                        self.path.parent)
+
+    def load(self, path):
+        path = Path(path)
+        text = path.read_text(errors="replace") if path.is_file() else ""
+        self.path = path.resolve()
+        self.editor.setPlainText(text)
+        self.editor.document().setModified(False)
+        self.lbl.setText(str(self.path) + ("" if path.is_file() else "  (new)"))
+        self.btn_use.setEnabled(self._root().is_file())
+        self.channels.synced = None
+        self.channels.rows = []
+        self.channels.follow(text)
+        self.load_in(force=True)
+        self._files_state()
+        self.plot_xsec()
+
+    def open(self):
+        if not self.maybe_save():
+            return
+        f, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open DWBA input", str(self.path.parent if self.path else REPO))
+        if f:
+            self.load(f)
+
+    def maybe_save(self):
+        if not self.maybe_save_in():
+            return False
+        if not unsaved(self.editor, self.path):
+            return True
+        r = QtWidgets.QMessageBox.question(
+            self, "SolSim", f"{self.path.name} has unsaved changes. Save them?",
+            QtWidgets.QMessageBox.StandardButton.Save | QtWidgets.QMessageBox.StandardButton.Discard
+            | QtWidgets.QMessageBox.StandardButton.Cancel)
+        if r == QtWidgets.QMessageBox.StandardButton.Save:
+            return self.save()
+        return r == QtWidgets.QMessageBox.StandardButton.Discard
+
+    def save(self):
+        try:
+            self.path.write_text(self.editor.toPlainText())
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {self.path}:\n{e.strerror}")
+            return False
+        self.editor.document().setModified(False)
+        self.lbl.setText(str(self.path))
+        self._in_status()
+        return True
+
+    def save_as(self):
+        if not self.maybe_save_in(" (the .in of the old name)"):
+            return
+        f, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save DWBA input as", str(self.path))
+        if f:
+            self.path = Path(f).resolve()
+            self.save()
+            self.load_in(force=True)
+            self._files_state()
+            self.plot_xsec()
+
+    def run(self):
+        """Run DWBA: the whole chain; a hand-edited .in is not overwritten without asking."""
+        if self.proc.running() or not self.save_if_needed():
+            return
+        if self.sp_min.value() >= self.sp_max.value():
+            QtWidgets.QMessageBox.warning(self, "DWBA", "angle min must be below max")
+            return
+        overwrite = False
+        if self.in_edited():
+            ans = self.ask_overwrite_in()
+            if ans is None:
+                return
+            if ans == "in":
+                self.run_in()
+                return
+            overwrite = True
+            self.in_editor.document().setModified(False)        # its unsaved edits go too
+        self._busy()
+        self.proc.start(solaris_cmd("dwba", self.path, "--angles", self.sp_min.value(), self.sp_max.value(),
+                                    self.sp_step.value(), "--extract", self.cmb_ex.currentText(),
+                                    *(["--overwrite-in"] if overwrite else [])), self.path.parent)
+
+    def _done(self, code):
+        self.btn_stop.setEnabled(False)
+        self.btn_use.setEnabled(code == 0 and self._root().is_file())
+        self.load_in()
+        self._files_state()
+        for v in self.viewers.values():
+            v.reload()
+        self.plot_xsec()
+
+    def plot_xsec(self):
+        fig = self.plot.fig
+        fig.clear()
+        ax = fig.add_subplot()
+        txt = self.path.with_name(self.path.name + ".Xsec.txt") if self.path else None
+        if not txt or not txt.is_file():
+            ax.text(0.5, 0.5, "no .Xsec.txt yet: Run DWBA", ha="center", va="center", color=TEXT2, transform=ax.transAxes)
+            ax.set_axis_off()
+            self.plot.canvas.draw_idle()
+            return
+        labels, header, ang, cols = read_xsec_txt(txt)
+        n = len(cols)
+        for k, y in enumerate(cols):
+            name = labels[k] if k < len(labels) else (header[k + 1] if k + 1 < len(header) else f"col {k + 1}")
+            y = np.where(y > 0, y, np.nan) if self.chk_log.isChecked() else y
+            ax.plot(ang, y, color=series_color(k, n), label=name)
+        if self.chk_log.isChecked():
+            ax.set_yscale("log")
+        ax.set_xlabel("θCM [deg]")
+        unit = {"xsec": "dσ/dΩ [mb/sr]", "ratio": "σ / σ_Rutherford", "rutherford": "σ_Rutherford [mb/sr]"}
+        ax.set_ylabel(unit.get(self.cmb_ex.currentText(), "σ"))
+        ax.set_title(txt.name)
+        if n <= len(SERIES):
+            ax.legend(loc="best")
+        self.plot.remember_view()
+        self.plot.canvas.draw_idle()
+
+
+# ================================================================= Sim Result tab
+class GateError(ValueError):
+    pass
+
+
+def gate_branches(expr):
+    """Names a TTree-style cut uses."""
+    return set(re.findall(r"[A-Za-z_]\w*", expr)) - {"abs", "sqrt", "TMath", "Abs", "Sqrt", "and", "or", "not"}
+
+
+def eval_gate(expr, arrays):
+    """Evaluate a TTree-style cut ("hit == 1 && loop <= 1 && thetaCM > 10") on numpy arrays.
+    Only comparisons, && || !, + - * /, numbers, branch names, abs() and sqrt(); nothing is exec'd."""
+    if not expr.strip():
+        n = len(next(iter(arrays.values())))
+        return np.ones(n, dtype=bool)
+    py = re.sub(r"!(?!=)", " not ", expr.replace("&&", " and ").replace("||", " or "))
+    py = py.replace("TMath::Abs", "abs").replace("TMath::Sqrt", "sqrt").strip()
+    try:
+        tree = ast.parse(py, mode="eval")
+    except SyntaxError as e:
+        raise GateError(f"cannot read the gate: {e.msg}") from None
+    cmp = {ast.Eq: np.equal, ast.NotEq: np.not_equal, ast.Lt: np.less, ast.LtE: np.less_equal,
+           ast.Gt: np.greater, ast.GtE: np.greater_equal}
+    binop = {ast.Add: np.add, ast.Sub: np.subtract, ast.Mult: np.multiply, ast.Div: np.divide}
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.BoolOp):
+            f = np.logical_and if isinstance(n.op, ast.And) else np.logical_or
+            out = ev(n.values[0])
+            for v in n.values[1:]:
+                out = f(out, ev(v))
+            return out
+        if isinstance(n, ast.UnaryOp):
+            if isinstance(n.op, ast.Not):
+                return np.logical_not(ev(n.operand))
+            if isinstance(n.op, ast.USub):
+                return -ev(n.operand)
+        if isinstance(n, ast.Compare):
+            left, out = ev(n.left), None
+            for op, right in zip(n.ops, n.comparators):
+                r = ev(right)
+                if type(op) not in cmp:
+                    raise GateError("unsupported comparison")
+                c = cmp[type(op)](left, r)
+                out = c if out is None else np.logical_and(out, c)
+                left = r
+            return out
+        if isinstance(n, ast.BinOp) and type(n.op) in binop:
+            return binop[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return n.value
+        if isinstance(n, ast.Name):
+            if n.id not in arrays:
+                raise GateError(f'no branch "{n.id}" in the tree')
+            return arrays[n.id]
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("abs", "sqrt") and len(n.args) == 1:
+            return (np.abs if n.func.id == "abs" else np.sqrt)(ev(n.args[0]))
+        raise GateError("the gate may use only branches, numbers, comparisons, && || !, + - * /, abs(), sqrt()")
+
+    out = np.asarray(ev(tree))
+    if out.shape == ():
+        out = np.full(len(next(iter(arrays.values()))), bool(out))
+    return out.astype(bool)
+
+
+PAD_BRANCHES = {   # branches each pad reads (besides rID, ExID and the gate)
+    "pEZ": ["e", "z"], "pRecoilXY": ["xRecoil", "yRecoil"], "pRecoilXY1": ["xRecoil1", "yRecoil1"],
+    "pRecoilXY2": ["xRecoil2", "yRecoil2"], "pThetaCM": ["thetaCM"], "pExCal": ["ExCal"],
+    "pArrayXY": ["xArray", "yArray"], "pElum1XY": ["xElum1", "yElum1"], "pTDiffZ": ["t", "tB", "z"],
+    "pRecoilRThetaCM": ["rhoRecoil", "thetaCM"], "pRecoilRZ": ["rhoRecoil", "z"], "pEElum1R": ["Tb", "rhoElum1"],
+    "pRecoilRTR": ["rhoRecoil", "TB"], "pThetaCM_Z": ["thetaCM", "z"], "pElum1RThetaCM": ["rhoElum1", "thetaCM"],
+    "pBeamXY": ["beamX", "beamY"], "pExCalBudget": ["Ex", "ExCal", "ExCal_E", "ExCal_XY", "ExCal_EXY"],
+    "pHitID": ["hit"], "pInfo": [], "pEmpty": [],
+}
+# "pExCal_option": the ExCal variants pExCal overlays (colours as pExCalBudget), and what a config needs for each
+EXCAL_VARIANTS = {"E": ("true beam E", "beam E_sigma_MeVu > 0 or target scattering"),
+                  "XY": ("true vertex", "a beam offset or spot"),
+                  "EXY": ("true E + vertex", "both")}
+HIT_NO_ENERGY = -404                       # SimTransfer: neither particle has kinetic energy (not in hitMeaning)
+
+def fit_gauss(centers, counts, lo, hi):
+    """Fit A exp(-(x - mu)^2 / 2 sigma^2) to the histogram bins in [lo, hi], as ROOT's default chi2 fit does
+    (empty bins skipped, weights 1/count). Damped Gauss-Newton in numpy (no scipy). Returns (A, mu, sigma) or None."""
+    m = (centers >= lo) & (centers <= hi) & (counts > 0)
+    x, y = centers[m], counts[m].astype(float)
+    if y.sum() < 10 or len(x) < 3:
+        return None
+    w = 1.0 / y
+    mu = float((x * y).sum() / y.sum())
+    sg = float(np.sqrt(max((y * (x - mu) ** 2).sum() / y.sum(), 1e-8)))
+    p = np.array([y.max(), mu, sg])
+    lam = 1e-3
+
+    def chi2(q):
+        return float((w * (y - q[0] * np.exp(-0.5 * ((x - q[1]) / q[2]) ** 2)) ** 2).sum())
+
+    c = chi2(p)
+    for _ in range(100):
+        g = np.exp(-0.5 * ((x - p[1]) / p[2]) ** 2)
+        J = np.stack([g, p[0] * g * (x - p[1]) / p[2] ** 2, p[0] * g * (x - p[1]) ** 2 / p[2] ** 3], axis=1)
+        r = y - p[0] * g
+        H = J.T @ (J * w[:, None])
+        try:
+            step = np.linalg.solve(H + lam * np.diag(np.diag(H)), J.T @ (w * r))
+        except np.linalg.LinAlgError:
+            return None
+        q = p + step
+        if q[2] > 0 and (cq := chi2(q)) <= c:
+            done = c - cq < 1e-9 * max(c, 1.0)
+            p, c, lam = q, cq, lam / 10
+            if done:
+                break
+        else:
+            lam *= 10
+            if lam > 1e8:
+                break
+    return (float(p[0]), float(p[1]), abs(float(p[2])))
+
+
+def fit_levels(values, levels, lo, hi, bins=400):
+    """pExCal "fit": one Gaussian per level, window +- min(0.5 MeV, half the gap to the nearest level).
+    Returns [(mu, sigma, A) or None per level], with the histogram binning of pExCal."""
+    counts, edges = np.histogram(values, bins=bins, range=(lo, hi))
+    centers = 0.5 * (edges[1:] + edges[:-1])
+    out = []
+    for k, ex in enumerate(levels):
+        half = min([0.5] + [abs(e - ex) / 2 for j, e in enumerate(levels) if j != k and e != ex])
+        f = fit_gauss(centers, counts, ex - half, ex + half)
+        out.append((f[1], f[2], f[0]) if f and f[2] < half else None)
+    return out
+
+
+def fwhm_text(fits):
+    """", FWHM 95, 102, - keV" (keV, one per level; - = no fit)"""
+    return ", FWHM " + ", ".join("-" if f is None else f"{2.3548 * f[1] * 1000:.0f}" for f in fits) + " keV"
+
+
+class SimResultTab(QtWidgets.QWidget):
+    """transfer.root drawn pad by pad as simChecker.jsonc says (the pads of cleopatra/ClassSimPlotter.h),
+    one reaction at a time."""
+
+    def __init__(self, setup, checker, parent=None):
+        super().__init__(parent)
+        self.setup = setup
+        self.checker = checker              # CheckerEditor
+        self.chk = None                     # last valid SimCheckerConfig
+        self.path = None
+        self.data = None
+        self.dirty = False
+        bar = QtWidgets.QHBoxLayout()
+        b_open = QtWidgets.QPushButton("Open…")
+        b_open.clicked.connect(self.open)
+        b_reload = QtWidgets.QPushButton("Reload")
+        b_reload.clicked.connect(lambda: self.path and self.load(self.path))
+        self.cmb = QtWidgets.QComboBox()
+        self.cmb.currentIndexChanged.connect(self.redraw)
+        b_chk = QtWidgets.QPushButton("Open SimChecker in ROOT")
+        b_chk.clicked.connect(self.simchecker)
+        self.lbl = QtWidgets.QLabel()
+        self.lbl_gate = QtWidgets.QLabel()
+        self.lbl_gate.setToolTip("edit the pads, the gate and the ranges in simChecker.jsonc (Simulate tab)")
+        for w in [b_open, b_reload, QtWidgets.QLabel("  reaction"), self.cmb]:
+            bar.addWidget(w)
+        bar.addWidget(self.lbl_gate, 1)
+        bar.addWidget(b_chk)
+        self.plot = PlotPanel(figsize=(12, 7))
+        self.info = QtWidgets.QPlainTextEdit(readOnly=True)
+        self.info.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.info.setMaximumHeight(110)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addLayout(bar)
+        lay.addWidget(self.lbl)
+        lay.addWidget(self.plot, 1)
+        lay.addWidget(self.info)
+        checker.changed.connect(self.set_checker)
+        self.set_checker(checker.cfg)
+
+    # ---- inputs
+    def set_checker(self, c):
+        if c is None:
+            self.lbl_gate.setText('  <span style="color:#ec4647">simChecker.jsonc has errors (Simulate tab); '
+                                  'showing the last valid settings</span>')
+            return
+        self.chk = c
+        self.lbl_gate.setText(f"  gate: <code>{_html(c.gate)}</code>   (simChecker.jsonc, Simulate tab)")
+        self.dirty = True
+        if self.isVisible():
+            self.redraw()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self.dirty:
+            self.redraw()
+
+    def open(self):
+        f, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open simulation output", str(self.setup.path.parent), "ROOT (*.root)")
+        if f:
+            self.load(f)
+
+    def load(self, path):
+        import uproot
+        path = Path(path)
+        try:
+            f = uproot.open(path)
+            self.tree = f["tree"]
+            self.branches = set(self.tree.keys())
+            self.data = self.tree.arrays([b for b in ("hit", "rID", "ExID") if b in self.branches], library="np")
+
+            def lines(name):
+                return [str(x).rstrip("\n") for x in f[name].member("fLines")] if name in f else []
+            self.reactions = {}
+            for ln in lines("ListOfReactions"):
+                m = re.match(r"\s*(\d+)\s*\|\s*(.*?)\s*(@.*)?$", ln)
+                if m:
+                    self.reactions[int(m.group(1))] = re.sub(r"\^\{(\w+)\}", r"\1", m.group(2))
+            self.hit_meaning = {}
+            for ln in lines("hitMeaning"):
+                m = re.match(r"\s*(-?\d+)\s*=\s*(.*)", ln)
+                if m:
+                    self.hit_meaning[int(m.group(1))] = m.group(2).strip()
+            # levels per reaction: ExID_ReactID_List and AllExList, row by row (ExID counts within a reaction)
+            self.levels = {}
+            for a, b in zip(lines("ExID_ReactID_List")[1:], lines("AllExList")[1:]):
+                try:
+                    r, ex = int(a.split()[1]), float(b.split()[0])
+                except (IndexError, ValueError):
+                    continue
+                self.levels.setdefault(r, []).append(ex)
+            try:   # the config that made the file (SimChecker uses the same)
+                self.cfg = configcheck.load_text("\n".join(lines("config")), f"{path.name}:config")
+            except Exception:
+                self.cfg = None
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Sim Result", f"Cannot read {path}:\n{e}")
+            return
+        self.path = path.resolve()
+        self.lbl.setText(f"{self.path}   ({len(self.data['hit']):,} events)"
+                         + ("" if self.cfg else "   — its config could not be read: no detector geometry"))
+        cur = self.cmb.currentData()
+        self.cmb.blockSignals(True)
+        self.cmb.clear()
+        for k, name in sorted(self.reactions.items()):
+            self.cmb.addItem(f"{k}: {name}", k)
+        i = self.cmb.findData(cur)
+        self.cmb.setCurrentIndex(i if i >= 0 else 0)
+        self.cmb.blockSignals(False)
+        self.dirty = True
+        if self.isVisible():
+            self.redraw()
+
+    def get(self, name):
+        """Branch as a numpy array (read on first use), or None if the tree has no such branch."""
+        if name not in self.branches:
+            return None
+        if name not in self.data:
+            self.data.update(self.tree.arrays([name], library="np"))
+        return self.data[name]
+
+    # ---- drawing
+    def redraw(self):
+        if self.data is None or self.chk is None or self.cmb.currentIndex() < 0:
+            return
+        self.dirty = False
+        c, r = self.chk, self.cmb.currentData()
+        fig = self.plot.fig
+        fig.clear()
+        try:
+            for b in gate_branches(c.gate):
+                self.get(b)
+            g = eval_gate(c.gate, self.data)
+        except GateError as e:
+            self.info.setPlainText(f"gate in simChecker.jsonc: {e}")
+            self.plot.canvas.draw_idle()
+            return
+        inR = self.data["rID"] == r
+        self.inR = inR                         # every event of the reaction (pHitID is not gated)
+        self.sel = g & inR
+        ctx = self._context(r)
+        rows, cols = len(c.canvas), len(c.canvas[0])
+        self.pad_errors = []
+        for i in range(rows):
+            for j in range(cols):
+                ax = fig.add_subplot(rows, cols, i * cols + j + 1)
+                name = c.canvas[i][j]
+                try:
+                    self._pad(ax, name, ctx)
+                except Exception as e:          # one bad pad must not hide the others
+                    self.pad_errors.append(f"{name}: {e!r}")
+                    ax.clear()
+                    ax.set_axis_off()
+                    ax.text(0.5, 0.5, f"{name}: {e}", ha="center", va="center", color="#ec4647", fontsize=8,
+                            wrap=True, transform=ax.transAxes)
+        self.plot.remember_view()
+        self.plot.canvas.draw_idle()
+
+        n_r, n_g = int(inR.sum()), int(self.sel.sum())
+        hits = self.data["hit"][inR]
+        codes, counts = np.unique(hits, return_counts=True)
+        order = np.argsort(-counts)
+        self.info.setPlainText(
+            f"{ctx['name']}: {n_r:,} events, gated {n_g:,} ({100 * n_g / max(n_r, 1):.2f} %)    "
+            f"z {ctx['z'][0]:.0f}..{ctx['z'][1]:.0f} mm, e 0..{ctx['eMax']:g} MeV, thetaCM 0..{ctx['thMax']:g} deg"
+            + ("" if c.thetaCMMax_deg else " (auto)") + "\nhit codes: "
+            + "   ".join(f"{int(codes[k])}: {counts[k]:,} ({self.hit_meaning.get(int(codes[k]), 'hit' if codes[k] == 1 else '?')})"
+                         for k in order[:6]))
+
+    def _context(self, r):
+        """Ranges as SimChecker.C: z over the arrays the reaction reaches (+-50 mm), e up to 1.1 x the
+        largest level-curve e inside them (rounded up), thetaCM max from simChecker.jsonc or auto."""
+        cfg = self.cfg
+        R = cfg.reactions[r] if cfg and r < len(cfg.reactions) else None
+        arrays = kinematics.reaching_arrays(cfg, R) if R else []
+        levels = self.levels.get(r, [row[0] for row in R.levels] if R else [0.0])
+        zlo, zhi = 1e9, -1e9
+        for A in arrays:
+            zs = [v for p in kinematics.detector_spans(A) for v in p]
+            zlo, zhi = min(zlo, min(zs) - 50), max(zhi, max(zs) + 50)
+        if zlo >= zhi:
+            z = self.get("z")[self.sel]
+            z = z[np.isfinite(z)]
+            zlo, zhi = (float(z.min()), float(z.max())) if len(z) else (-500.0, 500.0)
+        eMax = -1
+        if R:
+            K = kinematics.Kinematics(cfg, R)
+            for A in arrays:
+                zs = [v for p in kinematics.detector_spans(A) for v in p]
+                for Ex in levels:
+                    zz, ee = K.ez_curve(Ex, A.perp, n=100)
+                    m = (zz >= min(zs) - 50) & (zz <= max(zs) + 50)
+                    if m.any():
+                        eMax = max(eMax, float(ee[m].max()))
+        eMax = math.ceil((eMax if eMax > 0 else 10) * 1.1)
+        if self.chk.thetaCMMax_deg:
+            thMax = self.chk.thetaCMMax_deg
+        else:
+            th = self.get("thetaCM")[self.sel]
+            thMax = min(180.0, 10 * math.ceil(float(th.max()) / 10 + 1e-9)) if len(th) else 50.0
+        heavy = (R.heavyA, R.heavyZ) if R else None
+        return {"name": self.reactions.get(r, f"rID {r}"), "R": R, "arrays": arrays, "levels": levels,
+                "z": (zlo, zhi), "eMax": eMax, "thMax": thMax, "heavy": heavy,
+                "maxPerp": max([A.perp for A in arrays] + [1.0]),
+                "recIn": cfg.recoil_innerR if cfg else 0.0, "recOut": cfg.recoil_outerR if cfg else 50.0,
+                "recPos": cfg.recoil_pos if cfg else 0.0,
+                "recPosExtra": list(getattr(cfg, "extra_recoil_pos", [])) if cfg else [], "B": cfg.B_T if cfg else 0.0}
+
+    def _missing(self, ax, names):
+        ax.set_axis_off()
+        ax.text(0.5, 0.5, "not in this file: " + ", ".join(names), ha="center", va="center", color=TEXT2,
+                fontsize=8, transform=ax.transAxes)
+
+    def _h2(self, ax, x, y, xr, yr, title, xl, yl, bins=200):
+        m = self.sel & np.isfinite(x) & np.isfinite(y)
+        if xr[0] >= xr[1]:
+            xr = (xr[0] - 1, xr[0] + 1)
+        if yr[0] >= yr[1]:
+            yr = (yr[0] - 1, yr[0] + 1)
+        if m.any():
+            ax.hist2d(x[m], y[m], bins=bins, range=[xr, yr], cmap=BLUES, norm=LogNorm(), cmin=1)
+        ax.set_xlim(xr)
+        ax.set_ylim(yr)
+        ax.set_title(title)
+        ax.set_xlabel(xl)
+        ax.set_ylabel(yl)
+
+    def _range(self, v):
+        v = v[self.sel & np.isfinite(v)]
+        return (float(v.min()), float(v.max())) if len(v) else (0.0, 1.0)
+
+    def _pad(self, ax, name, ctx):
+        need = [b for b in PAD_BRANCHES.get(name, []) if b not in ("ExCal_E", "ExCal_XY", "ExCal_EXY")]
+        miss = [b for b in need if self.get(b) is None]
+        if miss and name != "pBeamXY":
+            return self._missing(ax, miss)
+        G = self.get
+        z, eMax, thMax = ctx["z"], ctx["eMax"], ctx["thMax"]
+        ro, el = ctx["recOut"], self.chk.elumMax_mm
+        if name == "pEZ":
+            names = ", ".join(f"{A.name} @ {A.firstPos:g} mm" for A in ctx["arrays"])
+            self._h2(ax, G("z"), G("e"), z, (0, eMax), f"e–z [gated] {names}", "z [mm]", "e [MeV]")
+            if self.chk.kinematicLines and ctx["R"] is not None:
+                # the levels' e-z curves, as the EZCurve graphs SimTransfer saves (one per array reached)
+                K = kinematics.Kinematics(self.cfg, ctx["R"])
+                for A in ctx["arrays"]:
+                    for Ex in ctx["levels"]:
+                        zz, ee = K.ez_curve(Ex, A.perp, n=100)
+                        ax.plot(zz, ee, color=SERIES[7], lw=0.9)
+                ax.set_xlim(z)
+                ax.set_ylim(0, eMax)
+        elif name in ("pRecoilXY", "pRecoilXY1", "pRecoilXY2"):
+            k = name[len("pRecoilXY"):]
+            if k:   # extra recoil plane k (extraRecoil.pos_mm[k-1])
+                ex = ctx["recPosExtra"]
+                at = f" @ {ex[int(k) - 1]:.0f} mm" if int(k) <= len(ex) else " (no such plane in config)"
+            else:
+                at = f" @ {ctx['recPos']:.0f} mm"
+            self._h2(ax, G("xRecoil" + k), G("yRecoil" + k), (-ro, ro), (-ro, ro),
+                     f"recoil{('-' + k) if k else ''} x–y [gated]{at}", "x [mm]", "y [mm]")
+            if not k:
+                for rad in (ctx["recIn"], ro):
+                    ax.add_patch(matplotlib.patches.Circle((0, 0), rad, fill=False, ec=NEUTRAL, lw=1))
+            ax.set_aspect("equal", adjustable="box")
+        elif name == "pThetaCM":
+            th, ex = G("thetaCM"), G("ExID")
+            lv = ctx["levels"]
+            for h, Ex in enumerate(lv):
+                m = self.sel & (ex == h)
+                ax.hist(th[m], bins=200, range=(0, thMax), histtype="step", color=series_color(h, len(lv)), lw=1.3,
+                        label=f"Ex = {Ex:g} MeV")
+            ax.set_xlim(0, thMax)
+            ax.set_title("θCM [gated]")
+            ax.set_xlabel("θCM [deg]")
+            ax.set_ylabel("count")
+            if 1 < len(lv) <= len(SERIES):
+                ax.legend(fontsize=7)
+        elif name == "pExCal":
+            lv = ctx["levels"] or [0.0]
+            lo, hi = min(lv), max(lv)
+            pad = 1 if hi - lo < 1 else (hi - lo) * 0.3
+            lo, hi = lo - pad, hi + pad
+            if self.chk.exRange_MeV:
+                lo, hi = self.chk.exRange_MeV
+            x = G("ExCal")[self.sel]
+            opts = self.chk.pExCal_option
+            do_fit = "fit" in opts
+            fit_lv = ctx["levels"] or []
+
+            def draw(v, color, label):
+                v = v[np.isfinite(v)]
+                if do_fit and fit_lv:
+                    fits = fit_levels(v, fit_lv, lo, hi)
+                    label += fwhm_text(fits)
+                    for f in fits:
+                        if f is not None:
+                            xx = np.linspace(f[0] - 3 * f[1], f[0] + 3 * f[1], 120)
+                            ax.plot(xx, f[2] * np.exp(-0.5 * ((xx - f[0]) / f[1]) ** 2), color=color, lw=0.9, ls="--")
+                ax.hist(v, bins=400, range=(lo, hi), histtype="step", color=color, lw=1.2, label=label)
+
+            draw(x, SERIES[0], "ExCal (nominal, analysis)")
+            notes = []
+            for k, o in enumerate(("E", "XY", "EXY")):
+                if o not in opts:
+                    continue
+                what, need = EXCAL_VARIANTS[o]
+                v = G("ExCal_" + o)
+                if v is None:
+                    notes.append(f"ExCal_{o}: not in file (needs {need})")
+                    continue
+                draw(v[self.sel], SERIES[k + 1], f"ExCal_{o} ({what})")
+            if opts:
+                ax.legend(fontsize=7 if not do_fit else 6, loc="upper right", title="\n".join(notes) or None,
+                          title_fontsize=6)
+                ax.set_ylim(top=ax.get_ylim()[1] * 1.6)   # headroom for the legend
+            ax.set_xlim(lo, hi)
+            ax.set_title("calculated Ex [gated]")
+            ax.set_xlabel("Ex [MeV]")
+            ax.set_ylabel(f"count / {(hi - lo) / 400 * 1000:.1f} keV")
+            for label, S in separation_energies(ctx["heavy"]):
+                if lo < S < hi:
+                    ax.axvline(S, color=NEUTRAL, lw=1, ls="--")
+                    ax.text(S, 0.95, f" {label}", transform=ax.get_xaxis_transform(), va="top", fontsize=8, color=TEXT2)
+        elif name == "pArrayXY":
+            m = ctx["maxPerp"] * 1.5
+            self._h2(ax, G("xArray"), G("yArray"), (-m, m), (-m, m), "array x–y [gated]", "x [mm]", "y [mm]")
+            ax.set_aspect("equal", adjustable="box")
+        elif name == "pInfo":
+            ax.set_axis_off()
+            gate = self.chk.gate
+            parts = [p.strip() for p in gate.split("&&")] if len(gate) > 30 else [gate]
+            text = [ctx["name"], "B field " + ("out of plane" if ctx["B"] > 0 else "into plane") + f" ({ctx['B']:g} T)",
+                    "", "gate:"] + ["   " + p + (" &&" if k < len(parts) - 1 else "") for k, p in enumerate(parts)]
+            ax.text(0.02, 0.95, "\n".join(text), va="top", family="monospace", fontsize=9, transform=ax.transAxes)
+        elif name == "pElum1XY":
+            self._h2(ax, G("xElum1"), G("yElum1"), (-el, el), (-el, el), "elum-1 x–y [gated]", "x [mm]", "y [mm]")
+            ax.set_aspect("equal", adjustable="box")
+        elif name == "pTDiffZ":
+            dt = G("t") - G("tB")
+            self._h2(ax, G("z"), dt, z, self._range(dt), "t(array) − t(recoil) vs z [gated]", "z [mm]", "Δt [ns]")
+        elif name == "pRecoilRThetaCM":
+            self._h2(ax, G("thetaCM"), G("rhoRecoil"), (0, 60), (0, ro), "recoil r vs θCM [gated]", "θCM [deg]", "recoil r [mm]")
+        elif name == "pRecoilRZ":
+            self._h2(ax, G("z"), G("rhoRecoil"), z, (0, ro), "recoil r vs z [gated]", "z [mm]", "recoil r [mm]")
+        elif name == "pEElum1R":
+            self._h2(ax, G("rhoElum1"), G("Tb"), (0, el), (0, eMax), "elum-1 E vs r [gated]", "r [mm]", "E [MeV]")
+        elif name == "pRecoilRTR":
+            self._h2(ax, G("TB"), G("rhoRecoil"), self._range(G("TB")), (0, ro), "recoil r vs recoil E [gated]",
+                     "recoil E [MeV]", "recoil r [mm]")
+        elif name == "pThetaCM_Z":
+            self._h2(ax, G("z"), G("thetaCM"), z, (0, thMax), "θCM vs z [gated]", "z [mm]", "θCM [deg]")
+        elif name == "pElum1RThetaCM":
+            th, rho = G("thetaCM"), G("rhoElum1")
+            self._h2(ax, th, rho, (0, thMax), (0, el), "elum-1 r vs θCM [gated]", "θCM [deg]", "elum-1 r [mm]", bins=(400, 200))
+            m = self.sel & np.isfinite(th) & np.isfinite(rho) & (rho >= 0) & (rho <= el)
+            hist, edges = np.histogram(th[m], bins=400, range=(0, thMax))
+            centers, rel = 0.5 * (edges[1:] + edges[:-1]), thMax / 400
+            xs, old = [], 0
+            for k, y in enumerate(hist):
+                if (old == 0 and y > 0) or (old > 0 and y == 0):
+                    xs.append(centers[k])
+                old = y
+            if len(xs) % 2:
+                xs.append(thMax)
+
+            def solid(a, b):
+                return 2 * math.pi * (math.cos(math.radians(a)) - math.cos(math.radians(b)))
+            acc = sum(solid(xs[k], xs[k + 1]) for k in range(0, len(xs), 2))
+            e1 = sum(solid(xs[k] - rel, xs[k + 1] + rel) for k in range(0, len(xs), 2))
+            e2 = sum(solid(xs[k] + rel, xs[k + 1] - rel) for k in range(0, len(xs), 2))
+            for x in xs:
+                ax.text(x, el / 2, f"{x:.2f}", rotation=90, fontsize=7, color=TEXT2, ha="center")
+            ax.text(0.03, 0.05, f"accp. = {acc * 1000:.2f}({(e1 - e2) * 1000 / 2:.2f}) msr", transform=ax.transAxes, fontsize=8)
+        elif name == "pBeamXY":
+            if G("beamX") is None:
+                ax.set_axis_off()
+                ax.text(0.05, 0.5, "beam on axis, no spot\n(beam x_mm, y_mm, *_sigma_mm = 0)", fontsize=9,
+                        color=TEXT2, transform=ax.transAxes)
+            else:
+                self._h2(ax, G("beamX"), G("beamY"), (-10, 10), (-10, 10), "reaction vertex (beam spot) [gated]", "x [mm]", "y [mm]")
+                ax.set_aspect("equal", adjustable="box")
+        elif name == "pExCalBudget":
+            ex = G("Ex")
+            labels = {"ExCal": "nominal (analysis)", "ExCal_E": "true beam E", "ExCal_XY": "true vertex",
+                      "ExCal_EXY": "true E + vertex"}
+            k = 0
+            for b, lab in labels.items():
+                v = G(b)
+                if v is None:
+                    continue
+                d = (v - ex)[self.sel]
+                d = d[np.isfinite(d) & (np.abs(d) <= 0.5)]      # sigma inside the axis, as TH1::GetStdDev
+                ax.hist(d, bins=200, range=(-0.5, 0.5), histtype="step", color=SERIES[k], lw=1.3,
+                        label=f"{lab}: σ = {np.std(d) * 1000 if len(d) else 0:.0f} keV")
+                k += 1
+            ax.set_title("Ex resolution budget [gated]")
+            ax.set_xlabel("Ex_rec − Ex [MeV]")
+            ax.set_ylabel("count")
+            ax.legend(fontsize=7)
+        elif name == "pHitID":
+            # every event of the reaction (not gated: the gate usually asks for hit == 1), log y; the
+            # meanings come from the file's hitMeaning (HELIOS::AcceptanceCodeToMsg), -404 from SimTransfer
+            h = G("hit")[self.inR]
+            codes, counts = np.unique(h[np.isfinite(h)].astype(int), return_counts=True) if len(h) else ([], [])
+            meaning = dict(self.hit_meaning)
+            meaning.setdefault(HIT_NO_ENERGY, "no kinetic energy (kinematically forbidden)")
+            order = sorted(range(len(codes)), key=lambda k: -int(codes[k]))      # 1, 0, -1, ... -404
+            xs = np.arange(len(order))
+            ax.bar(xs, [counts[k] for k in order], color=SERIES[0], width=0.7)
+            ax.set_yscale("log")
+            ax.set_xticks(xs, [str(int(codes[k])) for k in order], fontsize=7)
+            ax.set_title("hit codes [all events]")
+            ax.set_ylabel("count")
+            tot = max(int(np.sum(counts)) if len(counts) else 0, 1)
+            ax.text(0.98, 0.97, "\n".join(f"{int(codes[k])}: {meaning.get(int(codes[k]), '?')} ({100 * counts[k] / tot:.1f} %)"
+                                          for k in order), transform=ax.transAxes, ha="right", va="top", fontsize=6,
+                    color=TEXT2)
+        else:   # pEmpty
+            ax.set_axis_off()
+
+    def simchecker(self):
+        if not self.path:
+            return
+        ce = self.checker
+        if ce.path is not None and not ce.path.is_file() and ce.cfg is not None:
+            ce.save()                          # the template, so that ROOT has a file to read
+        if ce.path is None or not ce.maybe_save() or not ce.path.is_file():
+            QtWidgets.QMessageBox.warning(self, "SimChecker", "save simChecker.jsonc first (Simulate tab)")
+            return
+        macro = REPO / "cleopatra" / "SimChecker.C"
+        ok = QtCore.QProcess.startDetached("root", ["-l", f'{macro}+("{self.path}", "{ce.path}")'], str(self.path.parent))
+        if not (ok[0] if isinstance(ok, tuple) else ok):
+            QtWidgets.QMessageBox.warning(self, "SimChecker", "could not start root (is ROOT on PATH?)")
+
+
+def separation_energies(heavy):
+    """[(label, MeV)] Sn, Sp, S2n, Sa of the heavy recoil (nucdata.separation_energies, as ClassIsotope.h)."""
+    if not heavy:
+        return []
+    import nucdata
+    S = nucdata.separation_energies(*heavy)
+    return [(k, S[k]) for k in ("Sn", "Sp", "S2n", "Sa") if k in S]
+
+
+# ================================================================= Levels tab
+def spread_labels(ys, gap, lo):
+    """Label heights near ys (sorted), at least gap apart and not below lo (PtolemyGUI's ExWindow idea)."""
+    out = list(ys)
+    for _ in range(4 * len(out) + 10):
+        moved = False
+        for k in range(1, len(out)):
+            d = out[k] - out[k - 1]
+            if d < gap - 1e-12:
+                out[k - 1] -= (gap - d) / 2
+                out[k] += (gap - d) / 2
+                moved = True
+        if out and out[0] < lo:
+            shift = lo - out[0]
+            out = [y + shift for y in out]
+        if not moved:
+            break
+    return out
+
+
+class LevelsTab(QtWidgets.QWidget):
+    """IAEA level schemes, like PtolemyGUI's Ex window: one column per nucleus (any number side by side),
+    one line per level, "Ex, Jπ" labels spread so they do not overlap, Sn / Sp / Sα of that nucleus, and
+    its name in big type underneath. Settings on the left, the plot on the right."""
+    S_COLORS = {"Sn": SERIES[1], "Sp": SERIES[0], "Sa": SERIES[6]}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setup = None                    # SetupTab, set by MainWindow (where the IAEA cache is)
+        self.iaea = {}                       # (A, Z) -> [nucdata.Level] (all of them), or [] after an error
+        self.errors = {}                     # (A, Z) -> message
+        self.sources = {}                    # (A, Z) -> "cache" / "fetched"
+        self._worker = None
+        self.auto = True                     # the list follows the config's heavy recoils until you edit it
+
+        self.lst = QtWidgets.QListWidget()
+        self.lst.setToolTip("the nuclei drawn, left to right; drag to reorder")
+        self.lst.setDragDropMode(QtWidgets.QAbstractItemView.DragDropMode.InternalMove)
+        self.lst.model().rowsMoved.connect(lambda *_: self._edited())
+        self.ed_nuc = QtWidgets.QLineEdit()
+        self.ed_nuc.setPlaceholderText("e.g. 33Si")
+        self.ed_nuc.returnPressed.connect(self.add)
+        b_add = QtWidgets.QPushButton("Add")
+        b_add.clicked.connect(self.add)
+        b_del = QtWidgets.QPushButton("Remove")
+        b_del.clicked.connect(self.remove)
+        b_cfg = QtWidgets.QPushButton("Heavy recoils of config.jsonc")
+        b_cfg.setToolTip("the list = the heavy recoil of every enabled reaction")
+        b_cfg.clicked.connect(self.from_config)
+        self.sp_max = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=40, value=6.0, singleStep=0.5, suffix=" MeV")
+        self.cmb_flt = QtWidgets.QComboBox()
+        self.cmb_flt.addItems(["all", "known", "+all", "-all", "+", "-"])
+        self.cmb_flt.setToolTip("all; known (firm Jπ); +all / -all (that parity, also tentative); + / - (firm Jπ, that parity)")
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        add_row = QtWidgets.QHBoxLayout()
+        add_row.addWidget(self.ed_nuc, 1)
+        add_row.addWidget(b_add)
+        g_nuc = QtWidgets.QGroupBox("Nuclei")
+        gl = QtWidgets.QVBoxLayout(g_nuc)
+        gl.addLayout(add_row)
+        gl.addWidget(self.lst, 1)
+        r2 = QtWidgets.QHBoxLayout()
+        r2.addWidget(b_del)
+        r2.addWidget(b_cfg)
+        gl.addLayout(r2)
+        g_set = QtWidgets.QGroupBox("IAEA levels")
+        form = QtWidgets.QFormLayout(g_set)
+        form.addRow("Ex ≤", self.sp_max)
+        form.addRow("filter", self.cmb_flt)
+        note = QtWidgets.QLabel("From the cache (iaea/ next to the config) first; the network only for a nucleus "
+                                "not cached yet.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {TEXT2}")
+        form.addRow(note)
+        left = QtWidgets.QWidget()
+        ll = QtWidgets.QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(g_nuc, 2)
+        ll.addWidget(g_set)
+        ll.addWidget(self.status, 1)
+        self.plot = PlotPanel(figsize=(8, 7))
+        split = QtWidgets.QSplitter()
+        split.addWidget(left)
+        split.addWidget(self.plot)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([300, 1100])
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(split)
+
+        self.timer = QtCore.QTimer(self, singleShot=True, interval=250)
+        self.timer.timeout.connect(self.redraw)
+        for sig in (self.sp_max.valueChanged, self.cmb_flt.currentIndexChanged):
+            sig.connect(lambda *_: self.timer.start())
+        self.plot.canvas.mpl_connect("resize_event", lambda ev: self.timer.start())
+        self.dirty = True
+        self.cfg = None
+
+    # ---- the list of nuclei
+    def nuclei(self):
+        """[(A, Z)] in list order."""
+        return [tuple(self.lst.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.lst.count())]
+
+    def _put(self, az):
+        import nucdata
+        if az in self.errors:                    # failed before (e.g. offline): try again
+            self.errors.pop(az)
+            self.iaea.pop(az, None)
+        if az in self.nuclei():
+            return False
+        it = QtWidgets.QListWidgetItem(nucdata.MassTable().name(*az))
+        it.setData(Qt.ItemDataRole.UserRole, list(az))
+        self.lst.addItem(it)
+        return True
+
+    def add(self):
+        import nucdata
+        mt = nucdata.MassTable()
+        name = self.ed_nuc.text().strip()
+        az = mt.lookup(name) if name else None
+        if not az or not mt.has(*az):
+            self.status.setText(f'<span style="color:#ec4647">{_html(name or "(empty)")}: not in the mass table</span>')
+            return
+        self._put(tuple(az))
+        self.ed_nuc.clear()
+        self._edited()
+
+    def remove(self):
+        for it in self.lst.selectedItems():
+            self.lst.takeItem(self.lst.row(it))
+        self._edited()
+
+    def _edited(self):
+        self.auto = False
+        self.dirty = True
+        self.timer.start()
+
+    def from_config(self):
+        self.auto = True
+        self.lst.clear()
+        for R in (self.cfg.reactions if self.cfg else []):
+            if R.enabled:
+                self._put((R.heavyA, R.heavyZ))
+        mx = max([lv[0] for R in (self.cfg.reactions if self.cfg else []) if R.enabled for lv in R.levels] + [0.0])
+        if mx + 1 > self.sp_max.value():
+            self.sp_max.setValue(min(40.0, float(np.ceil(mx + 1))))
+        self.dirty = True
+        self.timer.start()
+
+    def set_config(self, cfg):
+        if cfg is None:
+            return
+        self.cfg = cfg
+        if self.auto:
+            self.from_config()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self.dirty:
+            self.timer.start()
+
+    # ---- IAEA, one nucleus at a time in a thread
+    def _load_next(self):
+        if self._worker is not None:
+            return
+        todo = [az for az in self.nuclei() if az not in self.iaea]
+        if not todo:
+            return
+        az = todo[0]
+        import nucdata
+        src = str(self.setup.path) if (self.setup and self.setup.path) else None
+
+        def job():
+            info = {}
+            lv = nucdata.iaea_levels(az[0], az[1], nucdata.MassTable(), cache=nucdata.cache_dir(src), info=info)
+            return lv, info
+
+        self._worker = Worker(job, self)
+        self._worker.finished_with.connect(lambda res, err: self._loaded(az, res, err))
+        self._worker.start()
+
+    def _loaded(self, az, res, err):
+        self._worker = None
+        if err is not None:
+            self.iaea[az] = []
+            self.errors[az] = str(err)
+        else:
+            self.iaea[az] = res[0]
+            self.sources[az] = "fetched from IAEA" if res[1].get("fetched") else "cache"
+        self.redraw()
+
+    # ---- drawing
+    def redraw(self):
+        if not self.isVisible():                 # nothing is loaded or drawn until the tab is shown
+            self.dirty = True
+            return
+        self.dirty = False
+        import nucdata
+        mt = nucdata.MassTable()
+        fig = self.plot.fig
+        fig.clear()
+        ax = fig.add_subplot()
+        nuc = self.nuclei()
+        if not nuc:
+            ax.text(0.5, 0.5, "add a nucleus on the left (e.g. 33Si)", ha="center", va="center", color=TEXT2,
+                    transform=ax.transAxes)
+            ax.set_axis_off()
+            self.plot.canvas.draw_idle()
+            self.status.setText("")
+            return
+        self._load_next()
+        mx = self.sp_max.value()
+        lo, hi = -0.13 * mx, mx * 1.03                   # room for the big name underneath
+        ax.set_ylim(lo, hi)
+        SW, W, G = 0.55, 1.0, 1.15                       # S labels | level lines | Ex, Jπ labels
+        pitch = SW + W + G
+        ax.set_xlim(-0.05, len(nuc) * pitch)
+        fig.canvas.draw()                                 # the axes size, for the label spacing
+        hpx = max(ax.get_window_extent().height, 50)
+        fs = 9 if len(nuc) <= 3 else 8
+        gap = (fs * 1.35) / hpx * (hi - lo)
+        lines = []
+        for c, az in enumerate(nuc):
+            x0 = c * pitch + SW
+            A, Z = az
+            name = mt.name(A, Z)
+            sym = re.sub(r"^\d+", "", name)
+            ax.text(x0 + W / 2, lo + 0.035 * (hi - lo), f"$^{{{A}}}${sym}", ha="center", va="bottom",
+                    fontsize=2.5 * 10, color="#222222")
+            S = nucdata.separation_energies(A, Z, mt)
+            for k, color in self.S_COLORS.items():
+                if k in S and 0 <= S[k] <= hi:
+                    ax.plot([x0 - SW + 0.05, x0 + W], [S[k], S[k]], color=color, lw=1.0, ls="--")
+                    ax.text(x0 - SW + 0.05, S[k], f"{k.replace('Sa', 'Sα')} {S[k]:.3f}", color=color,
+                            fontsize=fs - 1, va="bottom")
+            if az not in self.iaea:
+                ax.text(x0 + W / 2, mx / 2, "loading…", ha="center", color=TEXT2)
+                lines.append(f"<b>{name}</b>: loading IAEA levels…")
+                continue
+            if az in self.errors:
+                ax.text(x0 + W / 2, mx / 2, "no IAEA levels", ha="center", color="#ec4647")
+                lines.append(f'<b>{name}</b>: <span style="color:#ec4647">{_html(self.errors[az])}</span>')
+                continue
+            lv = sorted((L.Ex, L.jp or "") for L in nucdata.filter_levels(self.iaea[az], self.cmb_flt.currentText(), mx))
+            ys = spread_labels([e for e, _ in lv], gap, 0.0 - gap / 2)
+            for (e, jp), y in zip(lv, ys):
+                ax.plot([x0, x0 + W], [e, e], color="#222222", lw=1.2, solid_capstyle="butt")
+                ax.plot([x0 + W, x0 + W + 0.08, x0 + W + 0.16], [e, y, y], color=NEUTRAL, lw=0.7)
+                ax.text(x0 + W + 0.18, y, f"{e:.3f}" + (f", {jp}" if jp else ""), va="center", fontsize=fs, color="#222222")
+            lines.append(f"<b>{name}</b>: {len(lv)} of {len(self.iaea[az])} level(s) ({self.sources.get(az, '')}); "
+                         + ", ".join(f"{k.replace('Sa', 'Sα')} = {v:.3f}" for k, v in S.items()) + " MeV")
+        ax.set_ylabel("Ex [MeV]")
+        ax.set_xticks([])
+        ax.grid(False)
+        for sp in ("top", "right", "bottom"):
+            ax.spines[sp].set_visible(False)
+        ax.spines["left"].set_bounds(0, hi)
+        ax.set_yticks([t for t in ax.get_yticks() if 0 <= t <= hi])
+        self.status.setText("<br>".join(lines))
+        self.plot.remember_view()
+        self.plot.canvas.draw_idle()
+
+
+# ================================================================= main window
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, config):
+        super().__init__()
+        self.tabs = QtWidgets.QTabWidget()
+        self.setup = SetupTab(config)
+        self.kin = KinematicsTab()
+        self.kin.setup = self.setup
+        self.dwba = DwbaTab()
+        self.dwba.setup = self.setup
+        self.lev = LevelsTab()
+        self.lev.setup = self.setup
+        self.sim = SimulateTab(self.setup, self.dwba)
+        self.res = SimResultTab(self.setup, self.sim.checker)
+        for w, name in [(self.setup, "Setup"), (self.kin, "Kinematics"), (self.lev, "Levels"), (self.dwba, "DWBA"),
+                        (self.sim, "Simulate"), (self.res, "Sim Result")]:
+            self.tabs.addTab(w, name)
+        self.setCentralWidget(self.tabs)
+
+        self.setup.config_changed.connect(self._config_changed)
+        self.setup.path_changed.connect(self._path_changed)
+        self.setup.editor.document().modificationChanged.connect(lambda _: (self._title(), self.kin._update_status()))
+        self.sim.finished_ok.connect(self._sim_done)
+        self.sim.request_tab.connect(self.tabs.setCurrentWidget)
+        self.dwba.use_in_sim.connect(self._use_dwba)
+        self._path_changed(self.setup.path)
+        self._config_changed(self.setup.cfg, self.setup.raw)
+        self.resize(2000, 1000)
+
+    def _title(self):
+        mod = " *" if self.setup.editor.document().isModified() else ""
+        self.setWindowTitle(f"SolSim — {self.setup.path}{mod}")
+
+    def _config_changed(self, cfg, raw):
+        self.kin.set_config(cfg)
+        self.lev.set_config(cfg)
+        self.sim.set_config(cfg, raw)
+
+    def _path_changed(self, path):
+        self._title()
+        self.sim.set_path(path)
+        d = Path(path).parent
+        self.dwba.load(d / "DWBA" if (d / "DWBA").is_file() else REPO / "working" / "DWBA")
+        if (d / "transfer.root").is_file() and self.res.path is None:
+            self.res.load(d / "transfer.root")
+
+    def _sim_done(self, out):
+        self.res.load(out)
+        self.tabs.setCurrentWidget(self.res)
+
+    def _use_dwba(self, root):
+        self.sim.use_dwba(root)
+        self.tabs.setCurrentWidget(self.sim)
+
+    def closeEvent(self, ev):
+        if self.sim.proc.running() or self.dwba.proc.running():
+            r = QtWidgets.QMessageBox.question(self, "SolSim", "A run is still going. Stop it and quit?")
+            if r != QtWidgets.QMessageBox.StandardButton.Yes:
+                ev.ignore()
+                return
+            self.sim.proc.stop()
+            self.dwba.proc.stop()
+        if not (self.setup.maybe_save() and self.dwba.maybe_save() and self.sim.checker.maybe_save()):
+            ev.ignore()
+            return
+        ev.accept()
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    import argparse
+    ap = argparse.ArgumentParser(prog="solsim", description="SOLARIS simulation GUI")
+    ap.add_argument("file", nargs="?", help="config.jsonc (default ./config.jsonc, then working/config.jsonc)")
+    ap.add_argument("--screenshot", metavar="DIR", help=argparse.SUPPRESS)    # tests: save each tab as PNG, quit
+    args = ap.parse_args(argv)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
+    app.setApplicationName("SolSim")
+    w = MainWindow(default_file(args.file, "config.jsonc"))
+    w.show()
+    if args.screenshot:
+        out = Path(args.screenshot)
+        out.mkdir(parents=True, exist_ok=True)
+        for i in range(w.tabs.count()):
+            w.tabs.setCurrentIndex(i)
+            app.processEvents()
+            w.grab().save(str(out / f"{i}_{w.tabs.tabText(i)}.png"))
+        return 0
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

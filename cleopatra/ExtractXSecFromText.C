@@ -6,6 +6,11 @@
  *  save as  *.root for distribution
  * 
  *  save *.Ex.txt for excitation energies and total X-section 
+ *
+ *  Input: "#" comment lines (one may be "# reaction: 32Si(d,p)33Si", the name SimTransfer
+ *  matches), a column-name line "angle Ex=0.000 Ex=1.200 ...", then one row per angle [deg]
+ *  with d.s.c. [mb/sr] per Ex column. Output .root has thetaCM_TGraph, thetaCM_TF1, ExList,
+ *  ReactionList like ExtractXSec, so it can be the DWBA input of SimTransfer.
  * -----------------------------------------------------
  *  This program will call the root library and compile in g++
  *  compilation:
@@ -36,6 +41,6 @@ int main (int argc, char *argv[]) {
   }
 
   string readFile = argv[1];
-  ExtractXSecFromText(readFile);
+  return ExtractXSecFromText(readFile);
 
 } 

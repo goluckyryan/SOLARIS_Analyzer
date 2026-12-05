@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <set>
@@ -181,6 +182,9 @@ inline Isotope LookUpAZ(int A, int Z, Obj & where, const std::string & what){
 
 inline void Require(bool ok, Obj & o, const std::string & key, const std::string & msg){ if( !ok ) o.FailKey(key, msg); }
 
+/// "%g", as Python's f"{x:g}" (used in file names both languages must agree on)
+inline std::string Fmt_g(double x){ char b[64]; snprintf(b, sizeof(b), "%g", x); return b; }
+
 } // namespace configcheck
 
 
@@ -214,6 +218,16 @@ public:
     for( int i = 0; i < lines->GetSize(); i++ ){ text += lines->At(i)->GetName(); text += "\n"; }
     return LoadText(text, source);
   }
+
+  /// the target material from "target.compound" (default: the pure target isotope)
+  struct Component { std::string name; int A, Z; double count; };
+  std::vector<Component> material;
+  std::string materialName;     /// e.g. "12C_d2", part of the stopping-table file names
+  std::string stoppingSource;   /// "pycatima" (derived names) or "tables" (explicit paths in the config)
+
+  /// stopping table of an ion in the target material, relative to the config's folder
+  /// (written by `Solaris stopping`): "stopping/<ion>_in_<material>.txt"
+  std::string StoppingTable(const std::string & ion) const { return "stopping/" + ion + "_in_" + materialName + ".txt"; }
 
   /// the reactions' names, e.g. "32Si(d,p)33Si", indexed like reaction.recoil
   std::vector<std::string> ReactionNames() const {
@@ -255,6 +269,7 @@ inline void Config::Fill(const jsonc::json & root){
     R.beamEnergySigma = b.Num("E_sigma_MeVu", 0);
     R.beamTheta       = b.Num("theta_mrad", 0);
     R.beamThetaSigma  = b.Num("theta_sigma_mrad", 0);
+    R.beamPhi         = b.Num("phi_mrad", 0);
     R.beamX           = b.Num("x_mm", 0);
     R.beamXSigma      = b.Num("x_sigma_mm", 0);
     R.beamY           = b.Num("y_mm", 0);
@@ -275,9 +290,45 @@ inline void Config::Fill(const jsonc::json & root){
     R.targetDensity      = t.Num("density_gcm3");
     R.targetThickness    = t.Num("thickness_cm");
     R.isTargetScattering = t.Bool("scattering", false);
-    R.beamStoppingPowerFile = t.Str("beamStopping", "");
     Require(R.targetDensity > 0, t, "density_gcm3", "must be > 0");
     Require(R.targetThickness >= 0, t, "thickness_cm", "must be >= 0");
+
+    /// the target material: [[name, count], ...] with mass-table names (so D and H are distinct),
+    /// e.g. CD2 = [["12C", 1], ["d", 2]]. Default: the pure target isotope. It names the stopping tables.
+    material.clear();
+    if( t.Has("compound") ){
+      const jsonc::json & cj = t.Array("compound");
+      if( cj.empty() ) t.FailKey("compound", "needs at least one [name, count]");
+      bool hasTarget = false;
+      for( size_t i = 0; i < cj.size(); i++ ){
+        const std::string where = "compound[" + std::to_string(i) + "]";
+        if( !cj[i].is_array() || cj[i].size() != 2 || !cj[i][0].is_string() || !cj[i][1].is_number() )
+          t.FailKey(where, "must be [\"name\", count], e.g. [\"d\", 2]");
+        Isotope iso = LookUp(cj[i][0].get<std::string>(), t, where);
+        double n = cj[i][1].get<double>();
+        Require(n > 0, t, where, "count must be > 0");
+        if( iso.A == R.targetA && iso.Z == R.targetZ ) hasTarget = true;
+        material.push_back({iso.Name, iso.A, iso.Z, n});
+      }
+      Require(hasTarget, t, "compound", "does not contain the target isotope \"" + R.target.Name + "\"");
+    }else{
+      t.Known("compound");
+      material.push_back({R.target.Name, R.targetA, R.targetZ, 1.0});
+    }
+    materialName = "";
+    for( const auto & m : material ) materialName += (materialName.empty() ? "" : "_") + m.name + (m.count == 1 ? "" : Fmt_g(m.count));
+
+    /// where the stopping tables come from: "pycatima" (default; `Solaris stopping` writes them under
+    /// derived names) or "tables" (your own files, SRIM output or the solaris format, by explicit path)
+    stoppingSource = t.OneOf("stopping", {"pycatima", "tables"}, "pycatima");
+    if( stoppingSource == "tables" ){
+      R.beamStoppingPowerFile = t.Str("beamTable");
+      Require(!R.beamStoppingPowerFile.empty(), t, "beamTable", "must not be empty");
+    }else{
+      if( t.Has("beamTable") ) t.FailKey("beamTable", "is only used with \"stopping\": \"tables\"");
+      t.Known("beamTable");
+      R.beamStoppingPowerFile = StoppingTable(R.beam.Name);
+    }
     t.Done();
   }
 
@@ -391,7 +442,6 @@ inline void Config::Fill(const jsonc::json & root){
     const jsonc::json & list = top.Array("reactions");
     if( list.empty() ) top.FailKey("reactions", "needs at least one reaction");
 
-    int nNumberWeight = 0, nDWBAWeight = 0;
     std::set<std::string> seenNames;
 
     for( size_t i = 0; i < list.size(); i++ ){
@@ -409,22 +459,25 @@ inline void Config::Fill(const jsonc::json & root){
       rec.enabled = r.Bool("enabled", true);
       rec.side    = r.OneOf("side", {"both", "upstream", "downstream"}, "both");
 
+      /// relative yield between reactions, used only without DWBA (with DWBA: the cross-sections)
       if( r.Has("weight") && r.Raw("weight").is_string() ){
-        if( r.Str("weight") != "DWBA" ) r.FailKey("weight", "must be a number or \"DWBA\"");
-        rec.weightFromDWBA = true;
-        rec.weight = 0;
-      }else{
-        rec.weight = r.Num("weight", 1.0);
-        Require(rec.weight > 0, r, "weight", "must be > 0 (use \"enabled\": false to switch a reaction off)");
+        r.FailKey("weight", "must be a number (\"DWBA\" was removed: with a DWBA file the reactions' yields follow their DWBA cross-sections)");
       }
+      rec.weight = r.Num("weight", 1.0);
+      Require(rec.weight > 0, r, "weight", "must be > 0 (use \"enabled\": false to switch a reaction off)");
 
-      if( r.Has("stopping") ){
-        Obj s = r.Sub("stopping");
-        rec.lightStoppingPowerFile = s.Str("light", "");
-        rec.heavyStoppingPowerFile = s.Str("heavy", "");
-        s.Done();
+      if( stoppingSource == "tables" && (r.Has("tables") || rec.enabled) ){
+        Obj tb = r.Sub("tables");          /// required for enabled reactions with "stopping": "tables"
+        rec.lightStoppingPowerFile = tb.Str("light");
+        rec.heavyStoppingPowerFile = tb.Str("heavy");
+        Require(!rec.lightStoppingPowerFile.empty(), tb, "light", "must not be empty");
+        Require(!rec.heavyStoppingPowerFile.empty(), tb, "heavy", "must not be empty");
+        tb.Done();
       }else{
-        r.Known("stopping");
+        if( r.Has("tables") ) r.FailKey("tables", "is only used with \"stopping\": \"tables\" in target");
+        r.Known("tables");
+        rec.lightStoppingPowerFile = StoppingTable(rec.light.Name);
+        rec.heavyStoppingPowerFile = StoppingTable(heavy.Name);
       }
 
       if( r.Has("decay") ){
@@ -456,19 +509,12 @@ inline void Config::Fill(const jsonc::json & root){
         ex.Add(v[0], v[1], v[2], v[3]);
       }
 
-      /// iaea: used by `solaris config fetch-iaea` (Python) to add rows; checked here, not used
       if( r.Has("iaea") ){
-        Obj ia = r.Sub("iaea");
-        ia.OneOf("filter", {"+", "-", "known", "+all", "-all", "all"});
-        Require(ia.Num("maxEx") > 0, ia, "maxEx", "must be > 0");
-        Require(ia.Num("sigma", 0) >= 0, ia, "sigma", "must be >= 0");
-        ia.Done();
-      }else{
-        r.Known("iaea");
+        r.FailKey("iaea", "was removed: pick IAEA levels in SolSim's Kinematics tab (`Solaris solsim`) or list them with `Solaris levels <nuclide>`; delete this block");
       }
 
       if( rec.enabled && ex.ExList.empty() ){
-        r.Fail(rec.name + " has no levels (add rows to \"levels\", or fill them from IAEA with `solaris config fetch-iaea`)");
+        r.Fail(rec.name + " has no levels (add rows to \"levels\", e.g. from IAEA in SolSim's Kinematics tab)");
       }
       r.Done();
 
@@ -485,16 +531,12 @@ inline void Config::Fill(const jsonc::json & root){
         }
         if( !found ) r.FailKey("side", "\"" + rec.side + "\": no enabled array on that side for " + rec.name);
 
-        if( rec.weightFromDWBA ) nDWBAWeight++; else nNumberWeight++;
       }
 
       R.recoil.push_back(rec);
       R.exList.push_back(ex);
     }
 
-    if( nDWBAWeight > 0 && nNumberWeight > 0 ){
-      top.FailKey("reactions", "\"weight\": either all enabled reactions use \"DWBA\" or none (a number and a cross-section are not comparable)");
-    }
   }
 
   //================================================ simulation
@@ -515,11 +557,11 @@ inline void Config::Fill(const jsonc::json & root){
 inline void Config::Print() const {
   printf("===================================== %s\n", source.c_str());
   printf(" field   : B = %.3f T, bore = %.1f mm\n", detGeo.Bfield, detGeo.bore);
-  printf(" beam    : %s, Ex = %.3f MeV, %.3f +- %.3f MeV/u, theta %.2f +- %.2f mrad, spot (%.2f +- %.2f, %.2f +- %.2f) mm\n",
+  printf(" beam    : %s, Ex = %.3f MeV, %.3f +- %.3f MeV/u, theta %.2f, phi %.2f +- %.2f mrad, spot (%.2f +- %.2f, %.2f +- %.2f) mm\n",
          reaction.beam.Name.c_str(), reaction.beamEx, reaction.beamEnergy, reaction.beamEnergySigma,
-         reaction.beamTheta, reaction.beamThetaSigma, reaction.beamX, reaction.beamXSigma, reaction.beamY, reaction.beamYSigma);
-  printf(" target  : %s, %.4g g/cm3 x %.4g cm, scattering %s\n", reaction.target.Name.c_str(),
-         reaction.targetDensity, reaction.targetThickness, reaction.isTargetScattering ? "on" : "off");
+         reaction.beamTheta, reaction.beamPhi, reaction.beamThetaSigma, reaction.beamX, reaction.beamXSigma, reaction.beamY, reaction.beamYSigma);
+  printf(" target  : %s in %s, %.4g g/cm3 x %.4g cm, scattering %s (stopping: %s)\n", reaction.target.Name.c_str(), materialName.c_str(),
+         reaction.targetDensity, reaction.targetThickness, reaction.isTargetScattering ? "on" : "off", stoppingSource.c_str());
   for( const auto & A : detGeo.array ){
     printf(" array   : %-12s %-8s %s, detID %3d-%3d, %d x %d, z %8.2f .. %8.2f mm\n", A.name.c_str(), A.enable ? "enabled" : "off",
            A.firstPos < 0 ? "upstream  " : "downstream", A.firstDetID, A.firstDetID + A.numDet - 1, A.rowDet, A.colDet, A.zMin, A.zMax);
@@ -530,7 +572,7 @@ inline void Config::Print() const {
   }
   for( size_t i = 0; i < reaction.recoil.size(); i++ ){
     const Recoil & r = reaction.recoil[i];
-    std::string weight = r.weightFromDWBA ? "DWBA" : std::to_string(r.weight);
+    std::string weight = std::to_string(r.weight);
     std::string decay  = r.isDecay ? ", decay -> A=" + std::to_string(r.decayA) + " Z=" + std::to_string(r.decayZ) : "";
     printf(" reaction: %-18s %-8s side %-10s weight %s, %zu level(s)%s\n", r.name.c_str(), r.enabled ? "enabled" : "off", r.side.c_str(),
            weight.c_str(), reaction.exList[i].ExList.size(), decay.c_str());

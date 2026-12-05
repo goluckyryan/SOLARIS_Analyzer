@@ -63,6 +63,6 @@ int main (int argc, char *argv[]) {
   string ptolemyInFileName = argv[1];
   ptolemyInFileName += ".in";
   
-  InFileCreator( readFile, ptolemyInFileName, angMin, angMax, angStep);
+  return InFileCreator( readFile, ptolemyInFileName, angMin, angMax, angStep) == 1 ? 0 : 1;
 
 } 

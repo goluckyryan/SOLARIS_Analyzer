@@ -14,7 +14,7 @@ from pathlib import Path
 import jsonc
 import nucdata
 
-__all__ = ["load_file", "load_text", "Config"]
+__all__ = ["load_file", "load_text", "Config", "load_simchecker_text", "PLOT_NAMES"]
 
 
 def _edit_distance(a, b):
@@ -172,7 +172,7 @@ def _lookup_az(mt, A, Z, where, what):
 
 def load_text(text, source, allow_empty_levels=False, mass_table=None):
     """Parse and validate config.jsonc text. allow_empty_levels lets an enabled reaction have no levels
-    yet (used by `solaris config fetch-iaea`, which is about to add them)."""
+    yet (a design in SolSim's Kinematics tab, about to get levels)."""
     try:
         mt = mass_table or nucdata.MassTable()
     except FileNotFoundError as e:
@@ -198,8 +198,9 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     c.beam_isotope = b.str("isotope")
     c.beamA, c.beamZ = _lookup(mt, c.beam_isotope, b, "isotope")
     beamEx = b.num("Ex_MeV", 0)
+    c.beam_Ex_MeV = beamEx
     c.beam_E_MeVu = b.num("E_MeVu")
-    for k in ("E_sigma_MeVu", "theta_mrad", "theta_sigma_mrad", "x_mm", "x_sigma_mm", "y_mm", "y_sigma_mm"):
+    for k in ("E_sigma_MeVu", "theta_mrad", "theta_sigma_mrad", "phi_mrad", "x_mm", "x_sigma_mm", "y_mm", "y_sigma_mm"):
         setattr(c, "beam_" + k, b.num(k, 0))
     _require(c.beam_E_MeVu > 0, b, "E_MeVu", "must be > 0")
     _require(beamEx >= 0, b, "Ex_MeV", "must be >= 0")
@@ -210,20 +211,53 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     # ---- target
     t = top.sub("target")
     c.targetA, c.targetZ = _lookup(mt, t.str("isotope"), t, "isotope")
-    density = t.num("density_gcm3")
-    thickness = t.num("thickness_cm")
-    t.bool("scattering", False)
-    t.str("beamStopping", "")
-    _require(density > 0, t, "density_gcm3", "must be > 0")
-    _require(thickness >= 0, t, "thickness_cm", "must be >= 0")
+    c.target_name = mt.name(c.targetA, c.targetZ)
+    c.density_gcm3 = t.num("density_gcm3")
+    c.thickness_cm = t.num("thickness_cm")
+    c.scattering = t.bool("scattering", False)
+    _require(c.density_gcm3 > 0, t, "density_gcm3", "must be > 0")
+    _require(c.thickness_cm >= 0, t, "thickness_cm", "must be >= 0")
+
+    # the target material: [[name, count], ...] (default: the pure target isotope); names the stopping tables
+    c.material = []                           # (name, A, Z, count)
+    if t.has("compound"):
+        cj = t.array("compound")
+        if not cj:
+            t.fail_key("compound", "needs at least one [name, count]")
+        has_target = False
+        for i, e in enumerate(cj):
+            where = f"compound[{i}]"
+            if not (isinstance(e, list) and len(e) == 2 and isinstance(e[0], str) and _is_number(e[1])):
+                t.fail_key(where, 'must be ["name", count], e.g. ["d", 2]')
+            A, Z = _lookup(mt, e[0], t, where)
+            n = float(e[1])
+            _require(n > 0, t, where, "count must be > 0")
+            has_target |= (A, Z) == (c.targetA, c.targetZ)
+            c.material.append((mt.name(A, Z), A, Z, n))
+        _require(has_target, t, "compound", f'does not contain the target isotope "{c.target_name}"')
+    else:
+        t.known("compound")
+        c.material.append((c.target_name, c.targetA, c.targetZ, 1.0))
+    c.material_name = "_".join(name + ("" if n == 1 else f"{n:g}") for name, A, Z, n in c.material)
+    c.stopping_table = lambda ion: f"stopping/{ion}_in_{c.material_name}.txt"   # as Config::StoppingTable
+    c.stopping_source = t.one_of("stopping", ["pycatima", "tables"], "pycatima")
+    if c.stopping_source == "tables":
+        c.beam_table = t.str("beamTable")
+        _require(c.beam_table != "", t, "beamTable", "must not be empty")
+    else:
+        if t.has("beamTable"):
+            t.fail_key("beamTable", 'is only used with "stopping": "tables"')
+        t.known("beamTable")
+        c.beam_table = c.stopping_table(mt.name(c.beamA, c.beamZ))
     t.done()
 
     # ---- detectors
     d = top.sub("detectors")
     r = d.sub("recoil")
-    r.num("pos_mm")
+    c.recoil_pos = r.num("pos_mm")
     inner = r.num("innerR_mm")
     outer = r.num("outerR_mm")
+    c.recoil_innerR, c.recoil_outerR = inner, outer
     r.bool("requireCoincidence", False)
     _require(inner >= 0, r, "innerR_mm", "must be >= 0")
     _require(outer > inner, r, "outerR_mm", "must be larger than innerR_mm")
@@ -238,6 +272,7 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
             _require(v != 0, x, "pos_mm", "a plane at 0 mm is not allowed")
         if on:
             _require(len(z) > 0, x, "pos_mm", 'is empty, but "enabled" is true')
+        c.extra_recoil_pos = [float(v) for v in z] if on else []
         x.done()
     else:
         d.known("extraRecoil")
@@ -281,7 +316,7 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
         width = a.num("width_mm")
         length = a.num("length_mm")
         blocker = a.num("blockerLength_mm", 0)
-        a.one_of("facing", ["out", "in"])
+        A.facing = a.one_of("facing", ["out", "in"])
         esig = a.num("eSigma_MeV", 0)
         zsig = a.num("zSigma_mm", 0)
         _require(perp > 0, a, "distanceFromAxis_mm", "must be > 0")
@@ -291,6 +326,7 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
         _require(esig >= 0, a, "eSigma_MeV", "must be >= 0")
         _require(zsig >= 0, a, "zSigma_mm", "must be >= 0")
         a.done()
+        A.perp, A.width, A.length, A.blocker = perp, width, length, blocker
         A.numDet = A.rowDet * len(A.pos)
         c.arrays.append(A)
     d.done()
@@ -307,7 +343,6 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     lst = top.array("reactions")
     if not lst:
         top.fail_key("reactions", "needs at least one reaction")
-    n_num = n_dwba = 0
     seen = set()
     c.reactions = []
     beam_name, target_name = mt.name(c.beamA, c.beamZ), mt.name(c.targetA, c.targetZ)
@@ -323,21 +358,26 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
         R.enabled = r.bool("enabled", True)
         R.side = r.one_of("side", ["both", "upstream", "downstream"], "both")
 
+        # relative yield between reactions, used only without DWBA (with DWBA: the cross-sections)
         if r.has("weight") and isinstance(r.raw("weight"), str):
-            if r.str("weight") != "DWBA":
-                r.fail_key("weight", 'must be a number or "DWBA"')
-            R.weight = "DWBA"
-        else:
-            R.weight = r.num("weight", 1.0)
-            _require(R.weight > 0, r, "weight", 'must be > 0 (use "enabled": false to switch a reaction off)')
+            r.fail_key("weight", 'must be a number ("DWBA" was removed: with a DWBA file the reactions\' '
+                                 'yields follow their DWBA cross-sections)')
+        R.weight = r.num("weight", 1.0)
+        _require(R.weight > 0, r, "weight", 'must be > 0 (use "enabled": false to switch a reaction off)')
 
-        if r.has("stopping"):
-            s = r.sub("stopping")
-            s.str("light", "")
-            s.str("heavy", "")
-            s.done()
+        if c.stopping_source == "tables" and (r.has("tables") or R.enabled):
+            tb = r.sub("tables")                 # required for enabled reactions with "stopping": "tables"
+            R.light_table = tb.str("light")
+            R.heavy_table = tb.str("heavy")
+            _require(R.light_table != "", tb, "light", "must not be empty")
+            _require(R.heavy_table != "", tb, "heavy", "must not be empty")
+            tb.done()
         else:
-            r.known("stopping")
+            if r.has("tables"):
+                r.fail_key("tables", 'is only used with "stopping": "tables" in target')
+            r.known("tables")
+            R.light_table = c.stopping_table(mt.name(R.lightA, R.lightZ))
+            R.heavy_table = c.stopping_table(mt.name(R.heavyA, R.heavyZ))
 
         R.isDecay = False
         if r.has("decay"):
@@ -367,21 +407,12 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
                 vals.append(float(v))
             R.levels.append(vals)
 
-        R.iaea = None
         if r.has("iaea"):
-            ia = r.sub("iaea")
-            flt = ia.one_of("filter", ["+", "-", "known", "+all", "-all", "all"])
-            maxEx = ia.num("maxEx")
-            _require(maxEx > 0, ia, "maxEx", "must be > 0")
-            sigma = ia.num("sigma", 0)
-            _require(sigma >= 0, ia, "sigma", "must be >= 0")
-            ia.done()
-            R.iaea = {"filter": flt, "maxEx": maxEx, "sigma": sigma}
-        else:
-            r.known("iaea")
+            r.fail_key("iaea", "was removed: pick IAEA levels in SolSim's Kinematics tab (`Solaris solsim`) "
+                               "or list them with `Solaris levels <nuclide>`; delete this block")
 
         if R.enabled and not R.levels and not allow_empty_levels:
-            r.fail(f'{R.name} has no levels (add rows to "levels", or fill them from IAEA with `solaris config fetch-iaea`)')
+            r.fail(f'{R.name} has no levels (add rows to "levels", e.g. from IAEA in SolSim\'s Kinematics tab)')
         r.done()
 
         if R.enabled:
@@ -393,15 +424,7 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
                                        or (R.side == "downstream" and A.firstPos > 0)) for A in c.arrays)
             if not found:
                 r.fail_key("side", f'"{R.side}": no enabled array on that side for {R.name}')
-            if R.weight == "DWBA":
-                n_dwba += 1
-            else:
-                n_num += 1
         c.reactions.append(R)
-
-    if n_dwba > 0 and n_num > 0:
-        top.fail_key("reactions", '"weight": either all enabled reactions use "DWBA" or none '
-                                  "(a number and a cross-section are not comparable)")
 
     # ---- simulation
     s = top.sub("simulation")
@@ -431,7 +454,78 @@ def summary(c):
         lines.append(f" array   : {A.name:12s} {'enabled' if A.enabled else 'off':8s} "
                      f"{'upstream  ' if A.firstPos < 0 else 'downstream'}, detID {A.firstDetID:3d}-{A.firstDetID + A.numDet - 1:3d}")
     for R in c.reactions:
-        w = "DWBA" if R.weight == "DWBA" else f"{R.weight:g}"
-        lines.append(f" reaction: {R.name:18s} {'enabled' if R.enabled else 'off':8s} side {R.side:10s} weight {w}, "
-                     f"{len(R.levels)} level(s)" + (f", iaea {R.iaea['filter']} <= {R.iaea['maxEx']:g} MeV" if R.iaea else ""))
+        lines.append(f" reaction: {R.name:18s} {'enabled' if R.enabled else 'off':8s} side {R.side:10s} weight {R.weight:g}, "
+                     f"{len(R.levels)} level(s)")
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ simChecker.jsonc
+PLOT_NAMES = ["pEZ", "pRecoilXY", "pThetaCM", "pExCal", "pArrayXY", "pInfo", "pElum1XY", "pRecoilXY1",
+              "pRecoilXY2", "pTDiffZ", "pRecoilRThetaCM", "pRecoilRZ", "pEElum1R", "pRecoilRTR",
+              "pThetaCM_Z", "pElum1RThetaCM", "pBeamXY", "pExCalBudget", "pHitID", "pEmpty"]   # SimChecker.C StringToPlotID
+EXCAL_OPTIONS = ("E", "XY", "EXY", "fit")  # "pExCal_option": ExCal_E, _XY, _EXY overlaid on pExCal; "fit" = FWHM per level
+
+
+class SimCheckerConfig:
+    """canvas (rows padded with "pEmpty" to equal length), gate, elumMax_mm, thetaCMMax_deg (None = "auto"),
+    pExCal_option (list of "E" / "XY" / "EXY" / "fit"), kinematicLines (bool), exRange_MeV ((min, max) or None = "auto")."""
+    pass
+
+
+def load_simchecker_text(text, source):
+    """Validate simChecker.jsonc text with the rules of cleopatra/SimChecker.C (same order, same messages)."""
+    top = Obj(jsonc.loads(text, source), "", source)
+    t = top.str("type")
+    if t != "simChecker":
+        top.fail_key("type", f'is "{t}", SimChecker needs a "simChecker" file')
+    canvas = top.array("canvas")
+    if not canvas:
+        top.fail_key("canvas", "needs at least one row")
+    for r, row in enumerate(canvas):
+        if not isinstance(row, list) or not row:
+            top.fail_key(f"canvas[{r}]", 'must be a non-empty row [ "pEZ", ... ]')
+    ncol = max(len(row) for row in canvas)
+    c = SimCheckerConfig()
+    c.canvas = []
+    for r, row in enumerate(canvas):
+        out = []
+        for k in range(ncol):
+            if k >= len(row):
+                out.append("pEmpty")
+                continue
+            name, where = row[k], f"canvas[{r}][{k}]"
+            if not isinstance(name, str):
+                top.fail_key(where, "must be a plot name string")
+            if name not in PLOT_NAMES:
+                top.fail_key(where, f'"{name}" is not a plot name (see the list at the top of the file)')
+            out.append(name)
+        c.canvas.append(out)
+    c.gate = top.str("gate", "hit == 1")
+    c.elumMax_mm = top.num("elumMax_mm", 60)
+    c.thetaCMMax_deg = None
+    if top.has("thetaCMMax_deg") and isinstance(top.j["thetaCMMax_deg"], str):
+        if top.str("thetaCMMax_deg") != "auto":
+            top.fail_key("thetaCMMax_deg", 'must be a number or "auto"')
+    else:
+        v = top.num("thetaCMMax_deg", -1)
+        c.thetaCMMax_deg = v if v > 0 else None
+    c.pExCal_option = []
+    if top.has("pExCal_option"):
+        for i, v in enumerate(top.array("pExCal_option")):
+            if not isinstance(v, str) or v not in EXCAL_OPTIONS:
+                top.fail_key("pExCal_option", f'entry {i}: use "E", "XY", "EXY" or "fit"')
+            if v in c.pExCal_option:
+                top.fail_key("pExCal_option", f'"{v}" is listed twice')
+            c.pExCal_option.append(v)
+    c.kinematicLines = top.bool("kinematicLines", False)
+    c.exRange_MeV = None
+    if top.has("exRange_MeV") and isinstance(top.j["exRange_MeV"], str):
+        if top.str("exRange_MeV") != "auto":
+            top.fail_key("exRange_MeV", 'must be "auto" or [min, max]')
+    elif top.has("exRange_MeV"):
+        r = top.num_list("exRange_MeV")
+        if len(r) != 2 or not r[0] < r[1]:
+            top.fail_key("exRange_MeV", 'must be "auto" or [min, max] with min < max')
+        c.exRange_MeV = (r[0], r[1])
+    top.done()
+    return c

@@ -1,7 +1,6 @@
 
 #include "../cleopatra/AnalysisLib.h"
-#include "../cleopatra/ClassDetGeo.h"
-#include "../cleopatra/ClassReactionConfig.h"
+#include "../cleopatra/ClassConfig.h"     /// config.jsonc: DetGeo + ReactionConfig
 #include "../armory/ClassCorrParas.h"
 // #include "../cleopatra/ClassHelios.h"
 #include "../cleopatra/ClassTransfer.h"
@@ -121,7 +120,15 @@ void Monitor(TChain *gen_tree){
   ULong64_t NumEntries = gen_tree->GetEntries();
 
   //*==========================================
-  DetGeo * detGeo = new DetGeo("detectorGeo.txt");
+  /// config.jsonc: the same file the simulation uses (field, beam, target, detectors, reactions)
+  Config * cfg = nullptr;
+  try{
+    cfg = new Config(Config::LoadFile("config.jsonc"));
+  }catch( const jsonc::Error & e ){
+    printf("\e[31m !!!!!! %s\e[0m\n", e.what());
+    return;
+  }
+  DetGeo * detGeo = &cfg->detGeo;
   numGeo = detGeo->numGeo;
   printf("================== num. of Arrays : %d\n", numGeo);
   int numTotArray = 0;
@@ -131,11 +138,19 @@ void Monitor(TChain *gen_tree){
   } 
 
   //*==========================================
+  /// TEMPORARY until the per-reaction Monitor (greatPlan.md Phase 7): as with the old text files, enabled
+  /// array i is reconstructed with reaction i of config.jsonc. Phase 7 replaces this with every array hit
+  /// reconstructed under each reaction, selected by a per-reaction recoil cut in this file.
   TransferReaction * transfer = new TransferReaction[numGeo];
   int tempCount = 0;
   for( int i = 0; i < (int) detGeo->array.size() ; i++){
     if( !detGeo->array[i].enable ) continue;
-    transfer[tempCount].SetReactionFromFile("reactionConfig.txt", i);
+    if( i >= (int) cfg->reaction.recoil.size() ){
+      printf("\e[31m !!!!!! array \"%s\" (#%d) has no reaction #%d in config.jsonc to reconstruct Ex with (Monitor still pairs array i with reaction i)\e[0m\n",
+             detGeo->array[i].name.c_str(), i, i);
+      return;
+    }
+    transfer[tempCount].SetReactionFromReactionConfigClass(cfg->reaction, i);
     tempCount ++;
   }
 

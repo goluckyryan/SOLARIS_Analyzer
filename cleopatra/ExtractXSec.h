@@ -86,6 +86,22 @@ int ExtractXSec (string readFile, int indexForElastic=1) {
   int numCal = 0;
   int reactionFlag = 0;
   bool preFindForElastic = false;
+  /// A block (title, reaction, angles, 0TOTAL) whose calculation failed has no 0TOTAL line: drop
+  /// its title / Ex / reaction so they stay in step with dataMatrix (they used to shift every
+  /// later cross-section onto the wrong level).
+  auto dropIncompleteBlock = [&](){
+    if( title.size() > dataMatrix.size() ){
+      printf("\e[31m !!!!!! no cross-section found for \"%s\" (failed calculation?): skipped\e[0m\n", title.back().c_str());
+      title.pop_back();
+      Ex.pop_back();
+      if( reaction.size() > dataMatrix.size() ) reaction.pop_back();
+      numCal --;
+      if( !angleFilled ) angle.clear();
+    }
+    startExtract = false;
+    reactionFlag = 0;
+    preFindForElastic = false;
+  };
   printf("======================================================\n");
   while(getline(file_in, line)){
     lineNum ++;
@@ -100,6 +116,7 @@ int ExtractXSec (string readFile, int indexForElastic=1) {
     findLen = findStr.length();
     pos = line.find(findStr);
     if( pos != string::npos){
+      dropIncompleteBlock();
       title.push_back(line.substr(pos + findLen+1));
       
       pos = title.back().find("(");
@@ -240,6 +257,13 @@ int ExtractXSec (string readFile, int indexForElastic=1) {
 
     if( pos != string::npos ) {
 
+      if( title.size() != dataMatrix.size() + 1 || reaction.size() != title.size() ||
+          ( angleFilled && dataXsec.size() != angle.size() ) || dataXsec.empty() ){
+        printf("\e[31m !!!!!! \"%s\": %zu angles read, expected %zu: skipped\e[0m\n",
+               title.empty() ? "?" : title.back().c_str(), dataXsec.size(), angle.size());
+        dropIncompleteBlock();
+        continue;
+      }
       totalXsec.push_back( atof(line.substr(pos + findLen).c_str()) );
       
       printf("%2d | %s | total Xsec(4pi): %f mb \n", numCal,  title.back().c_str(), totalXsec.back());
@@ -258,6 +282,11 @@ int ExtractXSec (string readFile, int indexForElastic=1) {
     
   }
   file_in.close();
+  dropIncompleteBlock();   /// the last calculation may have failed too
+  if( dataMatrix.empty() ){
+    printf("\e[31m !!!!!! no cross-section found in %s\e[0m\n", readFile.c_str());
+    return 1;
+  }
   
   //================================== summary
   printf("====================== Total number of line read : %d \n", lineNum);  
@@ -400,15 +429,24 @@ int ExtractXSecFromText(string readFile){
   int lineNum = 0;
   vector<double> dataXsec;
     
-  int numCal = 0;
   printf("======================================================\n");
   
   bool headerDone = false;
+  string reactionName;   /// from a "# reaction: 32Si(d,p)33Si" line; SimTransfer matches on it
   
   while(getline(file_in, line)){
     lineNum ++;
     
-    if( line.substr(0,1) == "#" ) continue;
+    if( line.substr(0,1) == "#" ) {
+      size_t p = line.find("reaction:");
+      if( p != string::npos ){
+        reactionName = line.substr(p + 9);
+        reactionName.erase(0, reactionName.find_first_not_of(" \t"));
+        reactionName.erase(reactionName.find_last_not_of(" \t\r") + 1);
+      }
+      continue;
+    }
+    if( line.find_first_not_of(" \t\r") == string::npos ) continue;
     
     //printf("%d | %s\n", lineNum, line.c_str());
     
@@ -440,6 +478,22 @@ int ExtractXSecFromText(string readFile){
     
   }
   file_in.close();
+  
+  if( Ex.empty() || angle.size() < 2 ){
+    printf("%s: need a column-name line (angle Ex=... Ex=...) and at least 2 angle rows.\n", readFile.c_str());
+    return 1;
+  }
+  for( size_t i = 0; i < dataMatrix.size(); i++ ){
+    if( dataMatrix[i].size() != Ex.size() ){
+      printf("%s: angle row %zu (%g deg) has %zu values, the header has %zu Ex columns.\n",
+             readFile.c_str(), i + 1, angle[i], dataMatrix[i].size(), Ex.size());
+      return 1;
+    }
+  }
+  if( reactionName.empty() ){
+    printf("\e[33mno '# reaction: A(a,b)B' line in %s: SimTransfer --dwba cannot match it to a reaction.\e[0m\n", readFile.c_str());
+    reactionName = "unknown";
+  }
   
   double angleMin = angle.front();
   double angleMax = angle.back();
@@ -509,20 +563,27 @@ int ExtractXSecFromText(string readFile){
   TObjArray * fList = new TObjArray();
   fList->SetName("TF1 of distributions = d.s.c. * sin()");
   
-  TGraph ** gGraph = new TGraph *[numCal];
-  TF1 ** dist = new TF1*[numCal];
+  TGraph ** gGraph = new TGraph *[Ex.size()];
+  TF1 ** dist = new TF1*[Ex.size()];
   
-  for( int i = 0; i < Ex.size() ; i++){
+  TMacro ExList;      /// same objects as ExtractXSec, so SimTransfer can use this file as the DWBA input
+  TMacro ReactList;
+  ExList.AddLine("#---Ex   relative_xsec   SF   sigma_in_MeV");
+  
+  for( size_t i = 0; i < Ex.size() ; i++){
+    ExList.AddLine(Form("%9.5f     %9.5f  1.0  0.000", Ex[i], partialXsec[i]));
+    ReactList.AddLine(reactionName.c_str());
+    
     gGraph[i] = new TGraph();
     TString name ;
-    name.Form("Ex=%6.3f MeV", Ex[i]);
+    name.Form("%s|Ex=%6.3f MeV", reactionName.c_str(), Ex[i]);
     gGraph[i]->SetName(name);
     for( int j = 0; j < angle.size() ; j++){
         gGraph[i]->SetPoint(j, angle[j], dataMatrix[j][i]);
     }
     gList->Add(gGraph[i]);
     
-    name.Form("dist%d", i);
+    name.Form("dist%d", (int)i);
     dist[i] = new TF1(name, distfunct, angleMin, angleMax, 1 );
     dist[i]->SetParameter(0, i);
     
@@ -531,8 +592,10 @@ int ExtractXSecFromText(string readFile){
     //delete tempFunc;
     
   }
-  gList->Write("qList", 1);
-  fList->Write("pList", 1);
+  gList->Write("thetaCM_TGraph", 1);
+  fList->Write("thetaCM_TF1", 1);
+  ExList.Write("ExList");
+  ReactList.Write("ReactionList");
   
   
   fileOut->Write();

@@ -74,8 +74,8 @@ void FindThetaCM(double Ex, int nDivision=1, double XRATION = 0.95,
 
   for(int i = 0; i < nData; i++){
     double thetacm = (i + 5.) * TMath::DegToRad();
-    double temp = TMath::TwoPi() * slope / beta / kCM * perpDist / TMath::Sin(thetacm); 
-    px[i] = beta /slope * (gamma * beta * q - gamma * kCM * TMath::Cos(thetacm)) * (1 - TMath::ASin(temp)/TMath::TwoPi());
+    double temp = TMath::TwoPi() * slope / beta / kCM * perpDist / TMath::Sin(thetacm);  /// = a / rho; a first-loop hit at distance a is short of a full turn by 2 asin(a / 2 rho)
+    px[i] = beta /slope * (gamma * beta * q - gamma * kCM * TMath::Cos(thetacm)) * (1 - TMath::ASin(temp/2)/TMath::Pi());
     py[i] = thetacm * TMath::RadToDeg();   
   }
 

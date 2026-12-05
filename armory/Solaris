@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Solaris: one terminal entry point for the SOLARIS analysis and simulation. `Solaris help` for the list.
+
+armory/ is on PATH after `source SOLARIS.sh`. The config / nuclear-data / simulation modules it uses
+(jsonc, configcheck, configedit, nucdata, simrun) are shared with the simulation, so they live in
+cleopatra/; data-analysis pipeline modules will sit here in armory/.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+
+
+def _use_project_python():
+    """Re-run with the repo's .venv Python (made by ./initialSetup), or $SOLARIS_PYTHON, so packages
+    such as pycatima are found without activating anything. The core works with any Python >= 3.8."""
+    if os.environ.get("_SOLARIS_REEXEC"):
+        return
+    target = os.environ.get("SOLARIS_PYTHON") or str(_HERE.parent / ".venv" / "bin" / "python")
+    if not os.path.isfile(target) or not os.access(target, os.X_OK):
+        return
+    if os.path.realpath(sys.prefix) == os.path.realpath(str(Path(target).parent.parent)):
+        return                                  # already running in it
+    os.environ["_SOLARIS_REEXEC"] = "1"
+    os.execv(target, [target, str(Path(__file__).resolve())] + sys.argv[1:])
+
+
+_use_project_python()
+sys.path.insert(0, str(_HERE.parent / "cleopatra"))   # shared modules: jsonc, configcheck, configedit, nucdata
+sys.path.insert(0, str(_HERE))                        # armory/: pipeline modules
+import configcheck  # noqa: E402
+import configedit   # noqa: E402
+import jsonc        # noqa: E402
+import nucdata      # noqa: E402
+import simrun       # noqa: E402
+import stopping     # noqa: E402  (pycatima is imported only when `Solaris stopping` runs)
+
+_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+def _c(code):
+    return f"\033[{code}m" if _COLOR else ""
+H, C, D, E, B, N = _c("1;36"), _c("32"), _c("2"), _c("33"), _c("1"), _c("0")   # heading, command, dim, example, bold, reset
+
+HELP = f"""\
+{B}Solaris{N} - SOLARIS analysis and simulation from the terminal
+
+usage: {C}Solaris <command> [options]{N}        {C}Solaris help <command>{N}   for the options of one command
+
+{H}Config{N} (working/config.jsonc: field, beam, target, detectors, reactions)
+  {C}config check{N}      [config.jsonc]          validate it (same rules as the C++ programs)
+  {C}levels{N} NUCLIDE [--filter F] [--max-ex E]  IAEA levels of a nucleus (cache in working/iaea, read first);
+                                            pick levels for config.jsonc in SolSim's Kinematics tab
+
+{H}Simulation{N}
+  {C}sim{N}  [config.jsonc] [--dwba [DWBA.root]]  check the config, run SimTransfer, show SimChecker
+       [--events N] [--seed S] [--out F] [--no-plot] [--checker simChecker.jsonc] [--sync-config]
+  {C}dwba{N} [DWBA] [--angles MIN MAX STEP]       InFileCreator -> ptolemy -> ExtractXSec: DWBA.root for --dwba
+       [--extract xsec|ratio|rutherford] [--plot]
+  {C}stopping{N} [config.jsonc] [--force]         stopping tables (pycatima) for target "scattering":
+                                            working/stopping/<ion>_in_<material>.txt
+  {C}solsim{N} [config.jsonc]                     the simulation GUI: edit + validate the config, kinematics
+                                            plots, run sim / dwba, look at the results
+
+{H}Coming with the data-analysis track{N} {D}(greatPlan.md, not available yet){N}
+{D}  run RUN... [--trace fit] [--monitor]      build + sort runs (replaces Process_Run / Process_MultiRuns)
+  download RUN                              copy runs from the DAQ (replaces Process_Download)
+  info                                      experiment, latest run, paths
+  exp list | switch NAME | new NAME         switch experiments (replaces SetupNewExp)
+  cali STEP                                 calibration steps (ported from digios){N}
+
+Files default to ./<name>, then $SOLARISANADIR/working/<name>.
+{H}Examples{N}
+  {E}Solaris levels 33Si --max-ex 5{N}
+  {E}Solaris dwba{N}                              {D}# working/DWBA -> working/DWBA.root{N}
+  {E}Solaris sim --dwba --events 200000{N}
+"""
+
+RED, GREEN, YELLOW, NC = ("\033[31m", "\033[32m", "\033[33m", "\033[0m") if sys.stdout.isatty() else ("", "", "", "")
+
+
+def default_file(arg, name="config.jsonc"):
+    """the given file, else ./<name>, else $SOLARISANADIR/working/<name>"""
+    if arg:
+        return Path(arg)
+    if Path(name).is_file():
+        return Path(name)
+    ana = os.environ.get("SOLARISANADIR")
+    if ana and (Path(ana) / "working" / name).is_file():
+        return Path(ana) / "working" / name
+    return Path(name)
+
+
+default_config = default_file
+
+
+def cmd_sim(args):
+    path = default_file(args.file)
+    try:
+        out = simrun.run_sim(path, dwba=args.dwba, events=args.events, seed=args.seed, out=args.out,
+                             plot=not args.no_plot, checker=args.checker, sync_config=args.sync_config)
+    except (jsonc.Error, simrun.RunError) as e:
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    print(f"{GREEN}done{NC} {out}")
+    return 0
+
+
+def cmd_stopping(args):
+    path = default_file(args.file)
+    try:
+        cfg = configcheck.load_file(path)
+        written = stopping.make_tables(path, force=args.force)
+    except (jsonc.Error, stopping.StoppingError) as e:
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    if cfg.stopping_source == "tables":
+        missing = [rel for name, rel, full, ok in stopping.table_status(path, cfg) if not ok]
+        return 1 if missing else 0
+    print(f"{GREEN}done{NC} {len(written)} table(s) written" + ("" if written else " (all present; --force to remake)"))
+    return 0
+
+
+def cmd_dwba(args):
+    path = default_file(args.file, "DWBA")
+    try:
+        given = args.steps
+        if path.name.endswith(".in"):                # the ptolemy input itself: ptolemy + ExtractXSec on it
+            path = path.with_name(path.name[:-3])
+            if given and "in" in given.split(","):
+                raise simrun.RunError("with a .in file there is no InFileCreator step: --steps ptolemy,extract (default)")
+            given = given or "ptolemy,extract"
+        steps = [s.strip() for s in (given or ",".join(simrun.DWBA_STEPS)).split(",") if s.strip()]
+        bad = [s for s in steps if s not in simrun.DWBA_STEPS]
+        if bad:
+            raise simrun.RunError(f"--steps: unknown {', '.join(bad)} (use {','.join(simrun.DWBA_STEPS)})")
+        out = simrun.run_dwba(path, angles=tuple(args.angles), extract=args.extract, plot=args.plot, steps=steps,
+                              overwrite_in=args.overwrite_in)
+    except simrun.RunError as e:
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    print(f"{GREEN}done{NC} {out}" + (f"   (use it with: Solaris sim --dwba {out.name})" if out.suffix == ".root" else ""))
+    return 0
+
+
+def cmd_solsim(args):
+    try:
+        import solsim
+    except ImportError as e:
+        print(f"{RED}ERR{NC} SolSim needs PyQt6 and matplotlib ({e}); run ./initialSetup, or: "
+              f".venv/bin/pip install -r requirements.txt")
+        return 1
+    return solsim.main([str(default_file(args.file))])
+
+
+def cmd_check(args):
+    path = default_config(args.file)
+    try:
+        cfg = configcheck.load_file(path)
+    except jsonc.Error as e:
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    print(f"{GREEN}OK{NC} {path}")
+    print(configcheck.summary(cfg))
+    # stopping tables: always reported for "tables" (your files), and for pycatima when scattering is on
+    if cfg.stopping_source == "tables" or cfg.scattering:
+        status = stopping.table_status(path, cfg)
+        missing = [rel for name, rel, full, ok in status if not ok]
+        print(f" stopping: {cfg.stopping_source}, {len(status) - len(missing)}/{len(status)} table(s) present"
+              + ("" if not missing else f"; {YELLOW}missing: {', '.join(missing)}{NC}"
+                 + (" (Solaris stopping)" if cfg.stopping_source == "pycatima" else "")))
+        if missing and cfg.scattering:
+            return 1
+    return 0
+
+
+def cmd_levels(args):
+    """IAEA levels of one nucleus, cache first (the cache next to the config, working/iaea)."""
+    mt = nucdata.MassTable()
+    az = mt.lookup(args.nuclide)
+    if not az or not mt.has(*az):
+        print(f"{RED}ERR{NC} {args.nuclide}: not in the mass table")
+        return 1
+    cfgp = default_config(args.config)
+    cache = nucdata.cache_dir(str(cfgp))
+    info = {}
+    try:
+        lv = nucdata.iaea_levels(az[0], az[1], mt, refresh=args.refresh, offline=args.offline, cache=cache, info=info)
+    except nucdata.IAEAError as e:
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    picked = nucdata.filter_levels(lv, args.filter, args.max_ex)
+    S = nucdata.separation_energies(az[0], az[1], mt)
+    thr = nucdata.particle_threshold(az[0], az[1], mt)
+    where = "fetched from IAEA, saved to" if info.get("fetched") else "from the cache"
+    print(f"{mt.name(*az)}: {len(picked)} of {len(lv)} level(s), filter \"{args.filter}\", Ex <= {args.max_ex:g} MeV "
+          f"({where} {info.get('path')})")
+    print("  " + ", ".join(f"{k} = {v:.3f}" for k, v in S.items()) + " MeV")
+    for L in picked:
+        print(f"  {L.Ex:9.4f} MeV  {L.jp or '?':18s} {'' if L.Ex < thr else 'unbound'}".rstrip())
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="Solaris", description=HELP, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 usage=argparse.SUPPRESS, add_help=True)
+    sub = ap.add_subparsers(dest="group")
+    parsers = {}
+
+    p = sub.add_parser("help", help="this overview, or `Solaris help <command>`")
+    p.add_argument("topic", nargs="*")
+    parsers["help"] = p
+
+    cfg = sub.add_parser("config", help="config.jsonc tools")
+    csub = cfg.add_subparsers(dest="cmd", required=True)
+    parsers["config"] = cfg
+
+    p = csub.add_parser("check", help="validate config.jsonc")
+    p.add_argument("file", nargs="?")
+    p.set_defaults(func=cmd_check)
+
+    parsers["config check"] = csub.choices["check"]
+
+    p = sub.add_parser("levels", help="IAEA levels of a nucleus (cache first)",
+                       description="List the IAEA LiveChart levels of a nucleus, with Jpi and whether each is above the "
+                                   "lowest particle threshold min(Sn, Sp, Sa). The cache (iaea/ next to the config) is read "
+                                   "first; IAEA is contacted only for a nucleus not cached yet, or with --refresh. "
+                                   "To put levels into config.jsonc, use SolSim's Kinematics tab.")
+    p.add_argument("nuclide", help="e.g. 33Si")
+    p.add_argument("--filter", default="all", choices=["+", "-", "known", "+all", "-all", "all"],
+                   help="+ / - : that parity (firm Jpi); known: firm Jpi; +all / -all / all: also tentative (default all)")
+    p.add_argument("--max-ex", type=float, default=10.0, help="highest Ex in MeV (default 10)")
+    p.add_argument("--config", help="config.jsonc whose iaea/ cache is used (default ./config.jsonc, then working/)")
+    p.add_argument("--refresh", action="store_true", help="fetch from IAEA again and update the cache")
+    p.add_argument("--offline", action="store_true", help="use only the cache, never the network")
+    p.set_defaults(func=cmd_levels)
+    parsers["levels"] = p
+
+    p = sub.add_parser("sim", help="check config, run SimTransfer, show SimChecker",
+                       description="Check config.jsonc, run SimTransfer (built if out of date), then show the result with "
+                                   "SimChecker in ROOT. Runs in the config's folder, so its relative paths keep their meaning.")
+    p.add_argument("file", nargs="?", help="config.jsonc (default ./config.jsonc, then working/config.jsonc)")
+    p.add_argument("--dwba", nargs="?", const="DWBA.root", default=None, metavar="DWBA.root|table.txt",
+                   help="thetaCM from DWBA (default file DWBA.root next to the config); a .txt table (# reaction: name / angle Ex=... / rows) is converted with ExtractXSecFromText first; without --dwba: isotropic")
+    p.add_argument("--events", type=int, help='override "simulation.events" for this run (the file is not changed)')
+    p.add_argument("--seed", type=int, help='override "simulation.seed" (0 = new every run)')
+    p.add_argument("--out", default="transfer.root", help="output file (default transfer.root next to the config)")
+    p.add_argument("--no-plot", action="store_true", help="do not open SimChecker")
+    p.add_argument("--checker", help="plot settings (default simChecker.jsonc next to the config)")
+    p.add_argument("--sync-config", action="store_true",
+                   help="with --dwba: add the DWBA states config.jsonc lacks (and reactions only in DWBA) to it first; "
+                        "without it, those are listed and not simulated")
+    p.set_defaults(func=cmd_sim)
+    parsers["sim"] = p
+
+    p = sub.add_parser("dwba", help="InFileCreator -> ptolemy -> ExtractXSec",
+                       description="Run the DWBA chain on a DWBA input file: InFileCreator -> ptolemy -> ExtractXSec. Writes "
+                                   "<file>.in, .out, .Xsec.txt and .root next to it; the .root is what `Solaris sim --dwba` uses.")
+    p.add_argument("file", nargs="?", help="DWBA input (default ./DWBA, then working/DWBA); or its .in (e.g. DWBA.in, "
+                                           "hand-edited): ptolemy and ExtractXSec on it, no InFileCreator")
+    p.add_argument("--angles", nargs=3, type=float, default=[0, 180, 1], metavar=("MIN", "MAX", "STEP"),
+                   help="thetaCM range in deg (default 0 180 1; the simulation needs the full range)")
+    p.add_argument("--extract", choices=["xsec", "ratio", "rutherford"], default="xsec",
+                   help="for elastic channels: cross-section, ratio to Rutherford, or Rutherford (default xsec)")
+    p.add_argument("--steps", default=None, metavar="in,ptolemy,extract",
+                   help="steps to run (default all); e.g. --steps extract: .Xsec.txt and .root again from the .out")
+    p.add_argument("--overwrite-in", action="store_true",
+                   help="let InFileCreator overwrite a hand-edited <file>.in (refused without it)")
+    p.add_argument("--plot", action="store_true", help="draw the angular distributions")
+    p.set_defaults(func=cmd_dwba)
+    parsers["dwba"] = p
+
+    p = sub.add_parser("stopping", help="stopping tables from pycatima for target scattering",
+                       description="Write the stopping tables that target \"scattering\" needs: one per ion crossing the target "
+                                   "(the beam, each enabled reaction's light and heavy particle), in the material of "
+                                   "\"target.compound\", to stopping/<ion>_in_<material>.txt next to the config. Uses pycatima "
+                                   "(installed by ./initialSetup).")
+    p.add_argument("file", nargs="?", help="config.jsonc (default ./config.jsonc, then working/config.jsonc)")
+    p.add_argument("--force", action="store_true", help="remake tables that already exist")
+    p.set_defaults(func=cmd_stopping)
+    parsers["stopping"] = p
+
+    p = sub.add_parser("solsim", help="the simulation GUI (PyQt6)",
+                       description="SolSim: config editor with live validation, kinematics plots (e-z, thetaCM-z, r-z), "
+                                   "runs `Solaris sim` and `Solaris dwba`, shows transfer.root. Needs PyQt6 and matplotlib "
+                                   "(requirements.txt).")
+    p.add_argument("file", nargs="?", help="config.jsonc (default ./config.jsonc, then working/config.jsonc)")
+    p.set_defaults(func=cmd_solsim)
+    parsers["solsim"] = p
+    return ap, parsers
+
+
+# ---------------------------------------------------------------- tab completion
+# SOLARIS.sh registers a bash completion that calls `Solaris __complete TYPE COLUMNS CWORD WORDS...`
+# (TYPE = bash's COMP_TYPE: 9 = first Tab, 63 = second Tab that lists). The answer is one line of mode
+# then candidates: "words" (candidates follow), "files GLOB" (bash completes file names matching GLOB),
+# or "list" (a listing to show, nothing to insert). Everything comes from build_parser(), so a new
+# command or option completes without touching SOLARIS.sh.
+
+_FILE_GLOBS = {"file": None, "--config": "*.jsonc", "--checker": "*.jsonc", "--out": "*.root",
+               "--dwba": "*.@(root|txt)"}
+_CMD_FILE_GLOBS = {"sim": "*.jsonc", "stopping": "*.jsonc", "solsim": "*.jsonc", "config check": "*.jsonc",
+                   "dwba": "*"}
+
+
+def _cached_nuclides():
+    """Nuclides with a cached IAEA level file (./iaea and working/iaea), e.g. 33Si."""
+    import re
+    found = set()
+    for d in (Path.cwd() / "iaea", _HERE.parent / "working" / "iaea"):
+        for f in d.glob("levels_*.csv") if d.is_dir() else []:
+            m = re.fullmatch(r"levels_(\d+)([a-z]+)\.csv", f.name)
+            if m:
+                found.add(m.group(1) + m.group(2).capitalize())
+    return sorted(found, key=lambda n: (int(re.match(r"\d+", n).group()), n))
+
+
+def _complete(ctype, columns, cword, words):
+    """Candidates for words[cword] given words[1:cword] (words[0] = 'Solaris')."""
+    ap, parsers = build_parser()
+    listing = ctype != 9
+    cur = words[cword] if cword < len(words) else ""
+    path, parser, npos, i = [], ap, 0, 1
+    pending = None                                   # option still waiting for a value
+    while i < cword:
+        w = words[i]
+        i += 1
+        if pending is not None:
+            pending = None
+            continue
+        if w.startswith("-"):
+            act = parser._option_string_actions.get(w.split("=")[0])
+            if act is not None and "=" not in w and act.nargs != 0 and not isinstance(act, argparse._HelpAction):
+                n = act.nargs if isinstance(act.nargs, int) else 1
+                if act.nargs == "?":
+                    n = 1 if i < cword and not words[i].startswith("-") else 0
+                if n:
+                    pending = act
+                    i += n - 1
+            continue
+        subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+        if subs and w in subs[0].choices:
+            parser, npos = subs[0].choices[w], 0
+            path.append(w)
+            continue
+        npos += 1
+    cmd = " ".join(path)
+
+    def described(items):
+        """[(name, help)] -> candidates; with help text only when bash is listing and there is a choice."""
+        items = [(n, h) for n, h in items if n.startswith(cur)]
+        if not listing or len(items) < 2 or not any(h for _, h in items):
+            return ["words"] + [n for n, _ in items]
+        wid = max(len(n) for n, _ in items) + 2
+        lines = [(n.ljust(wid) + (h or "")).rstrip() for n, h in items]
+        lines = [s if len(s) < columns else s[:columns - 2] + "…" for s in lines]
+        width = max(columns // 2 + 1, max(len(s) for s in lines))   # one per row: bash won't fit two
+        return ["words"] + [s.ljust(min(width, columns - 1)) for s in lines]
+
+    def hint(act):
+        mv = act.metavar or act.dest
+        mv = " ".join(mv) if isinstance(mv, tuple) else mv
+        return ["list", f"<{mv.upper() if act.option_strings else mv}>", "  " + (act.help or "").replace("%%", "%")]
+
+    act = pending
+    if act is None and cword - 1 >= 1 and words[cword - 1].startswith("-"):
+        a = parser._option_string_actions.get(words[cword - 1])
+        if a is not None and a.nargs != 0 and not isinstance(a, argparse._HelpAction) and not cur.startswith("-"):
+            act = a
+    if act is not None and act.option_strings:                   # value of an option
+        if act.choices:
+            return described([(str(c), "") for c in act.choices])
+        name = act.option_strings[-1]
+        if name in _FILE_GLOBS:
+            return ["files", _FILE_GLOBS[name] or "*"]
+        return hint(act)
+
+    subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if subs and not cur.startswith("-"):                         # a command name
+        helps = {c.dest: c.help for c in subs[0]._choices_actions}
+        return described([(n, helps.get(n, "")) for n in subs[0].choices])
+    if cmd == "help" and not cur.startswith("-"):              # `Solaris help <topic> [<sub>]`
+        top = {c.dest: c.help for c in ap._subparsers._group_actions[0]._choices_actions}
+        topic = words[2:cword]
+        if not topic:
+            return described([(t, top.get(t, "")) for t in parsers if " " not in t and t != "help"])
+        subs = [a for a in parsers.get(topic[0], ap)._actions if isinstance(a, argparse._SubParsersAction)]
+        if len(topic) == 1 and subs:
+            helps = {c.dest: c.help for c in subs[0]._choices_actions}
+            return described([(n, helps.get(n, "")) for n in subs[0].choices])
+        return ["words"]
+
+    positionals = [a for a in parser._actions if not a.option_strings and not isinstance(a, argparse._SubParsersAction)]
+    if not cur.startswith("-") and npos < len(positionals):      # a positional argument
+        pos = positionals[npos]
+        if pos.dest == "file":
+            return ["files", _CMD_FILE_GLOBS.get(cmd, "*")]
+        if pos.dest == "nuclide":
+            nucs = _cached_nuclides()
+            if any(n.startswith(cur) for n in nucs) and (cur or not listing):
+                return described([(n, "cached") for n in nucs])
+            return hint(pos) + (["  cached: " + " ".join(nucs)] if nucs else [])
+        return hint(pos)
+
+    used = set(words[1:cword])                                   # options (repeat-free)
+    opts = []
+    for a in parser._actions:
+        if not a.option_strings or a.help == argparse.SUPPRESS:
+            continue
+        name = max(a.option_strings, key=len)
+        if name in used and name not in ("-h", "--help"):
+            continue
+        mv = ""
+        if a.nargs != 0:
+            m = a.metavar or a.dest.upper()
+            mv = " " + (" ".join(m) if isinstance(m, tuple) else (f"{{{','.join(map(str, a.choices))}}}" if a.choices else m))
+            if a.nargs == "?":
+                mv = f" [{mv.strip()}]"
+        opts.append((name, (mv.strip() + "  " if mv else "") + (a.help or "")))
+    if not cur and positionals and npos >= len(positionals) and not listing:
+        return ["words"]
+    return described(opts)
+
+
+def main():
+    if len(sys.argv) >= 5 and sys.argv[1] == "__complete":
+        try:
+            out = _complete(int(sys.argv[2]), max(int(sys.argv[3] or 80), 40), int(sys.argv[4]), sys.argv[5:])
+        except Exception:                                        # never break the shell
+            out = ["words"]
+        print("\n".join(out))
+        return 0
+    ap, parsers = build_parser()
+    args = ap.parse_args()
+    if args.group is None or args.group == "help":
+        topic = " ".join(getattr(args, "topic", []) or [])
+        if not topic:
+            print(HELP)
+            return 0
+        if topic in parsers:
+            parsers[topic].print_help()
+            return 0
+        planned = {"run", "download", "info", "exp", "cali"}
+        if topic.split()[0] in planned:
+            print(f"Solaris {topic}: planned for the data-analysis track (greatPlan.md), not available yet.")
+            return 0
+        print(f"{RED}ERR{NC} no command '{topic}'. Commands: " + ", ".join(sorted(parsers)))
+        return 1
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

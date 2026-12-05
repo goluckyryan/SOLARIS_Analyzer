@@ -108,8 +108,6 @@ class DetGeo {
 
 public:
   DetGeo(){};
-  DetGeo(TString detGeoTxt){ LoadDetectorGeo(detGeoTxt, false);}
-  DetGeo(TMacro * macro){ LoadDetectorGeo(macro, false);}
   ~DetGeo(){};
 
   double Bfield;      /// T
@@ -119,8 +117,6 @@ public:
   unsigned short numGeo;
   double zMin, zMax;   /// total range span of all arrays
 
-  bool LoadDetectorGeo(TString fileName, bool verbose = true);
-  bool LoadDetectorGeo(TMacro * macro, bool verbose = true);
 
   //=================== array
   std::vector<Array> array;
@@ -149,98 +145,6 @@ public:
 private:
 
 };
-
-inline bool DetGeo::LoadDetectorGeo(TString fileName, bool verbose){
-
-  TMacro * haha = new TMacro();
-  if( haha->ReadFile(fileName) > 0 ) {
-    if( LoadDetectorGeo(haha, verbose) ){
-      delete haha;
-      return true;
-    }else{
-      delete haha; 
-      return false;
-    }
-  }else{
-    delete haha;
-    return false;
-  }
-}
-
-///Using TMacro to load the detectorGeo frist,
-///this indrect method is good for loading detectorGeo from TMacro in root file
-inline bool DetGeo::LoadDetectorGeo(TMacro * macro, bool verbose){
-
-  if( macro == NULL ) return false;
-
-  TList * haha = macro->GetListOfLines();
-  int numLine = (haha)->GetSize();
-
-  // for( int i = 0; i < 2 ; i++) array[i].pos.clear();
-
-  int detFlag = 0;
-  int detLine = 0;
-
-  for( int i = 0 ; i < numLine; i++){
-
-    std::string line = macro->GetListOfLines()->At(i)->GetName();
-
-    if( AnalysisLib::isEmptyOrSpaces(line) ) continue;
-
-    std::vector<std::string> str = AnalysisLib::SplitStr(line, " ");
-
-    // printf("%3d | %s\n", i,  str[0].c_str());
-    if( str[0].find("#//") != std::string::npos ) continue;
-    if( str[0].find("####") != std::string::npos ) break;
-    if( str[0].find("#===") != std::string::npos ) {
-      detFlag ++;
-      array.push_back(Array());
-      aux.push_back(Auxillary());
-      detLine = 0;
-      continue;;
-    }
-
-    if( detFlag == 0 ){
-      if ( detLine == 0 ) {
-        Bfield = atof(str[0].c_str());
-        BfieldSign = Bfield > 0 ? 1: -1;
-      }
-      if ( detLine ==  1 ) bore              = atof(str[0].c_str());
-    }
-
-    if( detFlag >  0){
-      unsigned short ID = detFlag - 1;
-      if ( detLine ==  0 ) array[ID].enable       = str[0] == "true" ? true : false;
-      if ( detLine ==  1 ) aux[ID].detPos         = atof(str[0].c_str());
-      if ( detLine ==  2 ) aux[ID].innerRadius    = atof(str[0].c_str());
-      if ( detLine ==  3 ) aux[ID].outerRadius    = atof(str[0].c_str());
-      if ( detLine ==  4 ) aux[ID].isCoincident   = str[0] == "true" ? true : false;
-      if ( detLine ==  5 ) aux[ID].detPos1        = atof(str[0].c_str());
-      if ( detLine ==  6 ) aux[ID].detPos2        = atof(str[0].c_str());
-      if ( detLine ==  7 ) aux[ID].elumPos1       = atof(str[0].c_str());
-      if ( detLine ==  8 ) aux[ID].elumPos2       = atof(str[0].c_str());
-      if ( detLine ==  9 ) array[ID].detPerpDist  = atof(str[0].c_str());
-      if ( detLine == 10 ) array[ID].detWidth     = atof(str[0].c_str());
-      if ( detLine == 11 ) array[ID].detLength    = atof(str[0].c_str());
-      if ( detLine == 12 ) array[ID].blocker      = atof(str[0].c_str());
-      if ( detLine == 13 ) array[ID].firstPos     = atof(str[0].c_str());
-      if ( detLine == 14 ) array[ID].eSigma       = atof(str[0].c_str());
-      if ( detLine == 15 ) array[ID].zSigma       = atof(str[0].c_str());
-      if ( detLine == 16 ) array[ID].detFaceOut   = str[0] == "Out" ? true : false;
-      if ( detLine == 17 ) array[ID].rowDet         = atoi(str[0].c_str());
-      if ( detLine >= 18 ) array[ID].pos.push_back(atof(str[0].c_str()));
-    }
-
-    detLine ++;
-  }
-
-  Finalize();
-
-  if( verbose ) Print(false); 
-
-  return true;
-
-}
 
 /// absolute detector positions, the z-range of the enabled arrays, and numGeo
 inline void DetGeo::Finalize(){

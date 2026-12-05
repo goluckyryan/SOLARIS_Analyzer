@@ -74,7 +74,7 @@ int main (int argc, char *argv[]) { //TODO add angle range
   std::string ptolemyInFileName = argv[1];
   ptolemyInFileName += ".in";
   printf("=================== Create InFile\n");
-  InFileCreator( readFile, ptolemyInFileName, angMin, angMax, angStep);
+  if( InFileCreator( readFile, ptolemyInFileName, angMin, angMax, angStep) != 1 ) return 1;
   
   //================= run ptolemy
   std::string ptolemyOutFileName = argv[1];
