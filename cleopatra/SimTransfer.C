@@ -19,7 +19,6 @@
 #include "ClassDecay.h"
 #include "ClassTransfer.h"
 #include "ClassHelios.h"
-#include "ClassElum.h"
 
 void PrintEZPlotPara(TransferReaction tran, HELIOS helios){
 
@@ -116,11 +115,11 @@ int Transfer(
   /// Target scattering: energy loss, energy straggling and angular straggling of the beam before the
   /// vertex and of the light and heavy particle after it, from the tables of `Solaris stopping`
   /// (stopping/<ion>_in_<material>.txt next to the config).
-  const size_t slash = configFile.rfind('/');
-  const std::string dir = slash == std::string::npos ? "" : configFile.substr(0, slash + 1);   /// the config's folder
   TargetScattering msA;
   std::vector<TargetScattering> msb(numTransfer), msB(numTransfer);
   if( isScattering ){
+    const size_t slash = configFile.rfind('/');
+    const std::string dir = slash == std::string::npos ? "" : configFile.substr(0, slash + 1);
     bool ok = msA.LoadTable(dir + reactionConfig.beamStoppingPowerFile);
     for( unsigned short k = 0; k < numTransfer; k++ ){
       const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
@@ -143,32 +142,6 @@ int Transfer(
            cfg.materialName.c_str(), reactionConfig.targetDensity, reactionConfig.targetThickness * 1e4,
            lossOnly.empty() ? "" : "; energy loss only (SRIM table) for:", lossOnly.c_str());
   }
-  //*############################################# elum (greatPlan.md S8)
-  /// The luminosity detector: every light particle is followed to it (Elum::CalHit) and its energy
-  /// deposit in the Si taken from stopping/<light>_in_Si.txt. With the elum on, Config has appended the
-  /// beam's elastic scattering on each target nucleus (Recoil::isElastic): simulated after the
-  /// reactions, Rutherford in the thetaCM range that can reach the elum, "elum.events" events each.
-  const ElumGeo & elumGeo = detGeoConfig.elum;
-  const bool isElum = elumGeo.enable;
-  Elum elum;
-  std::vector<TargetScattering> elumTab(numTransfer);
-  std::vector<int> elasticK;   /// k of the elastic channels
-  for( unsigned short k = 0; k < numTransfer; k++ ) if( reactionConfig.recoil[reactIdx[k]].isElastic ) elasticK.push_back(k);
-  if( isElum ){
-    elum.SetGeometry(elumGeo, detGeoConfig.bore);
-    bool ok = true;
-    for( unsigned short k = 0; k < numTransfer; k++ ){
-      if( !elumTab[k].LoadTable(dir + Config::ElumTable(reactionConfig.recoil[reactIdx[k]].light.Name)) ) ok = false;
-    }
-    if( !ok ){
-      printf("\e[31m !!!!!! the elum needs the Si tables above: run `Solaris stopping %s`. Abort.\e[0m\n", configFile.c_str());
-      delete [] transfer; delete [] nominal; delete [] decay;
-      return 1;
-    }
-  }else{
-    printf("----- elum disabled: elastic scattering is not computed (enable \"elum\" in \"detectors\" to get it)\n");
-  }
-
   const bool isBeamOffset  = reactionConfig.beamX != 0 || reactionConfig.beamY != 0 ||
                              reactionConfig.beamXSigma != 0 || reactionConfig.beamYSigma != 0;
 
@@ -295,7 +268,7 @@ int Transfer(
              ptolemyRoot.Data(), basicConfig.c_str());
     }else{
       for( int j = 0; j < numTransfer; j++ ){
-        if( !useDWBA[j] && !reactionConfig.recoil[reactIdx[j]].isElastic && !transfer[j].GetExList()->ExList.empty() ){
+        if( !useDWBA[j] && !transfer[j].GetExList()->ExList.empty() ){
           printf("\e[31m !!!!!! %s has no DWBA channel while other reactions have: its yield relative to theirs is unknown.\n"
                  "        Add its channels to the DWBA file, disable it, or simulate without DWBA. Abort.\e[0m\n",
                  transfer[j].GetReactionName().Data());
@@ -316,7 +289,7 @@ int Transfer(
     if( transfer[i].GetExList()->ExList.size() > 0 ){
 
       listOfTransfer[i] = true;
-      if( !reactionConfig.recoil[reactIdx[i]].isElastic ) activeTransfer.push_back(i);   /// elastic: own events
+      activeTransfer.push_back(i);
 
       transfer[i].PrintReaction(false);
       transfer[i].GetExList()->Print();
@@ -330,7 +303,7 @@ int Transfer(
     }
   }
 
-  if( activeTransfer.empty() && elasticK.empty() ){
+  if( activeTransfer.empty() ){
     printf("\e[31m !!!!!! no reaction has any excited state. Nothing to simulate. Abort.\e[0m\n");
     delete [] transfer; delete [] decay; delete [] useDWBA;
     return 1;
@@ -356,55 +329,6 @@ int Transfer(
     totalWeight += w;
     cumWeight.push_back(totalWeight);
     printf("   %-20s %10.4g\n", rc.name.c_str(), w);
-  }
-
-  //*############################################# elastic channels: the thetaCM range that reaches the elum
-  /// Scan the nominal reaction (config beam energy, on axis) in thetaCM steps of 0.05 deg (and in phiCM
-  /// for the stub; the disk and the S1 are round), ignoring the arrays and the recoil detector, which only
-  /// stop more. The range is widened to [0.8 x lowest, 1.2 x highest] for the beam spread, spot and target
-  /// scattering (multiplicative: Rutherford is steep at small angles). Rutherford is sampled in it; sigma = its integral, so (elum hits / N) x sigma is the
-  /// cross-section the elum sees, the number a luminosity needs.
-  struct ElasticRun { int k; double thMin, thMax, A, sigma; long long n = 0, nHit = 0; };
-  std::vector<ElasticRun> elasticRuns;
-  for( int k : elasticK ){
-    const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
-    TransferReaction tr;
-    tr.SetReactionFromReactionConfigClass(reactionConfig, reactIdx[k]);
-    tr.SetExB(0);
-    tr.SetIncidentEnergyAngle(reactionConfig.beamEnergy, 0, 0);
-    tr.CalReactionConstant();
-    HELIOS hs;
-    hs.SetDetectorGeometry(detGeoConfig, allowedArrays[k][0]);
-    const int nPhi = elumGeo.type == ElumGeo::Stub ? 72 : 1;
-    const double step = 0.05 * TMath::DegToRad();
-    double lo = -1, hi = -1;
-    for( int it = 1; it * step < TMath::Pi(); it++ ){
-      const double th = it * step;
-      for( int p = 0; p < nPhi; p++ ){
-        tr.Event(th, TMath::TwoPi() * p / nPhi);
-        hs.CalTrajectoryPara(tr.GetPb(), true);
-        const trajectory o = hs.GetTrajectory_b();
-        if( elum.CalHit(o.theta, o.phi, o.rho, detGeoConfig.BfieldSign) == Elum::Hit ){
-          if( lo < 0 ) lo = th;
-          hi = th;
-          break;
-        }
-      }
-    }
-    if( lo < 0 ){
-      printf("\e[33m----- elum: %s never reaches the elum (thetaCM scan): no elastic events.\e[0m\n", rc.name.c_str());
-      continue;
-    }
-    ElasticRun run;
-    run.k = k;
-    run.thMin = std::max(0.01 * TMath::DegToRad(), 0.8 * (lo - step));
-    run.thMax = std::min(179.99 * TMath::DegToRad(), 1.2 * (hi + step));
-    run.A = Elum::RutherfordA(reactionConfig.beamZ, rc.targetZ, tr.GetCMTotalKE());
-    run.sigma = Elum::RutherfordSigma(run.A, run.thMin, run.thMax);
-    elasticRuns.push_back(run);
-    printf("----- elum: %-20s thetaCM %.2f - %.2f deg reach it; Rutherford in %.2f - %.2f deg, %.4g mb (Ecm %.3f MeV)\n",
-           rc.name.c_str(), lo * TMath::RadToDeg(), hi * TMath::RadToDeg(), run.thMin * TMath::RadToDeg(),
-           run.thMax * TMath::RadToDeg(), run.sigma, tr.GetCMTotalKE());
   }
 
   //*############################################# build tree
@@ -565,25 +489,6 @@ int Transfer(
   tree->Branch("rhoRecoil", &rhoRecoil, "rhoRecoil/D");
   
 
-  /// elum: the light particle at the elum (Elum::CalHit), only with the elum enabled
-  int elumHit = 0, elumRing = -1, elumSector = -1, elumPunch = 0;
-  double xElum, yElum, rhoElum, zElum, eElum;
-  if( isElum ){
-    tree->Branch("elumHit",       &elumHit, "elumHit/I");          /// Elum::Code, see "elumHitMeaning"
-    tree->Branch("xElum",           &xElum, "xElum/D");
-    tree->Branch("yElum",           &yElum, "yElum/D");
-    tree->Branch("rhoElum",       &rhoElum, "rhoElum/D");
-    tree->Branch("zElum",           &zElum, "zElum/D");
-    tree->Branch("elumRing",     &elumRing, "elumRing/I");          /// S1 only
-    tree->Branch("elumSector", &elumSector, "elumSector/I");        /// S1 only
-    tree->Branch("eElum",           &eElum, "eElum/D");             /// energy deposited in the Si, MeV
-    tree->Branch("elumPunch",   &elumPunch, "elumPunch/I");         /// 1 = passed through the Si
-    TMacro elumMeaning;
-    for( int code : {1, -1, -2, -3, -4, -5} ) elumMeaning.AddLine(Form("%4d = %s", code, Elum::CodeMsg(code)));
-    elumMeaning.AddLine("   0 = not tracked (Tb = TB = 0)");
-    elumMeaning.Write("elumHitMeaning");
-  }
-  
   ///in case need other recoil detector. 
   double xRecoil1, yRecoil1, rhoRecoil1;
   bool isAnyRecoil1 = false;
@@ -737,8 +642,8 @@ int Transfer(
   shown = false;
   
   //change the number of event into human easy-to-read form
-  int numEvent = activeTransfer.empty() ? 0 : reactionConfig.numEvents;   /// only elastic channels: none
-  int digitLen = TMath::Floor(TMath::Log10(std::max(numEvent, 1)));
+  int numEvent = reactionConfig.numEvents;
+  int digitLen = TMath::Floor(TMath::Log10(numEvent));
   TString numEventStr;
   if( 3 <= digitLen && digitLen < 6 ){
     numEventStr.Form("%5.1f kilo", numEvent/1000.);
@@ -766,10 +671,23 @@ int Transfer(
   TF1 * angDist = nullptr;
 
   //*====================================================== calculate event
-  /// One event of reaction rID: beam, vertex, reaction, target, decay, tracking; sets the branch
-  /// variables (the caller fills the tree). elastic: thetaCM from Rutherford in [elThMin, elThMax] (rad).
-  double elThMin = 0, elThMax = 0;
-  auto simulateEvent = [&](bool elastic){
+  count = 0;
+  for( int i = 0; i < numEvent; i++){
+    bool redoFlag = true;
+    if( !reactionConfig.isRedo ) redoFlag = false;
+    do{
+
+      /// Draw only among reactions that have levels. The old code drew from all and `continue`d
+      /// on a skipped one, which jumps to while(redoFlag) and, without redo, filled the tree
+      /// with the previous event's values. With every reaction active this is the same draw.
+      /// Weighted draw. With equal weights it consumes one Rndm() and picks the same reaction as
+      /// the old uniform gRandom->Integer(n), so the random sequence is unchanged.
+      {
+        double u = gRandom->Rndm() * totalWeight;
+        size_t pick = std::lower_bound(cumWeight.begin(), cumWeight.end(), u) - cumWeight.begin();
+        if( pick >= cumWeight.size() ) pick = cumWeight.size() - 1;
+        rID = activeTransfer[pick];
+      }
       rIDout = reactIdx[rID];
       ExCal_E = ExCal_XY = ExCal_EXY = TMath::QuietNaN();
       thetaCMCal_E = thetaCMCal_XY = thetaCMCal_EXY = TMath::QuietNaN();
@@ -827,9 +745,7 @@ int Transfer(
       transfer[rID].CalReactionConstant();
 
       //==== Calculate thetaCM, phiCM
-      if( elastic ){
-        thetaCM = Elum::RutherfordSample(elThMin, elThMax, gRandom->Rndm());
-      }else if( dwbaFuncIndex[rID][ExID] >= 0 ){
+      if( dwbaFuncIndex[rID][ExID] >= 0 ){
         angDist = (TF1 *) distList->At( dwbaFuncIndex[rID][ExID] );
         thetaCM = angDist->GetRandom() / 180. * TMath::Pi();
       }else{
@@ -893,8 +809,6 @@ int Transfer(
       const double nan = TMath::QuietNaN();
       e = z = detX = z0 = t = rho = rhoArray = xArray = yArray = nan;
       rhoRecoil = tB = xRecoil = yRecoil = rhoB = nan;
-      xElum = yElum = rhoElum = zElum = eElum = nan;
-      elumHit = 0; elumRing = elumSector = -1; elumPunch = 0;
       xRecoil1 = yRecoil1 = rhoRecoil1 = xRecoil2 = yRecoil2 = rhoRecoil2 = nan;
       ExCal = thetaCMCal = nan;
       Td = rhoRecoil_d = xRecoil_d = yRecoil_d = nan;
@@ -943,28 +857,6 @@ int Transfer(
       xArray = orb_b.x;
       yArray = orb_b.y;
       
-      //ELUM: stopped first by a downstream array it hits, or by the recoil detector it crosses
-      if( isElum && Tb > 0 ){
-        double zStop = TMath::QuietNaN();
-        for( int a : allowedArrays[rID] ){
-          const double za = heliosArr[a].GetTrajectory_b().z;
-          if( codes[a] == 1 && za > 0 && !(zStop <= za) ) zStop = za;
-        }
-        const Auxillary aux = heliosArr[A].GetAuxGeometry();
-        if( aux.detPos > 0 && !(zStop <= aux.detPos) ){
-          const double rr = heliosArr[A].GetR(aux.detPos);
-          if( aux.innerRadius <= rr && rr < aux.outerRadius ) zStop = aux.detPos;
-        }
-        elumHit = elum.CalHit(orb_b.theta, orb_b.phi, orb_b.rho, detGeoConfig.BfieldSign, vertexX, vertexY, zStop);
-        xElum = elum.GetX(); yElum = elum.GetY(); rhoElum = elum.GetRho(); zElum = elum.GetZ();
-        elumRing = elum.GetRing(); elumSector = elum.GetSector();
-        if( elumHit == Elum::Hit ){
-          bool punch = false;
-          eElum = elum.Deposit(elumTab[rID], Tb, &punch);
-          elumPunch = punch;
-        }
-      }
-
       //Recoil
       rhoRecoil = orb_B.R;
       tB = orb_B.t;
@@ -1032,15 +924,30 @@ int Transfer(
     }
 
     arrayID = (hit == 1) ? A : -1;
-  };
+    if( hit == 1)  count ++;
 
-  auto progress = [&](long long i, long long n){
+    if( reactionConfig.isRedo ){
+      if( hit == 1) {
+        redoFlag = false;
+      }else{
+        redoFlag = true;
+        //printf("%d, %2d, thetaCM : %f, theta : %f, z0: %f \n", i, hit, thetaCM * TMath::RadToDeg(), thetab, helios.GetZ0());
+      }
+    }else{
+      redoFlag = false;
+    }
+
+    }while( redoFlag );
+    tree->Fill();
+
+    //#################################################################### Timer  
     clock.Stop("timer");
     Double_t time = clock.GetRealTime("timer");
     clock.Start("timer");
+
     if ( !shown ) {
       if (fmod(time, 10) < 1 ){
-        printf( "%10lld[%2d%%]| %8.2f sec | expect: %5.1f min \n", i, TMath::Nint((i+1)*100./n), time , n*time/(i+1)/60);
+        printf( "%10d[%2d%%]| %8.2f sec | expect: %5.1f min \n", i, TMath::Nint((i+1)*100./numEvent), time , numEvent*time/(i+1)/60);
         fflush(stdout);                 // live progress when piped (Solaris sim from SolSim)
         shown = 1;
       }
@@ -1049,58 +956,7 @@ int Transfer(
         shown = 0;
       }
     }
-  };
-
-  count = 0;
-  for( int i = 0; i < numEvent; i++){
-    bool redoFlag = reactionConfig.isRedo;
-    do{
-      /// Draw only among reactions that have levels (elastic channels have their own events below).
-      /// Weighted draw. With equal weights it consumes one Rndm() and picks the same reaction as
-      /// the old uniform gRandom->Integer(n), so the random sequence is unchanged.
-      {
-        double u = gRandom->Rndm() * totalWeight;
-        size_t pick = std::lower_bound(cumWeight.begin(), cumWeight.end(), u) - cumWeight.begin();
-        if( pick >= cumWeight.size() ) pick = cumWeight.size() - 1;
-        rID = activeTransfer[pick];
-      }
-      simulateEvent(false);
-      if( hit == 1 ) count++;
-      redoFlag = reactionConfig.isRedo && hit != 1;   /// redo until the light particle hits an array
-    }while( redoFlag );
-    tree->Fill();
-    progress(i, numEvent);
-  }
-
-  //*====================================================== elastic channels of the elum
-  /// "elum.events" events each, no redo; the counts and sigma go to the TMacro "elumElastic"
-  for( ElasticRun & run : elasticRuns ){
-    rID = run.k;
-    elThMin = run.thMin; elThMax = run.thMax;
-    run.n = elumGeo.events;
-    printf("\e[32m#################################### elastic %s: %lld events\e[0m\n",
-           reactionConfig.recoil[reactIdx[run.k]].name.c_str(), run.n);
-    clock.Reset(); clock.Start("timer"); shown = false;
-    for( long long i = 0; i < run.n; i++ ){
-      simulateEvent(true);
-      if( hit == 1 ) count++;
-      if( elumHit == Elum::Hit ) run.nHit++;
-      tree->Fill();
-      progress(i, run.n);
-    }
-  }
-  if( !elasticRuns.empty() ){
-    TMacro elumElastic;
-    elumElastic.AddLine("#rID  name  thetaCM_min_deg  thetaCM_max_deg  A_mb_sr  sigma_mb  events  elum_hits");
-    printf("=============== elum, elastic: (hits / events) x sigma = the cross-section the elum sees\n");
-    for( const ElasticRun & run : elasticRuns ){
-      const std::string & nm = reactionConfig.recoil[reactIdx[run.k]].name;
-      elumElastic.AddLine(Form("%d %s %.6g %.6g %.6g %.6g %lld %lld", reactIdx[run.k], nm.c_str(), run.thMin * TMath::RadToDeg(),
-                               run.thMax * TMath::RadToDeg(), run.A, run.sigma, run.n, run.nHit));
-      printf("   %-20s %lld / %lld hits x %.4g mb = %.4g mb\n", nm.c_str(), run.nHit, run.n, run.sigma,
-             run.n > 0 ? run.sigma * run.nHit / run.n : 0.);
-    }
-    elumElastic.Write("elumElastic");
+    
   }
 
   saveFile->Write();

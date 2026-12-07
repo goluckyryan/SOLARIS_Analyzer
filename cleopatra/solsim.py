@@ -59,6 +59,7 @@ import configcheck   # noqa: E402
 import configedit    # noqa: E402
 import jsonc         # noqa: E402
 import elum          # noqa: E402
+import recoil        # noqa: E402
 import kinematics    # noqa: E402
 
 np.seterr(all="ignore")
@@ -67,6 +68,7 @@ SOLARIS_CLI = REPO / "armory" / "Solaris"
 # ---------------------------------------------------------------- plot style
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # fixed order
 TEXT2, GRID, NEUTRAL = "#666666", "#e7e7e7", "#9c9c9c"
+ELASTIC_INK = "#3a3a3a"     # the elastically scattered beam in the Recoil tab (not a series hue)
 BLUES = LinearSegmentedColormap.from_list("solsim_blues", ["#cce3fd", "#84b9f3", "#257de0", "#1757ac", "#0e3d7e"])
 matplotlib.rcParams.update({
     "axes.edgecolor": NEUTRAL, "axes.labelcolor": "#222222", "axes.grid": True, "grid.color": GRID,
@@ -3224,10 +3226,9 @@ def eval_gate(expr, arrays):
 PAD_BRANCHES = {   # branches each pad reads (besides rID, ExID and the gate)
     "pEZ": ["e", "z"], "pRecoilXY": ["xRecoil", "yRecoil"], "pRecoilXY1": ["xRecoil1", "yRecoil1"],
     "pRecoilXY2": ["xRecoil2", "yRecoil2"], "pThetaCM": ["thetaCM"], "pExCal": ["ExCal"],
-    "pArrayXY": ["xArray", "yArray"], "pElumXY": ["elumHit", "xElum", "yElum", "zElum"], "pTDiffZ": ["t", "tB", "z"],
+    "pArrayXY": ["xArray", "yArray"], "pTDiffZ": ["t", "tB", "z"],
     "pRecoilRThetaCM": ["rhoRecoil", "thetaCM"], "pRecoilRZ": ["rhoRecoil", "z"],
-    "pElumE": ["elumHit", "eElum", "rhoElum", "zElum", "elumPunch"],
-    "pRecoilRTR": ["rhoRecoil", "TB"], "pThetaCM_Z": ["thetaCM", "z"], "pElumThetaCM": ["elumHit", "thetaCM"],
+    "pRecoilRTR": ["rhoRecoil", "TB"], "pThetaCM_Z": ["thetaCM", "z"],
     "pBeamXY": ["beamX", "beamY"], "pExCalBudget": ["Ex", "ExCal", "ExCal_E", "ExCal_XY", "ExCal_EXY"],
     "pHitID": ["hit"], "pInfo": [], "pEmpty": [],
 }
@@ -3372,11 +3373,6 @@ class SimResultTab(QtWidgets.QWidget):
                 m = re.match(r"\s*(\d+)\s*\|\s*(.*?)\s*(@.*)?$", ln)
                 if m:
                     self.reactions[int(m.group(1))] = re.sub(r"\^\{(\w+)\}", r"\1", m.group(2))
-            self.elum_elastic = {}   # rID -> (thetaCM min, max [deg], A [mb/sr], sigma [mb], events, elum hits)
-            for ln in lines("elumElastic"):
-                v = ln.split()
-                if len(v) == 8 and not ln.startswith("#"):
-                    self.elum_elastic[int(v[0])] = tuple(map(float, v[2:6])) + (int(v[6]), int(v[7]))
             self.hit_meaning = {}
             for ln in lines("hitMeaning"):
                 m = re.match(r"\s*(-?\d+)\s*=\s*(.*)", ln)
@@ -3472,11 +3468,7 @@ class SimResultTab(QtWidgets.QWidget):
         """Ranges as SimChecker.C: z over the arrays the reaction reaches (+-50 mm), e up to 1.1 x the
         largest level-curve e inside them (rounded up), thetaCM max from simChecker.jsonc or auto."""
         cfg = self.cfg
-        R = None
-        if cfg and r < len(cfg.reactions):
-            R = cfg.reactions[r]
-        elif cfg and r - len(cfg.reactions) < len(cfg.elastic):
-            R = cfg.elastic[r - len(cfg.reactions)]      # an elastic channel of the elum
+        R = cfg.reactions[r] if cfg and r < len(cfg.reactions) else None
         arrays = kinematics.reaching_arrays(cfg, R) if R else []
         levels = self.levels.get(r, [row[0] for row in R.levels] if R else [0.0])
         zlo, zhi = 1e9, -1e9
@@ -3511,59 +3503,6 @@ class SimResultTab(QtWidgets.QWidget):
                 "recPos": cfg.recoil_pos if cfg else 0.0,
                 "recPosExtra": list(getattr(cfg, "extra_recoil_pos", [])) if cfg else [], "B": cfg.B_T if cfg else 0.0}
 
-    def _elum_pad(self, ax, name):
-        """The elum pads, as ClassSimPlotter ElumPad: the reaction's events that hit the elum (elumHit == 1),
-        not the pad gate."""
-        g = self.cfg.elum if self.cfg else None
-        if g is None or not g.enabled or self.get("elumHit") is None:
-            ax.set_axis_off()
-            ax.text(0.05, 0.5, 'elum not enabled\n("elum" in config.jsonc "detectors")', fontsize=9, color=TEXT2,
-                    transform=ax.transAxes)
-            return
-        G = self.get
-        sel = self.inR & (G("elumHit") == 1)
-        stub = g.type == "stub"
-        rmax = (max(g.radius, g.blockerOuterR) if g.type == "disk" else g.outerR) * 1.2
-        where = f"stub @ z {g.pos:.0f}–{g.pos + g.length:.0f} mm" if stub else f"{g.type} @ {g.pos:.0f} mm"
-        c0, s0 = math.cos(math.radians(g.phi)), math.sin(math.radians(g.phi))
-        if name == "pElumXY":
-            if stub:
-                across = -G("xElum") * s0 + G("yElum") * c0
-                self._h2(ax, G("zElum"), across, (g.pos, g.pos + g.length), (-0.6 * g.width, 0.6 * g.width),
-                         f"elum hits, {where}", "z [mm]", "across [mm]", sel=sel)
-            else:
-                self._h2(ax, G("xElum"), G("yElum"), (-rmax, rmax), (-rmax, rmax), f"elum hits, {where}", "x [mm]", "y [mm]",
-                         sel=sel)
-                rings = [(g.radius if g.type == "disk" else g.innerR, NEUTRAL, "-"), (g.outerR if g.type == "S1" else 0, NEUTRAL, "-"),
-                         (g.blockerOuterR, TEXT2, "--")]
-                for r, col, ls in rings:
-                    if r > 0:
-                        ax.add_patch(matplotlib.patches.Circle((0, 0), r, fill=False, color=col, ls=ls, lw=0.8))
-                ax.set_aspect("equal", adjustable="box")
-        elif name == "pElumE":
-            e = G("eElum")
-            top = float(np.nanmax(e[sel])) * 1.1 if sel.any() else 1.0
-            x = G("zElum") if stub else G("rhoElum")
-            xr = (g.pos, g.pos + g.length) if stub else (0, rmax)
-            self._h2(ax, x, e, xr, (0, top), f"elum deposited energy, {where}", "z [mm]" if stub else "r [mm]",
-                     "E$_{dep}$ [MeV]", sel=sel)
-            ax.text(0.03, 0.93, f"{g.thickness:g} µm Si; punch-through: {int((sel & (G('elumPunch') == 1)).sum()):,}",
-                    transform=ax.transAxes, fontsize=8)
-        else:
-            th = G("thetaCM")[sel]
-            top = min(180.0, 5 * math.ceil(float(th.max()) / 5 + 1e-9)) if len(th) else 50.0
-            ax.hist(th, bins=200, range=(0, top), histtype="stepfilled", color=SERIES[0], alpha=0.85)
-            ax.set_xlim(0, top)
-            ax.set_title("θCM of the elum hits")
-            ax.set_xlabel("θCM [deg]")
-            ax.set_ylabel("count")
-            lines = [f"{len(th):,} hits"]
-            el = self.elum_elastic.get(self.cmb.currentData())
-            if el:
-                t1, t2, A, sig, N, nh = el
-                lines += [f"Rutherford {t1:.1f}–{t2:.1f}°: {sig:.4g} mb", f"elum sees {nh:,} / {N:,} × σ = {sig * nh / max(N, 1):.4g} mb"]
-            ax.text(0.97, 0.95, "\n".join(lines), ha="right", va="top", transform=ax.transAxes, fontsize=8)
-
     def _missing(self, ax, names):
         ax.set_axis_off()
         ax.text(0.5, 0.5, "not in this file: " + ", ".join(names), ha="center", va="center", color=TEXT2,
@@ -3588,8 +3527,6 @@ class SimResultTab(QtWidgets.QWidget):
         return (float(v.min()), float(v.max())) if len(v) else (0.0, 1.0)
 
     def _pad(self, ax, name, ctx):
-        if name in ("pElumXY", "pElumE", "pElumThetaCM"):
-            return self._elum_pad(ax, name)
         need = [b for b in PAD_BRANCHES.get(name, []) if b not in ("ExCal_E", "ExCal_XY", "ExCal_EXY")]
         miss = [b for b in need if self.get(b) is None]
         if miss and name != "pBeamXY":
@@ -4245,13 +4182,14 @@ def target_nuclei(cfg, per_molecule):
 class ElasticTab(QtWidgets.QWidget):
     """Elastic scattering A(a,a)A of the beam on the target nuclei, seen by the elum (greatPlan.md S8): the
     kinematics (E_a vs theta_a, E_A vs theta_A, theta_A vs theta_a), the thetaCM range that reaches a what-if elum
-    (type, position, blocker gap, distance; starts from the config), the Rutherford cross-section it sees, the
-    luminosity from it, and a table of the same for a list of elum positions (click a row to move the elum
-    there). No Monte Carlo: nominal beam on axis (elum.scan / elum.seen); arrays and the recoil detector are not
-    included. SimTransfer runs the same channels with everything (Sim Result, pElum* pads)."""
+    (type, position, blocker gap, distance, Si thickness; starts from the config, "Write to config.jsonc"
+    puts it back), the energy deposited in it, the Rutherford cross-section it sees, the luminosity from it,
+    and a table of the same for a list of elum positions (click a row to move the elum there). No Monte Carlo:
+    nominal beam on axis (elum.scan / elum.seen); arrays and the recoil detector are not included.
+    SimTransfer does not simulate the elum."""
 
     Z_LIST = "50, 100, 150, 200, 250, 300, 400, 500, 700, 1000"
-    TABLE_COLS = ["z [mm]", "θCM [deg]", "σ seen [mb]", "E_a [MeV]", "turns", "rate [1/s]"]
+    TABLE_COLS = ["z [mm]", "θCM [deg]", "integrated σ [mb]", "E_a [MeV]", "turns", "rate [1/s]"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -4259,6 +4197,8 @@ class ElasticTab(QtWidgets.QWidget):
         self.setup = None
         self.channels = []
         self.result = None
+        self._cur_type, self._by_type = "disk", {}     # type -> {"pos": mm, "thk": um} last set for it
+        self._si = {}                                   # (A, Z) -> elum.RangeTable in Si (pycatima), or None
         self.dirty = True                     # computed when shown (the scans take a moment)
         self.timer = QtCore.QTimer(self, singleShot=True, interval=150)
         self.timer.timeout.connect(self.redraw)
@@ -4291,10 +4231,19 @@ class ElasticTab(QtWidgets.QWidget):
         self.sp_loops.setRange(1, 1000)
         self.sp_loops.setToolTip("a hit after more turns than this is not counted (as the arrays)")
         self.sp_loops.valueChanged.connect(self._later)
+        self.sp_thk = dspin(1, 5000, 10, 0, " µm", "Si thickness: the energy deposited (\"deposited energy\")")
+        self.chk_dep = QtWidgets.QCheckBox("deposited energy")
+        self.chk_dep.setChecked(True)
+        self.chk_dep.setToolTip("upper-left plot: also the energy the light particle deposits in the Si (all of it "
+                                "when it stops; less when it punches through). Stopping powers: pycatima")
+        self.chk_dep.toggled.connect(self._later)
         b_reset = QtWidgets.QPushButton("Reset to config")
         b_reset.setToolTip("the elum of config.jsonc (Setup tab)")
         b_reset.clicked.connect(self.reset_geometry)
-        ge = QtWidgets.QGroupBox("elum (what-if; not written to the config)")
+        self.b_write = QtWidgets.QPushButton("Write to config.jsonc")
+        self.b_write.setToolTip("this elum into config.jsonc (enabled; saved; Ctrl+Z in Setup, then Save, undoes)")
+        self.b_write.clicked.connect(self.write_config)
+        ge = QtWidgets.QGroupBox("elum (what-if until written to the config)")
         fe = QtWidgets.QFormLayout(ge)
         fe.addRow("type", self.cmb_type)
         fe.addRow("pos", self.sp_pos)
@@ -4303,7 +4252,14 @@ class ElasticTab(QtWidgets.QWidget):
         fe.addRow("distance", self.sp_perp)
         fe.addRow("φ", self.sp_phi)
         fe.addRow("max turns", self.sp_loops)
-        fe.addRow(b_reset)
+        hthk = QtWidgets.QHBoxLayout()
+        hthk.addWidget(self.sp_thk)
+        hthk.addWidget(self.chk_dep)
+        fe.addRow("thickness", hthk)
+        hb = QtWidgets.QHBoxLayout()
+        hb.addWidget(b_reset)
+        hb.addWidget(self.b_write)
+        fe.addRow(hb)
         self.form_elum = fe
 
         # ---- luminosity
@@ -4322,7 +4278,7 @@ class ElasticTab(QtWidgets.QWidget):
         gl = QtWidgets.QGroupBox("Luminosity")
         fl = QtWidgets.QFormLayout(gl)
         fl.addRow("target nuclei [1/cm²]", self.lbl_nt)
-        fl.addRow("σ seen [mb]", self.lbl_sig)
+        fl.addRow("integrated σ [mb]", self.lbl_sig)
         fl.addRow("beam [pps]", self.ed_pps)
         fl.addRow("luminosity [1/(cm² s)]", self.lbl_L)
         fl.addRow("elum rate [1/s]", self.lbl_rate)
@@ -4392,13 +4348,13 @@ class ElasticTab(QtWidgets.QWidget):
 
     def _controls(self):
         return (self.cmb_type.currentText(), self.sp_pos.value(), self.sp_gap.value(), self.sp_perp.value(),
-                self.sp_phi.value(), self.sp_loops.value())
+                self.sp_phi.value(), self.sp_loops.value(), self.sp_thk.value())
 
     def reset_geometry(self):
         if self.cfg is None:
             return
         g = self.cfg.elum
-        ws = (self.cmb_type, self.sp_pos, self.sp_gap, self.sp_perp, self.sp_phi, self.sp_loops)
+        ws = (self.cmb_type, self.sp_pos, self.sp_gap, self.sp_perp, self.sp_phi, self.sp_loops, self.sp_thk)
         for w in ws:
             w.blockSignals(True)
         self.cmb_type.setCurrentText(g.type)
@@ -4407,19 +4363,32 @@ class ElasticTab(QtWidgets.QWidget):
         self.sp_perp.setValue(g.perpDist if g.type == "stub" else ELUM_DEFAULTS["stub"]["perpDist"])
         self.sp_phi.setValue(g.phi if g.type == "stub" else 0.0)
         self.sp_loops.setValue(g.maxLoops)
+        self.sp_thk.setValue(g.thickness if g.thickness > 0 else ELUM_DEFAULTS[g.type]["thickness"])
         for w in ws:
             w.blockSignals(False)
         self._geo_cfg = self._controls()
+        self._cur_type = g.type
+        self._by_type = {g.type: {"pos": self.sp_pos.value(), "thk": self.sp_thk.value()}}
         self._show_rows()
         self._later()
 
     def _type_changed(self):
+        """Each type keeps its own position and thickness: the last ones set for it, else the config's (its
+        type), else the type's defaults. (Before, going disk -> stub left the stub at the disk's z.)"""
         t = self.cmb_type.currentText()
-        if self.cfg is not None and t != self.cfg.elum.type:
-            d = ELUM_DEFAULTS[t]
-            self.sp_pos.blockSignals(True)
-            self.sp_pos.setValue(d.get("pos", 300.0))
-            self.sp_pos.blockSignals(False)
+        self._by_type[self._cur_type] = {"pos": self.sp_pos.value(), "thk": self.sp_thk.value()}
+        self._cur_type = t
+        if t in self._by_type:
+            pos, thk = self._by_type[t]["pos"], self._by_type[t]["thk"]
+        elif self.cfg is not None and t == self.cfg.elum.type:
+            pos = self.cfg.elum.pos if self.cfg.elum.pos > 0 else ELUM_DEFAULTS[t].get("pos", 300.0)
+            thk = self.cfg.elum.thickness
+        else:
+            pos, thk = ELUM_DEFAULTS[t].get("pos", 300.0), ELUM_DEFAULTS[t]["thickness"]
+        for w, v in ((self.sp_pos, pos), (self.sp_thk, thk)):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
         self._show_rows()
         self._later()
 
@@ -4439,6 +4408,7 @@ class ElasticTab(QtWidgets.QWidget):
         g.enabled = True
         g.pos = self.sp_pos.value() if pos is None else pos
         g.maxLoops = self.sp_loops.value()
+        g.thickness = self.sp_thk.value()
         if t == "stub":
             g.perpDist, g.phi = self.sp_perp.value(), self.sp_phi.value()
         else:
@@ -4474,12 +4444,8 @@ class ElasticTab(QtWidgets.QWidget):
             self.plot.canvas.draw_idle()
             return
         g0 = self.cfg.elum
-        if not g0.enabled:
-            self.note.setText('<span style="color:#ec4647">The elum is disabled in config.jsonc: SimTransfer does not '
-                              'compute elastic scattering.</span> The what-if elum below still works.')
-        else:
-            self.note.setText(f"The elum is enabled in config.jsonc ({g0.type} @ {g0.pos:g} mm): SimTransfer runs these "
-                              f"channels, {g0.events:,} events each.")
+        state = (f"enabled ({g0.type} @ {g0.pos:g} mm, {g0.thickness:g} µm)" if g0.enabled else "disabled")
+        self.note.setText(f"config.jsonc: elum {state}." + (" The elum below differs from it." if self._edited() else ""))
         R = self.channels[max(self.cmb.currentIndex(), 0)]
         g = self.geometry()
         K, s, r = self.compute(R, g)
@@ -4501,6 +4467,17 @@ class ElasticTab(QtWidgets.QWidget):
             ax.set_title(title)
             ax.grid(color=GRID)
         curve(ax1, s["thLab"], s["e"], f"θ$_{{lab}}$ of {a} [deg]", f"E of {a} [MeV]", f"{a}: E vs θ$_{{lab}}$")
+        self.dep = None
+        if self.chk_dep.isChecked() and hit.any():
+            T = self.si_table(R.lightA, R.lightZ, float(np.nanmax(s["e"][hit])))
+            if T is None:
+                ax1.text(0.03, 0.04, "deposited energy: needs pycatima", transform=ax1.transAxes, fontsize=8)
+            else:
+                Elum_ = elum.Elum(g, self.cfg.bore_mm)
+                ed = elum.deposits(T, Elum_.thickness_mgcm2(), np.where(hit, s["e"], np.nan), s["path"])
+                self.dep = ed
+                ax1.plot(s["thLab"], ed, color=SERIES[2], lw=2, ls="--",
+                         label=f"deposited in {g.thickness:g} µm Si")
         ax1.set_xlim(0, 90)
         ax1.legend(fontsize=8, loc="upper right")
         curve(ax2, H["thetaLab"], H["e"], f"θ$_{{lab}}$ of {A} [deg]", f"E of {A} [MeV]", f"{A}: E vs θ$_{{lab}}$")
@@ -4530,8 +4507,10 @@ class ElasticTab(QtWidgets.QWidget):
             bt = f"θCM {r['th'][0]:.1f}–{r['th'][1]:.1f}° ({len(bands)} bands)"
         else:
             bt = "θCM " + ", ".join(f"{lo:.1f}–{hi:.1f}°" if hi - lo > 0.15 else f"{lo:.1f}°" for lo, hi in bands)
-        txt = (f"{bt}\nσ seen {r['sigma']:.4g} mb\nE {r['e'][0]:.2f}–{r['e'][1]:.2f} MeV" if hit.any()
+        txt = (f"{bt}\nintegrated σ {r['sigma']:.4g} mb\nE {r['e'][0]:.2f}–{r['e'][1]:.2f} MeV" if hit.any()
                else "nothing reaches the elum")
+        if self.dep is not None and np.isfinite(self.dep).any():
+            txt += f"\nE$_{{dep}}$ {np.nanmin(self.dep):.2f}–{np.nanmax(self.dep):.2f} MeV"
         ax4.text(0.97, 0.6, txt, ha="right", va="top", transform=ax4.transAxes, fontsize=9)
         where = (f"stub @ z {g.pos:g}–{g.pos + g.length:g} mm, {g.perpDist:g} mm from the axis" if g.type == "stub"
                  else f"{g.type} @ {g.pos:g} mm, blocker at {g.blocker_pos():g} mm")
@@ -4541,6 +4520,62 @@ class ElasticTab(QtWidgets.QWidget):
         self.plot.canvas.draw_idle()
         self._lumi()
         self._fill_table()
+
+    def si_table(self, A, Z, e_max):
+        """Range table of (A, Z) in Si up to at least e_max [MeV] (cached; None without pycatima)."""
+        T = self._si.get((A, Z), False)
+        if T is False or (T is not None and T.lnE[-1] < math.log(e_max)):
+            try:
+                T = elum.RangeTable.silicon(A, Z, max(1.5 * e_max, 1.0))
+            except ImportError:
+                T = None
+            self._si[(A, Z)] = T
+        return T
+
+    def config_edits(self, text, source):
+        """config.jsonc text with the elum of this tab written in (enabled): type, pos_mm, maxLoops,
+        thickness_um, and blockerGap_mm (disk, S1) or perpDist_mm, phi_deg (stub). A key that is absent stays
+        absent while its value is the default; keys of another type are removed (the config refuses them)."""
+        g = self.geometry()
+        t = g.type
+        keys = ["detectors", "elum"]
+        if "elum" not in configedit._span_tree(jsonc.strip(text, source)).children["detectors"].children:
+            text = configedit.set_value(text, source, keys, configedit.literal({"enabled": True, "type": t}), add=True)
+        for k in {k for v in configcheck.ELUM_TYPE_KEYS.values() for k in v} - set(configcheck.ELUM_TYPE_KEYS[t]):
+            text = configedit.delete_key(text, source, keys + [k])
+        dflt = ELUM_DEFAULTS[t]
+        vals = [("enabled", True, None), ("type", t, None), ("pos_mm", g.pos, dflt.get("pos")),
+                ("maxLoops", g.maxLoops, 3), ("thickness_um", g.thickness, dflt["thickness"])]
+        if t == "stub":
+            vals += [("perpDist_mm", g.perpDist, dflt["perpDist"]), ("phi_deg", g.phi, dflt["phi"])]
+        else:
+            vals += [("blockerGap_mm", g.blockerGap, dflt["blockerGap"])]
+        present = configedit._span_tree(jsonc.strip(text, source)).children["detectors"].children["elum"].children
+        for k, v, d in vals:
+            if k in present:
+                text = configedit.set_value(text, source, keys + [k], configedit.literal(v))
+            elif d is None or v != d:
+                text = configedit.set_value(text, source, keys + [k], configedit.literal(v), add=True)
+        return text
+
+    def write_config(self):
+        if self.setup is None or self.cfg is None:
+            return
+        ed = self.setup.editor
+        text = ed.toPlainText()
+        try:
+            new = self.config_edits(text, str(self.setup.path))
+            configcheck.load_text(new, str(self.setup.path), allow_empty_levels=True)
+        except (jsonc.Error, KeyError) as e:
+            QtWidgets.QMessageBox.warning(self, "Write to config.jsonc", str(e))
+            return
+        if new != text:
+            keep = {t: v for t, v in self._by_type.items() if t != self._cur_type}
+            ed.set_text_undoable(new)
+            self.setup.save()
+            self._geo_cfg = None                # not "edited": set_config takes the new config's elum
+            self.setup.validate()
+            self._by_type.update({t: v for t, v in keep.items() if t != self._cur_type})   # the other types' settings stay
 
     def _nt(self):
         R = self.channels[max(self.cmb.currentIndex(), 0)]
@@ -4571,7 +4606,7 @@ class ElasticTab(QtWidgets.QWidget):
             self._fill_table()                            # the rate column
 
     def table_rows(self):
-        """[(z, thetaCM min, max, sigma seen, E min, E max, mean turns, rate, number of thetaCM bands)] for the z list."""
+        """[(z, thetaCM min, max, integrated sigma, E min, E max, mean turns, rate, number of thetaCM bands)] for the z list."""
         R = self.channels[max(self.cmb.currentIndex(), 0)]
         rows = []
         nt, pps = self._nt(), self._v(self.ed_pps)
@@ -4620,6 +4655,270 @@ class ElasticTab(QtWidgets.QWidget):
             self.sp_pos.setValue(float(it.text()))
 
 
+class RecoilTab(QtWidgets.QWidget):
+    """The heavy recoils in the recoil detector's Si dE-E telescope (greatPlan.md S9): for every enabled
+    reaction and level, dE vs E over the thetaCM that reach the detector (between innerR and outerR at its z),
+    with the pycatima energy loss in the dE and E layers (path thickness / cos(thetaLab)) and, optionally,
+    from the middle of the target out; and E vs the distance from the axis at the detector. To set the
+    recoil cuts. Thicknesses start from the config ("dE_um", "E_um"); "Write to config.jsonc" puts them
+    back. No Monte Carlo: nominal beam on axis (recoil.band)."""
+
+    TABLE_COLS = ["reaction", "Ex [MeV]", "θCM [deg]", "θlab [deg]", "E in [MeV]", "ΔE [MeV]", "E [MeV]", "note"]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cfg = None
+        self.setup = None
+        self.tables = None
+        self.bands = []                       # [(reaction index, R, Ex, band dict)]
+        self.dirty = True
+        self.timer = QtCore.QTimer(self, singleShot=True, interval=150)
+        self.timer.timeout.connect(self.redraw)
+
+        def dspin(lo, hi, step, suffix, tip):
+            w = QtWidgets.QDoubleSpinBox()
+            w.setRange(lo, hi)
+            w.setSingleStep(step)
+            w.setDecimals(1)
+            w.setSuffix(suffix)
+            w.setToolTip(tip)
+            w.setKeyboardTracking(False)
+            w.valueChanged.connect(self._later)
+            return w
+        self.sp_dE = dspin(0.1, 5000, 5, " µm", "Si ΔE layer (config \"dE_um\")")
+        self.sp_E = dspin(1, 20000, 50, " µm", "Si E layer (config \"E_um\")")
+        self.chk_tgt = QtWidgets.QCheckBox("energy loss in the target (from its middle)")
+        self.chk_tgt.setChecked(True)
+        self.chk_tgt.setToolTip("half the target thickness / cos(θlab), pycatima, before the telescope")
+        self.chk_tgt.toggled.connect(self._later)
+        self.chk_el = QtWidgets.QCheckBox("elastically scattered beam")
+        self.chk_el.setChecked(True)
+        self.chk_el.setToolTip("the beam scattered elastically on each nucleus of the target material (dark lines)")
+        self.chk_el.toggled.connect(self._later)
+        self.cmb_x = QtWidgets.QComboBox()
+        self.cmb_x.addItems(["E layer", "ΔE + E (total)"])
+        self.cmb_x.setToolTip("x axis of the ΔE–E plot")
+        self.cmb_x.currentIndexChanged.connect(self._later)
+        b_reset = QtWidgets.QPushButton("Reset to config")
+        b_reset.clicked.connect(self.reset_values)
+        self.b_write = QtWidgets.QPushButton("Write to config.jsonc")
+        self.b_write.setToolTip("the thicknesses into config.jsonc (saved; Ctrl+Z in Setup, then Save, undoes)")
+        self.b_write.clicked.connect(self.write_config)
+        self.gb = QtWidgets.QGroupBox("Si ΔE–E telescope")
+        f = QtWidgets.QFormLayout(self.gb)
+        f.addRow("ΔE", self.sp_dE)
+        f.addRow("E", self.sp_E)
+        f.addRow(self.chk_tgt)
+        f.addRow(self.chk_el)
+        f.addRow("x axis", self.cmb_x)
+        hb = QtWidgets.QHBoxLayout()
+        hb.addWidget(b_reset)
+        hb.addWidget(self.b_write)
+        f.addRow(hb)
+        self.note = QtWidgets.QLabel()
+        self.note.setWordWrap(True)
+
+        self.table = QtWidgets.QTableWidget(0, len(self.TABLE_COLS))
+        self.table.setHorizontalHeaderLabels(self.TABLE_COLS)
+        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setToolTip("ranges over the θCM that reach the recoil detector")
+
+        self.plot = PlotPanel(figsize=(10, 7))
+        left = QtWidgets.QVBoxLayout()
+        left.addWidget(self.note)
+        left.addWidget(self.gb)
+        left.addWidget(self.table, 1)
+        lw = QtWidgets.QWidget()
+        lw.setLayout(left)
+        lw.setMinimumWidth(560)
+        lw.setMaximumWidth(680)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.addWidget(lw)
+        lay.addWidget(self.plot, 1)
+
+    # ---- config
+    def set_config(self, cfg):
+        first = self.cfg is None
+        if cfg is not None and (self.cfg is None or cfg.material != self.cfg.material
+                                or cfg.density_gcm3 != self.cfg.density_gcm3):
+            self.tables = recoil.Tables(cfg)
+        elif cfg is not None and self.tables is not None:
+            self.tables.cfg = cfg
+        self.cfg = cfg
+        if cfg is not None and (first or not self._edited()):
+            self.reset_values()
+        self._later()
+
+    def _controls(self):
+        return (self.sp_dE.value(), self.sp_E.value())
+
+    def _edited(self):
+        return getattr(self, "_vals_cfg", None) is not None and self._vals_cfg != self._controls()
+
+    def reset_values(self):
+        if self.cfg is None:
+            return
+        for w, v in ((self.sp_dE, self.cfg.recoil_dE_um), (self.sp_E, self.cfg.recoil_E_um)):
+            w.blockSignals(True)
+            w.setValue(v)
+            w.blockSignals(False)
+        self._vals_cfg = self._controls()
+        self._later()
+
+    def config_edits(self, text, source):
+        """config.jsonc text with the thicknesses written into detectors.recoil (added when absent)."""
+        for k, v in (("dE_um", self.sp_dE.value()), ("E_um", self.sp_E.value())):
+            v = int(v) if float(v).is_integer() else v
+            text = configedit.set_value(text, source, ["detectors", "recoil", k], configedit.literal(v), add=True)
+        return text
+
+    def write_config(self):
+        if self.setup is None or self.cfg is None:
+            return
+        ed = self.setup.editor
+        text = ed.toPlainText()
+        try:
+            new = self.config_edits(text, str(self.setup.path))
+            configcheck.load_text(new, str(self.setup.path), allow_empty_levels=True)
+        except (jsonc.Error, KeyError) as e:
+            QtWidgets.QMessageBox.warning(self, "Write to config.jsonc", str(e))
+            return
+        if new != text:
+            ed.set_text_undoable(new)
+            self.setup.save()
+            self._vals_cfg = None
+            self.setup.validate()
+
+    def _later(self):
+        if self.isVisible():
+            self.timer.start()
+        else:
+            self.dirty = True
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if self.dirty:
+            self.timer.start(0)
+
+    # ---- compute and draw
+    def compute(self):
+        """recoil.band for every level of every enabled reaction, and (checkbox) for the beam scattered
+        elastically on each target nucleus: [(key, R, Ex, band)], key = reaction index, or "el<k>" for the
+        k-th elastic channel (configcheck.elastic_channels: heavy = the beam)."""
+        out = []
+        args = (self.tables, self.sp_dE.value(), self.sp_E.value(), self.chk_tgt.isChecked())
+        for i, R in enumerate(self.cfg.reactions):
+            if not R.enabled:
+                continue
+            for L in R.levels:
+                out.append((i, R, float(L[0]), recoil.band(self.cfg, R, float(L[0]), *args)))
+        if self.chk_el.isChecked():
+            for k, R in enumerate(configcheck.elastic_channels(self.cfg)):
+                out.append((f"el{k}", R, 0.0, recoil.band(self.cfg, R, 0.0, *args)))
+        return out
+
+    @staticmethod
+    def label(key, R):
+        return f"{R.name} elastic: scattered beam" if isinstance(key, str) else f"{R.name} → {R.name.split(')')[-1]}"
+
+    def redraw(self):
+        self.dirty = False
+        fig = self.plot.fig
+        fig.clear()
+        self.bands = []
+        if self.cfg is None:
+            self.note.setText("config.jsonc (Setup tab) has errors")
+            self.plot.canvas.draw_idle()
+            return
+        c = self.cfg
+        self.gb.setTitle(f"Si ΔE–E telescope (recoil detector @ z = {c.recoil_pos:g} mm, "
+                         f"r = {c.recoil_innerR:g}–{c.recoil_outerR:g} mm)")
+        try:
+            self.bands = self.compute()
+        except ImportError:
+            self.note.setText('<span style="color:#ec4647">needs pycatima</span> (pip install pycatima)')
+            self.plot.canvas.draw_idle()
+            return
+        edited = " The thicknesses below differ from it." if self._edited() else ""
+        self.note.setText(f"config.jsonc: ΔE {c.recoil_dE_um:g} µm, E {c.recoil_E_um:g} µm.{edited}")
+        ax1, ax2 = fig.subplots(1, 2, width_ratios=[3, 2])
+        total = self.cmb_x.currentIndex() == 1
+        styles = ["-", "--", ":", "-."]
+        seen = set()
+        for i, R, Ex, b in self.bands:
+            elastic = isinstance(i, str)
+            if elastic:                       # the scattered beam: one dark neutral, a line style per target nucleus
+                col, ls = ELASTIC_INK, styles[int(i[2:]) % len(styles)]
+            else:
+                col = SERIES[i % len(SERIES)]
+                lvl = [x[2] for x in self.bands if x[0] == i].index(Ex)     # level number within the reaction
+                ls = styles[lvl % len(styles)]
+            lab = None if i in seen else self.label(i, R)
+            seen.add(i)
+            good = b["code"] == recoil.STOP_E
+            x = b["dE"] + b["E"] if total else b["E"]
+            ax1.plot(np.where(good, x, np.nan), np.where(good, b["dE"], np.nan), color=col, lw=2, ls=ls, label=lab)
+            if good.any() and not elastic:
+                k = int(np.nanargmax(np.where(good, b["dE"], np.nan)))
+                ax1.annotate(f"{Ex:g}", (x[k], b["dE"][k]), xytext=(3, 3), textcoords="offset points", fontsize=7,
+                             color=TEXT2)
+            ax2.plot(b["r"], b["e0"], color=col, lw=1.0, ls=ls, alpha=0.5)
+            ax2.plot(np.where(b["hit"], b["r"], np.nan), np.where(b["hit"], b["e0"], np.nan), color=col, lw=2.5, ls=ls,
+                     label=lab)
+        ax1.set_xlabel("E + ΔE [MeV]" if total else "E (E layer) [MeV]")
+        ax1.set_ylabel("ΔE [MeV]")
+        ax1.set_title(f"ΔE–E: Si {self.sp_dE.value():g} µm + {self.sp_E.value():g} µm (heavy stopped in E; labels: Ex)")
+        ax1.grid(color=GRID)
+        if seen:
+            ax1.legend(fontsize=8, loc="best")
+        ax2.axvspan(c.recoil_innerR, c.recoil_outerR, color=NEUTRAL, alpha=0.15, lw=0, label="recoil detector")
+        ax2.set_xlim(0, max(1.5 * c.recoil_outerR, 1))
+        ax2.set_xlabel(f"distance from the axis at z = {c.recoil_pos:g} mm [mm]")
+        ax2.set_ylabel("E at the vertex [MeV]")
+        ax2.set_title("heavy recoil at the recoil detector")
+        ax2.grid(color=GRID)
+        ax2.legend(fontsize=8, loc="best")
+        fig.suptitle("heavy recoils" + (" and the elastically scattered beam" if self.chk_el.isChecked() else "")
+                     + ", nominal beam on axis" + (", energy loss from the middle of the target"
+                                                             if self.chk_tgt.isChecked() else ""), fontsize=10)
+        self.plot.remember_view()
+        self.plot.canvas.draw_idle()
+        self._fill_table()
+
+    def table_rows(self):
+        """[(reaction name, Ex, (thCM lo, hi), (thLab lo, hi), (E in lo, hi), (dE lo, hi), (E lo, hi), note)]."""
+        rows = []
+        for i, R, Ex, b in self.bands:
+            h = b["hit"]
+            nm = R.name + (" (elastic)" if isinstance(i, str) else "")
+            if not h.any():
+                rows.append((nm, Ex, None, None, None, None, None, recoil.CODE_MSG[recoil.MISS]))
+                continue
+
+            def rng(v):
+                v = v[h & np.isfinite(v)]
+                return (float(v.min()), float(v.max())) if len(v) else None
+            codes = sorted(set(int(x) for x in b["code"][h]))
+            note = "; ".join(recoil.CODE_MSG[k] for k in codes if k != recoil.STOP_E) or "ok"
+            rows.append((nm, Ex, rng(b["th"]), rng(b["thLab"]), rng(b["e"]), rng(b["dE"]), rng(b["E"]), note))
+        return rows
+
+    def _fill_table(self):
+        rows = self.table_rows()
+        self.table.setRowCount(len(rows))
+        for i, (name, Ex, th, tl, e, dE, E, note) in enumerate(rows):
+            def f(r, d):
+                return "—" if r is None else f"{r[0]:.{d}f} – {r[1]:.{d}f}"
+            for j, v in enumerate([name, f"{Ex:g}", f(th, 1), f(tl, 2), f(e, 1), f(dE, 1), f(E, 1), note]):
+                it = QtWidgets.QTableWidgetItem(v)
+                if j < 7:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(i, j, it)
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, config):
         super().__init__()
@@ -4634,9 +4933,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.beam = BeamYieldTab()
         self.ela = ElasticTab()
         self.ela.setup = self.setup
+        self.rec = RecoilTab()
+        self.rec.setup = self.setup
         self.sim = SimulateTab(self.setup, self.dwba)
         self.res = SimResultTab(self.setup, self.sim.checker)
-        for w, name in [(self.setup, "Setup"), (self.kin, "Kinematics"), (self.ela, "Elastic"), (self.lev, "Levels"),
+        for w, name in [(self.setup, "Setup"), (self.kin, "Kinematics"), (self.ela, "Elastic"),
+                        (self.rec, "Recoil ΔE-E"), (self.lev, "Levels"),
                         (self.dwba, "DWBA"), (self.sim, "Simulate"), (self.res, "Sim Result"), (self.beam, "Beam && Yield")]:
             self.tabs.addTab(w, name)
         self.setCentralWidget(self.tabs)
@@ -4660,6 +4962,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lev.set_config(cfg)
         self.beam.set_config(cfg)
         self.ela.set_config(cfg)
+        self.rec.set_config(cfg)
         self.sim.set_config(cfg, raw)
 
     def _path_changed(self, path):

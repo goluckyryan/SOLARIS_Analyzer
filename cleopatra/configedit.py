@@ -144,6 +144,50 @@ def set_value(text, source, keys, literal, add=False):
     return text[:node.start] + literal + text[node.end:]
 
 
+def delete_key(text, source, keys):
+    """Remove one member of an object, e.g. delete_key(t, f, ["detectors", "elum", "radius_mm"]): its line
+    (comment included) when it is alone on it, else just the member; a comma left before a closing brace
+    goes too. A missing key: text unchanged."""
+    node = _span_tree(jsonc.strip(text, source))
+    for k in keys[:-1]:
+        if node.kind == "object" and isinstance(k, str) and k in node.children:
+            node = node.children[k]
+        elif node.kind == "array" and isinstance(k, int) and 0 <= k < len(node.children):
+            node = node.children[k]
+        else:
+            return text
+    if node.kind != "object" or keys[-1] not in node.children:
+        return text
+    val = node.children[keys[-1]]
+    visible = _blank_comments(text)
+    start = visible.rfind(f'"{keys[-1]}"', node.start, val.start)
+    j = val.end
+    while j < node.end - 1 and visible[j] in " \t":
+        j += 1
+    comma = visible[j] == ","
+    end = j + 1 if comma else val.end
+    ls = _line_start(text, start)
+    le = text.find("\n", end)
+    le = len(text) if le < 0 else le
+    alone = text[ls:start].strip() == "" and visible[end:le].strip() == ""
+    if alone:
+        start, end = ls, min(le + 1, len(text))
+    else:
+        while end < len(text) and text[end] in " \t":
+            end += 1
+        if end == len(text) or text[end] in "\r\n":   # nothing after it on the line: no trailing blanks
+            while start > ls and text[start - 1] in " \t":
+                start -= 1
+    if not comma:                          # the last member: drop the comma before it
+        i = start - 1
+        while i > node.start and visible[i] in " \t\r\n":
+            i -= 1
+        if visible[i] == ",":
+            text = text[:i] + text[i + 1:]
+            start, end = start - 1, end - 1
+    return text[:start] + text[end:]
+
+
 def literal(v):
     """A JSON value as config.jsonc text (whole floats keep one decimal, like the template)."""
     if isinstance(v, bool) or v is None or isinstance(v, str):

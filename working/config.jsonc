@@ -90,16 +90,17 @@
       "pos_mm": 400.0,
       "innerR_mm": 10.0,
       "outerR_mm": 40.2,
-      "requireCoincidence": false           // simulation: count an array hit only with a recoil hit
+      "requireCoincidence": false,          // simulation: count an array hit only with a recoil hit
+      "dE_um": 70, "E_um": 1000             // Si dE-E telescope thicknesses (SolSim's Recoil tab; placeholders)
     },
 
     "extraRecoil": {                         // extra recoil planes (simulation: tree branches only)
       "enabled": true,
       "pos_mm": [500, 1300]                 // up to 2 planes, z in mm
     },
-    "elum": {                                // luminosity detector: one, downstream. Enabled, SimTransfer adds the
-                                             // beam's elastic scattering on each target nucleus (Rutherford);
-                                             // SolSim's Elastic tab shows what it sees and where to put it
+    "elum": {                                // luminosity detector: one, downstream. Not simulated by SimTransfer:
+                                             // SolSim's Elastic tab shows the beam's elastic scattering it sees
+                                             // (Rutherford) and writes the elum set there back here
       "enabled": false,
       "type": "stub",                        // "disk" | "S1" | "stub"; unset keys take the real detector's value:
       //   disk : "pos_mm" (required), "radius_mm" 11.28 (400 mm2), "blockerR_mm" 15, "blockerGap_mm" 10, "thickness_um" 500
@@ -107,8 +108,8 @@
       //          "blockerInnerR_mm" 15, "blockerOuterR_mm" 60, "blockerGap_mm" 10, "thickness_um" 530
       //   stub : "pos_mm" 10 (upstream end), "perpDist_mm" 100 (from the axis), "phi_deg" 0, "length_mm" 50,
       //          "width_mm" 10, "thickness_um" 80
-      //   all  : "maxLoops" 3 (hits after more turns are not counted, as the arrays),
-      //          "events" (per elastic channel; default simulation.events)
+      //   all  : "maxLoops" 3 (hits after more turns are not counted, as the arrays);
+      //          "thickness_um" (Si) gives the deposited energy
       "pos_mm": 10
     }
   },
@@ -142,15 +143,6 @@
         [ 0.000, 1.0, 1.0, 0.0 ],
         [ 1.000, 1.0, 1.0, 0.0 ],
         [ 2.000, 1.0, 1.0, 0.0 ]
-      ]
-    },
-    {                                      // added by SolSim, 2026-12-04
-      "light": "d",
-      "enabled": true,
-      "side": "both",
-      "weight": 1.0,
-      "levels": [
-        [ 0.0, 1.0, 1.0, 0.0 ]
       ]
     }
   ],

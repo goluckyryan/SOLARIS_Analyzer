@@ -1,6 +1,6 @@
-"""The luminosity detector (elum), greatPlan.md S8: Python mirror of cleopatra/ClassElum.h, for SolSim's
-Elastic tab. Same helix (ClassHelix.h), same hit rules and codes, same Rutherford formulas; tests/elum
-checks the two against each other.
+"""The luminosity detector (elum), greatPlan.md S8, for SolSim's Elastic tab (SimTransfer does not simulate
+it). The helix is ClassHelix.h's (HELIOS); cal_hit follows one particle and is the reference that the
+vectorized scans (round_hits, stub_hits) are checked against in tests/elum.
 
     import configcheck, elum
     cfg = configcheck.load_file("working/config.jsonc")
@@ -67,15 +67,67 @@ def rutherford_sample(t1, t2, rnd):
 
 # ---------------------------------------------------------------- stopping table (= ClassTargetScattering)
 class RangeTable:
-    """Range / energy of an ion in a material from a `Solaris stopping` table (E, dE/dx, range, ...)."""
-    def __init__(self, path):
+    """Range [mg/cm2] / energy [MeV] of an ion in a material, log-log interpolated: from a `Solaris stopping`
+    table file (E, dE/dx, range, ...) or from rows of stopping.table_rows."""
+    def __init__(self, path=None, rows=None):
         self.lnE, self.lnR = [], []
-        for line in open(path, encoding="utf-8"):
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            v = line.split()
+        if rows is None:
+            rows = [line.split() for line in open(path, encoding="utf-8")
+                    if line.strip() and not line.lstrip().startswith("#")]
+        for v in rows:
             self.lnE.append(math.log(float(v[0])))
             self.lnR.append(math.log(float(v[2])))
+
+    @classmethod
+    def catima(cls, A, Z, compound, density, e_max):
+        """Ion (A, Z) in a material from pycatima, up to e_max [MeV] total: compound [(A, Z, atoms)] (A = 0:
+        natural), density [g/cm3]. ImportError without pycatima."""
+        import pycatima as c
+        import stopping
+        m = c.Material([[a, z, n] for a, z, n in compound])
+        m.density(density)
+        return cls(rows=stopping.table_rows(c, A, Z, m, e_max))
+
+    @classmethod
+    def silicon(cls, A, Z, e_max):
+        """Ion (A, Z) in Si (the elum, the recoil telescope) from pycatima; ImportError without pycatima."""
+        return cls.catima(A, Z, [(0, 14, 1)], SI_DENSITY, e_max)
+
+    @staticmethod
+    def _interp_v(xs, ys, v):
+        """_interp for arrays: linear, extended past the last point along the last segment (as _interp)."""
+        import numpy as np
+        y = np.interp(v, xs, ys)
+        hi = v > xs[-1]
+        slope = (ys[-1] - ys[-2]) / (xs[-1] - xs[-2])
+        return np.where(hi, ys[-1] + slope * (v - xs[-1]), y)
+
+    def ranges(self, E):
+        """range() for a numpy array (nan stays nan, E <= 0 gives 0)."""
+        import numpy as np
+        E = np.asarray(E, float)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            v = np.log(np.where(E > 0, E, np.nan))
+            r = np.exp(self._interp_v(self.lnE, self.lnR, v))
+            low = v < self.lnE[0]
+            r = np.where(low, math.exp(self.lnR[0]) * E / math.exp(self.lnE[0]), r)
+        return np.where(E <= 0, 0.0, r)
+
+    def energies(self, R):
+        """energy() for a numpy array."""
+        import numpy as np
+        R = np.asarray(R, float)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            v = np.log(np.where(R > 0, R, np.nan))
+            e = np.exp(self._interp_v(self.lnR, self.lnE, v))
+            low = v < self.lnR[0]
+            e = np.where(low, math.exp(self.lnE[0]) * R / math.exp(self.lnR[0]), e)
+        return np.where(R <= 0, 0.0, e)
+
+    def after(self, E, thickness):
+        """Energy left after crossing `thickness` [mg/cm2] (arrays; 0 if it stops)."""
+        import numpy as np
+        return self.energies(np.maximum(self.ranges(E) - thickness, 0.0))
 
     @staticmethod
     def _interp(xs, ys, v):
@@ -212,12 +264,13 @@ class Elum:
         out["code"] = STOPPED if cut else MISSED
         return out
 
-    def stub_hits(self, theta, phis, rho, sign):
+    def stub_hits(self, theta, phis, rho, sign, cos_inc=False):
         """cal_hit for the stub with the vertex on the axis, for arrays at once (numpy broadcasting of theta,
         phi, rho): (hit mask, turns). Closed form instead of steps: along the stub's normal the orbit is
         S(z) = rho [sin(b) + sin(k z - b)], b = sign (phi - phi_stub), k = tan(theta) / rho, so it crosses the
-        plane S = perpDist outward at k z = b + asin(perpDist / rho - sin(b)) + 2 pi n. For the scans;
-        cal_hit is the reference (tests/elum)."""
+        plane S = perpDist outward at k z = b + asin(perpDist / rho - sin(b)) + 2 pi n. With cos_inc, also
+        the cosine of the incidence angle on the stub (nan where no hit). For the scans; cal_hit is the
+        reference (tests/elum)."""
         import numpy as np
         g = self.g
         theta, phis, rho = np.broadcast_arrays(np.asarray(theta, float), np.asarray(phis, float), np.asarray(rho, float))
@@ -240,22 +293,28 @@ class Elum:
             u = u0 + 2 * np.pi * (np.floor(-u0 / (2 * np.pi)) + 1)     # first crossing at k z > 0
             sph, cph = np.sin(ph0), np.cos(ph0)
             hit_f, turns_f = hit.ravel(), turns.ravel()
+            cos_f = np.full(hit_f.shape, NAN)
+            tt = np.tan(th)
             for _ in range(int(g.maxLoops) + 2):
                 z = u / k
                 live = z <= z_max                         # later crossings are further: drop the rest
                 if not live.any():
                     break
-                idx, u, z, k, z_max, ph0, sph, cph, rh = (v[live] for v in (idx, u, z, k, z_max, ph0, sph, cph, rh))
+                idx, u, z, k, z_max, ph0, sph, cph, rh, tt = (v[live] for v in (idx, u, z, k, z_max, ph0, sph, cph, rh, tt))
                 ph = u - sign * ph0
                 x = rh * (np.sin(ph) + sign * sph)
                 y = rh * sign * (np.cos(ph) - cph)
                 good = (z >= g.pos) & (np.abs(-x * s0 + y * c0) <= g.width / 2)
                 hit_f[idx[good]] = True
                 turns_f[idx[good]] = u[good] / (2 * np.pi)
+                vx, vy = tt[good] * np.cos(ph[good]), -sign * tt[good] * np.sin(ph[good])
+                cos_f[idx[good]] = np.abs(vx * c0 + vy * s0) / np.sqrt(vx * vx + vy * vy + 1)
                 keep = ~good
-                idx, u, k, z_max, ph0, sph, cph, rh = (v[keep] for v in (idx, u, k, z_max, ph0, sph, cph, rh))
+                idx, u, k, z_max, ph0, sph, cph, rh, tt = (v[keep] for v in (idx, u, k, z_max, ph0, sph, cph, rh, tt))
                 u = u + 2 * np.pi
         hit &= ~(turns > g.maxLoops)
+        if cos_inc:
+            return hit, turns, np.where(hit, cos_f.reshape(hit.shape), NAN)
         return hit, turns
 
     def round_hits(self, theta, rho):
@@ -298,7 +357,8 @@ def scan(K, geo, bore, sign, step=None, nphi=None):
     S1 are round: 1). K: kinematics.Kinematics of the channel. Arrays and the recoil detector are not
     included (SimTransfer stops the particle there). Returns a dict of numpy arrays over thetaCM:
     th [deg], frac (fraction of phi that hits), e (lab energy of the light particle [MeV]), thLab [deg, from +z],
-    turns (to the elum, mean over the hits)."""
+    turns (to the elum, mean over the hits), path (mean 1 / cos(incidence) over the hits: the path in the Si
+    in units of its thickness)."""
     import numpy as np
     if nphi is None:
         nphi = 360 if geo.type == "stub" else 1
@@ -308,21 +368,38 @@ def scan(K, geo, bore, sign, step=None, nphi=None):
     L = K.light(0.0, th)
     thLab = 180 - L["thetaLab"]                    # kinematics.py reports 180 - the angle from +z
     E = Elum(geo, bore)
-    frac, turns = np.zeros(len(th)), np.full(len(th), NAN)
+    frac, turns, path = np.zeros(len(th)), np.full(len(th), NAN), np.full(len(th), NAN)
     phis = 2 * np.pi * np.arange(nphi) / nphi
     if geo.type == "stub":
         rho = np.asarray(L["rho"], float)
         rows = np.flatnonzero((thLab < 90) & (2 * rho >= geo.perpDist))     # the others never reach the stub plane
         if len(rows):
-            hit, tn = E.stub_hits(np.radians(thLab[rows])[:, None], phis[None, :], rho[rows][:, None], sign)
+            hit, tn, ci = E.stub_hits(np.radians(thLab[rows])[:, None], phis[None, :], rho[rows][:, None], sign,
+                                      cos_inc=True)
             n = hit.sum(axis=1)
             frac[rows] = n / nphi
-            with np.errstate(invalid="ignore"):
+            with np.errstate(invalid="ignore", divide="ignore"):
                 turns[rows] = np.where(n > 0, np.where(hit, tn, 0).sum(axis=1) / np.maximum(n, 1), NAN)
+                path[rows] = np.where(n > 0, np.where(hit, 1 / ci, 0).sum(axis=1) / np.maximum(n, 1), NAN)
     else:
         hit, turns = E.round_hits(np.radians(thLab), np.asarray(L["rho"], float))
         frac = hit.astype(float)
-    return {"th": th, "frac": frac, "e": np.asarray(L["e"], dtype=float), "thLab": thLab, "turns": turns}
+        path = np.where(hit, 1 / np.cos(np.radians(thLab)), NAN)
+    return {"th": th, "frac": frac, "e": np.asarray(L["e"], dtype=float), "thLab": thLab, "turns": turns,
+            "path": path}
+
+
+def deposits(table, thickness_mgcm2, e, path):
+    """Energy deposited in the Si [MeV] for arrays of lab energies e and path factors (scan()["path"]); nan
+    where path is nan. A particle that stops deposits all of e."""
+    import numpy as np
+    out = np.full(len(e), NAN)
+    for i, (E, f) in enumerate(zip(e, path)):
+        if f == f and E > 0:
+            L = thickness_mgcm2 * f
+            R = table.range(E)
+            out[i] = E if R <= L else E - table.energy(R - L)
+    return out
 
 
 def seen(K, s, Z1, Z2):

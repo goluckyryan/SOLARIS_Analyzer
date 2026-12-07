@@ -228,8 +228,6 @@ public:
   /// stopping table of an ion in the target material, relative to the config's folder
   /// (written by `Solaris stopping`): "stopping/<ion>_in_<material>.txt"
   std::string StoppingTable(const std::string & ion) const { return "stopping/" + ion + "_in_" + materialName + ".txt"; }
-  /// range table of an ion in the elum's Si (written by `Solaris stopping` when the elum is enabled)
-  static std::string ElumTable(const std::string & ion) { return "stopping/" + ion + "_in_Si.txt"; }
 
   /// the reactions' names, e.g. "32Si(d,p)33Si", indexed like reaction.recoil
   std::vector<std::string> ReactionNames() const {
@@ -348,6 +346,10 @@ inline void Config::Fill(const jsonc::json & root){
       shared.isCoincident = r.Bool("requireCoincidence", false);
       Require(shared.innerRadius >= 0, r, "innerR_mm", "must be >= 0");
       Require(shared.outerRadius > shared.innerRadius, r, "outerR_mm", "must be larger than innerR_mm");
+      /// Si dE-E telescope: SolSim's Recoil tab only (greatPlan.md S9); checked here so a typo is an error
+      double dE = r.Num("dE_um", 70), eT = r.Num("E_um", 1000);
+      Require(dE > 0, r, "dE_um", "must be > 0");
+      Require(eT > 0, r, "E_um", "must be > 0");
       r.Done();
     }
     /// extra recoil planes (tree branches only): { "enabled": bool, "pos_mm": [up to 2 z positions] }.
@@ -439,8 +441,6 @@ inline void Config::Fill(const jsonc::json & root){
       long long ml = e.Int("maxLoops", 3);
       Require(ml >= 1 && ml <= 1000, e, "maxLoops", "must be between 1 and 1000");
       g.maxLoops = (int) ml;
-      g.events = e.Has("events") ? e.Int("events") : (e.Known("events"), -1);   /// -1: simulation.events
-      if( g.events != -1 ) Require(g.events > 0 && g.events <= 2000000000LL, e, "events", "must be between 1 and 2e9");
       e.Done();
     }else{
       d.Known("elum");
@@ -619,30 +619,6 @@ inline void Config::Fill(const jsonc::json & root){
     s.Done();
   }
 
-  //================================================ elastic channels of the elum (greatPlan.md S8)
-  /// With the elum enabled, the beam's elastic scattering on every nucleus of the target material is
-  /// added, e.g. 32Si(d,d)32Si and 32Si(12C,12C)32Si for CD2: Rutherford, its own event count. A reaction
-  /// of config.jsonc with the same name stays as it is (isotropic / DWBA).
-  if( detGeo.elum.enable ){
-    if( detGeo.elum.events < 0 ) detGeo.elum.events = R.numEvents;
-    for( const auto & m : material ){
-      Recoil rec;
-      rec.isElastic = true;
-      rec.targetA = m.A; rec.targetZ = m.Z;
-      rec.light  = LookUpAZ(m.A, m.Z, top, "the elum elastic target");
-      rec.lightA = m.A; rec.lightZ = m.Z;
-      rec.heavyA = R.beamA; rec.heavyZ = R.beamZ;
-      rec.name   = R.beam.Name + "(" + m.name + "," + m.name + ")" + R.beam.Name;
-      rec.side   = "both";
-      rec.lightStoppingPowerFile = StoppingTable(m.name);
-      rec.heavyStoppingPowerFile = R.beamStoppingPowerFile;
-      ExcitedEnergies ex;
-      ex.Add(0, 1, 1, 0);
-      R.recoil.push_back(rec);
-      R.exList.push_back(ex);
-    }
-  }
-
   top.Done();
 }
 
@@ -667,10 +643,6 @@ inline void Config::Print() const {
     const Recoil & r = reaction.recoil[i];
     std::string weight = std::to_string(r.weight);
     std::string decay  = r.isDecay ? ", decay -> A=" + std::to_string(r.decayA) + " Z=" + std::to_string(r.decayZ) : "";
-    if( r.isElastic ){
-      printf(" reaction: %-18s elastic for the elum (Rutherford), %lld events\n", r.name.c_str(), detGeo.elum.events);
-      continue;
-    }
     printf(" reaction: %-18s %-8s side %-10s weight %s, %zu level(s)%s\n", r.name.c_str(), r.enabled ? "enabled" : "off", r.side.c_str(),
            weight.c_str(), reaction.exList[i].ExList.size(), decay.c_str());
   }

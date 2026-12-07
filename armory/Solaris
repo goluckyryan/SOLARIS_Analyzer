@@ -171,13 +171,6 @@ def cmd_check(args):
                  + (" (Solaris stopping)" if cfg.stopping_source == "pycatima" else "")))
         if missing and cfg.scattering:
             return 1
-    if cfg.elum.enabled:
-        status = stopping.elum_table_status(path, cfg)
-        missing = [rel for name, rel, full, ok in status if not ok]
-        print(f" elum Si : {len(status) - len(missing)}/{len(status)} table(s) present"
-              + ("" if not missing else f"; {YELLOW}missing: {', '.join(missing)}{NC} (Solaris stopping)"))
-        if missing:
-            return 1
     return 0
 
 

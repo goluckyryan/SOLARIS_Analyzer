@@ -40,13 +40,10 @@ enum plotID { pEZ,               /// 0
               pRecoilRThetaCM,   /// 10
               pArrayXY,          /// 11
               pInfo,             /// 12
-              pElumXY,           /// 13 elum hit position (disk, S1: x-y; stub: along z vs across)
-              pElumE,            /// 14 energy deposited in the elum vs r (disk, S1) or z (stub)
-              pElumThetaCM,      /// 15 thetaCM of the events that hit the elum
-              pBeamXY,           /// 16 reaction vertex (beam spot)
-              pExCalBudget,      /// 17 Ex resolution budget: ExCal(_E,_XY,_EXY) - Ex
-              pHitID,            /// 18 hit codes of all events (why events miss the array)
-              pEmpty };          /// 19
+              pBeamXY,           /// 13 reaction vertex (beam spot)
+              pExCalBudget,      /// 14 Ex resolution budget: ExCal(_E,_XY,_EXY) - Ex
+              pHitID,            /// 15 hit codes of all events (why events miss the array)
+              pEmpty };          /// 16
 
 class Plotter{
 public:
@@ -128,7 +125,6 @@ private:
   Isotope heavy;
 
   std::vector<double> FindRange(TString branch);
-  void ElumPad(plotID pID);
 
 }; 
 
@@ -445,9 +441,6 @@ inline void Plotter::Plot(){
       // }
     }
 
-    //&======================================= 6: elum pads, see ElumPad()
-    if( pID == pElumXY || pID == pElumE || pID == pElumThetaCM ) ElumPad(pID);
-
     //&======================================= 7
     if( pID == pRecoilXY1       ){
       TH2F * hRecoilXY1 = new TH2F(Form("hRecoilXY1-%d", rID), 
@@ -601,83 +594,6 @@ inline void Plotter::Plot(){
   }///===== end of pad loop
 
   cCheck->Update();
-}
-
-/// The elum pads (greatPlan.md S8). Gate: the events of this reaction that hit the elum (elumHit == 1),
-/// not the pad gate: the elum is read on its own, whatever the array saw.
-inline void Plotter::ElumPad(plotID pID){
-  TLatex text; text.SetNDC(); text.SetTextFont(82); text.SetTextSize(0.05);
-  const ElumGeo & g = detGeo.elum;
-  if( !g.enable || tree->GetBranch("elumHit") == nullptr ){
-    text.DrawLatex(0.05, 0.5, "elum not enabled");
-    text.DrawLatex(0.05, 0.4, "(\"elum\" in config.jsonc \"detectors\")");
-    return;
-  }
-  const TString cut = Form("elumHit == 1 && rID == %d", rID);
-  const bool stub = g.type == ElumGeo::Stub;
-  const double c0 = TMath::Cos(g.phi * TMath::DegToRad()), s0 = TMath::Sin(g.phi * TMath::DegToRad());
-  const TString across = Form("(-xElum * %.10g + yElum * %.10g)", s0, c0);   /// stub: across the detector
-  const double rMax = g.type == ElumGeo::Disk ? std::max(g.radius, g.blockerOuterR) * 1.2 : g.outerR * 1.2;
-  const TString where = stub ? Form("stub @ z %.0f - %.0f mm", g.pos, g.pos + g.length) : Form("%s @ %.0f mm", g.typeName.c_str(), g.pos);
-
-  if( pID == pElumXY ){
-    TH2F * h;
-    if( stub ){
-      h = new TH2F(Form("hElumXY%d", rID), Form("elum hits, %s; z [mm]; across [mm]", where.Data()),
-                   200, g.pos, g.pos + g.length, 100, -g.width * 0.6, g.width * 0.6);
-      tree->Draw(across + Form(":zElum>>hElumXY%d", rID), cut, "colz");
-    }else{
-      h = new TH2F(Form("hElumXY%d", rID), Form("elum hits, %s; x [mm]; y [mm]", where.Data()), 400, -rMax, rMax, 400, -rMax, rMax);
-      tree->Draw(Form("yElum:xElum>>hElumXY%d", rID), cut, "colz");
-      const double rs[3] = { g.type == ElumGeo::Disk ? g.radius : g.innerR, g.type == ElumGeo::Disk ? 0 : g.outerR, g.blockerOuterR };
-      for( int k = 0; k < 3; k++ ){
-        if( rs[k] <= 0 ) continue;
-        TArc * a = new TArc(0, 0, rs[k]);
-        a->SetFillStyle(0); a->SetLineColor(k == 2 ? kGray + 1 : kBlue - 8); if( k == 2 ) a->SetLineStyle(2);
-        a->Draw("same");
-      }
-    }
-    h->SetDirectory(0);
-  }
-
-  if( pID == pElumE ){
-    if( tree->GetEstimate() <= tree->GetEntries() ) tree->SetEstimate(tree->GetEntries() + 1);
-    Long64_t ne = tree->Draw("eElum", cut, "goff");
-    double eTop = ne > 0 ? TMath::MaxElement(ne, tree->GetV1()) * 1.1 : 1;
-    if( !(eTop > 0) ) eTop = 1;
-    TH2F * h = stub ? new TH2F(Form("hElumE%d", rID), Form("elum deposited energy, %s; z [mm]; E_{dep} [MeV]", where.Data()),
-                                200, g.pos, g.pos + g.length, 200, 0, eTop)
-                    : new TH2F(Form("hElumE%d", rID), Form("elum deposited energy, %s; r [mm]; E_{dep} [MeV]", where.Data()),
-                                200, 0, rMax, 200, 0, eTop);
-    tree->Draw(Form("eElum:%s>>hElumE%d", stub ? "zElum" : "rhoElum", rID), cut, "colz");
-    h->SetDirectory(0);
-    text.SetTextSize(0.04);
-    text.DrawLatex(0.15, 0.85, Form("%.0f um Si; punch-through: %lld", g.thickness, tree->GetEntries(cut + " && elumPunch == 1")));
-  }
-
-  if( pID == pElumThetaCM ){
-    if( tree->GetEstimate() <= tree->GetEntries() ) tree->SetEstimate(tree->GetEntries() + 1);
-    Long64_t n = tree->Draw("thetaCM", cut, "goff");
-    double top = n > 0 ? std::min(180., 5. * std::ceil(TMath::MaxElement(n, tree->GetV1()) / 5. + 1e-9)) : 50.;
-    TH1F * h = new TH1F(Form("hElumThetaCM%d", rID), "#theta_{CM} of the elum hits; #theta_{CM} [deg]; count", 200, 0, top);
-    tree->Draw(Form("thetaCM>>hElumThetaCM%d", rID), cut, "");
-    h->SetDirectory(0);
-    /// elastic channel: the cross-section the elum sees, from SimTransfer's "elumElastic"
-    TFile * f = tree->GetCurrentFile();
-    TMacro * m = f ? (TMacro *) f->Get("elumElastic") : nullptr;
-    text.SetTextSize(0.04);
-    text.DrawLatex(0.15, 0.85, Form("%lld hits", n));
-    TIter next(m ? m->GetListOfLines() : nullptr);
-    while( m ){
-      TObjString * l = (TObjString *) next();
-      if( !l ) break;
-      int r; char nm[128]; double t1, t2, A, sig; long long N, nh;
-      if( sscanf(l->GetString().Data(), "%d %127s %lf %lf %lf %lf %lld %lld", &r, nm, &t1, &t2, &A, &sig, &N, &nh) == 8 && r == rID ){
-        text.DrawLatex(0.15, 0.79, Form("Rutherford %.1f - %.1f deg: %.4g mb", t1, t2, sig));
-        text.DrawLatex(0.15, 0.73, Form("elum sees %lld / %lld x #sigma = %.4g mb", nh, N, N > 0 ? sig * nh / N : 0.));
-      }
-    }
-  }
 }
 
 std::vector<double> Plotter::FindRange(TString branch){

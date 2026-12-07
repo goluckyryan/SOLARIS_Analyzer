@@ -170,7 +170,6 @@ class ElumGeo:
         self.blockerGap = self.blockerInnerR = self.blockerOuterR = 0.0
         self.perpDist = self.phi = self.length = self.width = 0.0
         self.maxLoops = 3
-        self.events = -1
 
     def blocker_pos(self):
         return self.pos - self.blockerGap
@@ -267,7 +266,6 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
         c.material.append((c.target_name, c.targetA, c.targetZ, 1.0))
     c.material_name = "_".join(name + ("" if n == 1 else f"{n:g}") for name, A, Z, n in c.material)
     c.stopping_table = lambda ion: f"stopping/{ion}_in_{c.material_name}.txt"   # as Config::StoppingTable
-    c.elum_table = lambda ion: f"stopping/{ion}_in_Si.txt"                     # as Config::ElumTable (elum Si)
     c.stopping_source = t.one_of("stopping", ["pycatima", "tables"], "pycatima")
     if c.stopping_source == "tables":
         c.beam_table = t.str("beamTable")
@@ -289,6 +287,10 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     r.bool("requireCoincidence", False)
     _require(inner >= 0, r, "innerR_mm", "must be >= 0")
     _require(outer > inner, r, "outerR_mm", "must be larger than innerR_mm")
+    c.recoil_dE_um = r.num("dE_um", 70)                 # Si dE-E telescope (SolSim's Recoil tab, S9); = ClassConfig.h
+    c.recoil_E_um = r.num("E_um", 1000)
+    _require(c.recoil_dE_um > 0, r, "dE_um", "must be > 0")
+    _require(c.recoil_E_um > 0, r, "E_um", "must be > 0")
     r.done()
 
     if d.has("extraRecoil"):
@@ -370,12 +372,6 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
                          "must be smaller than pos_mm (the blocker is between the target and the detector)")
         g.maxLoops = e.int("maxLoops", 3)
         _require(1 <= g.maxLoops <= 1000, e, "maxLoops", "must be between 1 and 1000")
-        if e.has("events"):
-            g.events = e.int("events")
-            _require(0 < g.events <= 2000000000, e, "events", "must be between 1 and 2e9")
-        else:
-            e.known("events")
-            g.events = -1
         e.done()
     else:
         d.known("elum")
@@ -527,25 +523,16 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     seed = s.int("seed", 0)
     _require(seed >= 0, s, "seed", "must be >= 0 (0 = a new seed every run)")
     s.done()
-    c.events = n
 
-    # ---- elastic channels of the elum (greatPlan.md S8) = ClassConfig.h: the beam on every nucleus of the
-    # target material, Rutherford, its own event count. Kept apart from c.reactions (the config's list);
-    # in transfer.root their reaction index follows the config's reactions.
     c.beam_name = beam_name
-    c.elastic = []
-    if c.elum.enabled:
-        if c.elum.events < 0:
-            c.elum.events = n
-        c.elastic = elastic_channels(c)
 
     top.done()
     return c
 
 
 def elastic_channels(c):
-    """The elum's elastic channels of a config: the beam on every nucleus of the target material (= what
-    ClassConfig.h adds when the elum is enabled; SolSim's Elastic tab also uses it with the elum off)."""
+    """The elum's elastic channels of a config, for SolSim's Elastic tab: the beam on every nucleus of the
+    target material (not simulated by SimTransfer)."""
     out = []
     for name, A, Z, cnt in c.material:
         R = Reaction()
@@ -589,9 +576,9 @@ def summary(c):
 
 
 # ------------------------------------------------------------------ simChecker.jsonc
-PLOT_NAMES = ["pEZ", "pRecoilXY", "pThetaCM", "pExCal", "pArrayXY", "pInfo", "pElumXY", "pRecoilXY1",
-              "pRecoilXY2", "pTDiffZ", "pRecoilRThetaCM", "pRecoilRZ", "pElumE", "pRecoilRTR",
-              "pThetaCM_Z", "pElumThetaCM", "pBeamXY", "pExCalBudget", "pHitID", "pEmpty"]   # SimChecker.C StringToPlotID
+PLOT_NAMES = ["pEZ", "pRecoilXY", "pThetaCM", "pExCal", "pArrayXY", "pInfo", "pRecoilXY1",
+              "pRecoilXY2", "pTDiffZ", "pRecoilRThetaCM", "pRecoilRZ", "pRecoilRTR",
+              "pThetaCM_Z", "pBeamXY", "pExCalBudget", "pHitID", "pEmpty"]   # SimChecker.C StringToPlotID
 EXCAL_OPTIONS = ("E", "XY", "EXY", "fit")  # "pExCal_option": ExCal_E, _XY, _EXY overlaid on pExCal; "fit" = FWHM per level
 
 

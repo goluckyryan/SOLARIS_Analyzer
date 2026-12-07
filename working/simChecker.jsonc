@@ -8,14 +8,11 @@
 //    pEZ             | e vs z (+ "kinematicLines")    | pRecoilXY       | recoil detector x-y
 //    pThetaCM        | thetaCM per level              | pExCal          | reconstructed Ex (+ "pExCal_option")
 //    pArrayXY        | array x-y                      | pInfo           | reaction, field, gate
-//    pElumXY         | elum hit position (*)          | pRecoilXY1/2    | extra recoil plane 1/2 x-y (@ pos)
-//    pTDiffZ         | t(array) - t(recoil) vs z      | pRecoilRThetaCM | recoil r vs thetaCM
-//    pRecoilRZ       | recoil r vs z                  | pElumE          | elum deposited energy vs r / z (*)
+//    pRecoilXY1/2    | extra recoil plane 1/2 x-y     | pTDiffZ         | t(array) - t(recoil) vs z
+//    pRecoilRThetaCM | recoil r vs thetaCM            | pRecoilRZ       | recoil r vs z
 //    pRecoilRTR      | recoil r vs recoil energy      | pThetaCM_Z      | thetaCM vs z
-//    pElumThetaCM    | thetaCM of the elum hits (*)   | pBeamXY         | reaction vertex (beam spot)
-//    pExCalBudget    | Ex resolution budget           | pHitID          | hit codes of all events (log y)
-//    pEmpty          | nothing                        |                 |
-//    (*) the events that hit the elum (elumHit == 1), not "gate"; needs the elum enabled in config.jsonc
+//    pBeamXY         | reaction vertex (beam spot)    | pExCalBudget    | Ex resolution budget
+//    pHitID          | hit codes of all events (log y)| pEmpty          | nothing
 // ==================================================================================================
 {
   "type": "simChecker",
@@ -29,7 +26,6 @@
   // other gates that have been useful:
   //   "hit == 1 && loop <= 1 && thetaCM > 10 && detRowID == 0"
   //   "hit == 1 && loop <= 1"
-  //   "hit == 1 && elumHit == 1"    (light particle on the array and on the elum)
 
   "thetaCMMax_deg": "auto",                  // axis range of the thetaCM plots [deg], or "auto": per reaction,
                                              // up to the largest thetaCM its gated hits reach

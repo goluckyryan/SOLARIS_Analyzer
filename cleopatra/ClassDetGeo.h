@@ -99,7 +99,8 @@ struct Auxillary{
 };
 
 /// config.jsonc "detectors.elum": the luminosity detector (one per experiment, downstream), greatPlan.md S8.
-/// Geometry per type; the defaults are the real detectors (Ryan, 2026-12-07):
+/// Not simulated by SimTransfer: SolSim's Elastic tab (cleopatra/elum.py) uses it. Validated here so the
+/// C++ and Python read the same config. Geometry per type; the defaults are the real detectors (Ryan, 2026-12-07):
 ///   disk : Si disk 400 mm2 (R 11.28 mm), 500 um; blocker = solid disk R 15 mm in front (target side)
 ///   S1   : Micron S1, 24 - 48 mm, 16 rings x 16 sectors, 530 um; blocker = annulus 15 - 60 mm in front
 ///   stub : 50 x 10 mm PSD near the magnet wall, facing in, long axis along z, 80 um; 100 mm from the axis, z 10 - 60 mm
@@ -122,7 +123,6 @@ struct ElumGeo{
   double length = 0, width = 0; /// stub: along z and across, mm
 
   int maxLoops = 3;             /// a hit after more turns than this is not counted (as the arrays, HELIOS -13)
-  long long events = 0;         /// events per elastic channel (default: simulation.events)
 
   double BlockerPos() const { return pos - blockerGap; }
 

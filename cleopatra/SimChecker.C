@@ -271,16 +271,13 @@ plotID StringToPlotID(TString str, bool * ok){
   if( str == "pExCal" )          return plotID::pExCal;           /// 3
   if( str == "pArrayXY" )        return plotID::pArrayXY;         /// 4
   if( str == "pInfo" )           return plotID::pInfo;            /// 5
-  if( str == "pElumXY" )         return plotID::pElumXY;          /// 6
   if( str == "pRecoilXY1" )      return plotID::pRecoilXY1;       /// 7
   if( str == "pRecoilXY2" )      return plotID::pRecoilXY2;       /// 8
   if( str == "pTDiffZ" )         return plotID::pTDiffZ;          /// 9
   if( str == "pRecoilRThetaCM" ) return plotID::pRecoilRThetaCM;  /// 10
   if( str == "pRecoilRZ" )       return plotID::pRecoilRZ;        /// 11
-  if( str == "pElumE" )          return plotID::pElumE;           /// 12
   if( str == "pRecoilRTR" )      return plotID::pRecoilRTR;       /// 13
   if( str == "pThetaCM_Z" )      return plotID::pThetaCM_Z;       /// 14
-  if( str == "pElumThetaCM" )    return plotID::pElumThetaCM;     /// 15
   if( str == "pBeamXY" )         return plotID::pBeamXY;          /// 16
   if( str == "pExCalBudget" )    return plotID::pExCalBudget;     /// 17
   if( str == "pHitID" )          return plotID::pHitID;           /// 18
