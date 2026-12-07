@@ -37,6 +37,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -60,6 +61,7 @@ import configedit    # noqa: E402
 import jsonc         # noqa: E402
 import elum          # noqa: E402
 import recoil        # noqa: E402
+import optimize      # noqa: E402
 import kinematics    # noqa: E402
 
 np.seterr(all="ignore")
@@ -721,6 +723,769 @@ def _html(s):
 TH_RZ = 10.0     # default thetaCM [deg] of a level's orbits on the Kinematics r-z plot
 
 
+class OptimizeTab(QtWidgets.QWidget):
+    """Setup optimization (greatPlan.md S11): the field, beam energy, array positions and recoil-detector
+    position that maximize the forward-weighted thetaCM coverage of the picked levels (light on an array and
+    heavy on the recoil detector), within the usable magnet length; one array: the best setup, two: the
+    trade-off of their scores (click a point; it is refined). For the selected setup: the recoil dE / E
+    thicknesses from the available ones, and the elum positions that block nothing of interest.
+    "Write to config.jsonc" writes the setup. The physics is cleopatra/optimize.py."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.cfg = None
+        self.setup = None
+        self.ela = None                 # the Elastic tab (Send to Elastic tab)
+        self.kin = None                 # the Kinematics tab (Show in Kinematics tab)
+        self.show_tab = None            # MainWindow: bring a tab to the front
+        self.problem = None
+        self.result = None
+        self.selected = None            # (coarse Point, refined Setup, evaluation)
+        self.tele = None                # (rows, chosen index)
+        self.elum_rows = []
+        self._job = None                # running thread state
+        self.poll = QtCore.QTimer(self, interval=100)
+        self.poll.timeout.connect(self._poll)
+
+        def dspin(lo, hi, step, dec, suffix, value, tip=""):
+            w = QtWidgets.QDoubleSpinBox()
+            w.setRange(lo, hi)
+            w.setSingleStep(step)
+            w.setDecimals(dec)
+            w.setSuffix(suffix)
+            w.setValue(value)
+            w.setToolTip(tip)
+            w.setKeyboardTracking(False)
+            return w
+        self.sp_b1 = dspin(0.1, 4, 0.25, 2, " T", 1.0)
+        self.sp_b2 = dspin(0.1, 4, 0.25, 2, " T", 4.0)
+        self.sp_bs = dspin(0.01, 2, 0.05, 2, " T", 0.25)
+        self.sp_e1 = dspin(0.5, 15, 0.5, 2, " MeV/u", 6.0)
+        self.sp_e2 = dspin(0.5, 15, 0.5, 2, " MeV/u", 12.0)
+        self.sp_es = dspin(0.05, 5, 0.25, 2, " MeV/u", 1.0)
+        self.chk_fixE = QtWidgets.QCheckBox("fix the beam energy (config value)")
+        self.chk_fixE.toggled.connect(self._fixE)
+        self.sp_len = dspin(100, 10000, 50, 0, " mm", 2300.0, "usable length of the magnet: the whole layout fits in it")
+        self.sp_gap = dspin(0, 1000, 5, 0, " mm", 50.0, "minimum distance of each array's near edge and of the "
+                            "recoil detector from the target")
+        self.sp_step = dspin(5, 200, 5, 0, " mm", 20.0, "position step of the global search (the selected point "
+                             "is refined to 1 mm)")
+        self.cmb_w = QtWidgets.QComboBox()
+        self.cmb_w.addItems([f"exponential: exp(−θCM / {optimize.EXP_DEG:g}°)", "forward: (1 + cos θCM) / 2", "flat"])
+        self.cmb_w.setToolTip("weight of each θCM degree in the score")
+        self.cmb_goal = QtWidgets.QComboBox()
+        self.cmb_goal.addItems(["both", "only upstream", "only downstream"])
+        self.cmb_goal.setToolTip("both: the trade-off of the two arrays; only upstream / downstream: that array "
+                                 "alone, as if the other one were disabled (not in the layout, not scored; config.jsonc "
+                                 "keeps it as it is). Changing it runs the search again.")
+        self.cmb_goal.currentIndexChanged.connect(self._goal_changed)
+        gs = QtWidgets.QGroupBox("Search")
+        fs = QtWidgets.QGridLayout(gs)
+
+        def lab(text, center=False):
+            w = QtWidgets.QLabel(text)
+            w.setAlignment((Qt.AlignmentFlag.AlignHCenter if center else Qt.AlignmentFlag.AlignRight)
+                           | Qt.AlignmentFlag.AlignVCenter)
+            return w
+        for j, t in enumerate(("min", "max", "step")):
+            fs.addWidget(lab(t, center=True), 0, 1 + j)
+        fs.addWidget(lab("|B|"), 1, 0)
+        for j, w in enumerate((self.sp_b1, self.sp_b2, self.sp_bs)):
+            fs.addWidget(w, 1, 1 + j)
+        fs.addWidget(lab("beam E"), 2, 0)
+        for j, w in enumerate((self.sp_e1, self.sp_e2, self.sp_es)):
+            fs.addWidget(w, 2, 1 + j)
+        fs.addWidget(self.chk_fixE, 3, 1, 1, 3)
+        fs.addWidget(lab("usable length"), 4, 0)
+        fs.addWidget(self.sp_len, 4, 1)
+        fs.addWidget(lab("min gap"), 4, 2)
+        fs.addWidget(self.sp_gap, 4, 3)
+        fs.addWidget(lab("position step"), 5, 0)
+        fs.addWidget(self.sp_step, 5, 1)
+        fs.addWidget(lab("weight"), 5, 2)
+        fs.addWidget(self.cmb_w, 5, 3)
+        self.b_explain = QtWidgets.QPushButton("Explain…")
+        self.b_explain.setToolTip("how the optimization works")
+        self.b_explain.clicked.connect(self.explain)
+        fs.addWidget(self.b_explain, 6, 3)
+        fs.addWidget(lab("optimize for"), 6, 0)
+        fs.addWidget(self.cmb_goal, 6, 1)
+
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["reaction / level", "array"])
+        self.tree.setToolTip("the levels whose θCM coverage is maximized")
+        self.tree.setMaximumHeight(150)
+        self.b_run = QtWidgets.QPushButton("Run")
+        self.b_run.clicked.connect(self.run)
+        self.b_stop = QtWidgets.QPushButton("Stop")
+        self.b_stop.setEnabled(False)
+        self.b_stop.clicked.connect(self.stop)
+        self.bar = QtWidgets.QProgressBar()
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        hr = QtWidgets.QHBoxLayout()
+        hr.addWidget(self.b_run)
+        hr.addWidget(self.b_stop)
+        hr.addWidget(self.bar, 1)
+
+        # ---- the selected setup
+        self.tbl = QtWidgets.QTableWidget(0, 3)
+        self.tbl.setHorizontalHeaderLabels(["", "config", "selected"])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl.setMaximumHeight(230)
+        self.ed_dE = QtWidgets.QLineEdit("50, 80, 120")
+        self.ed_dE.setToolTip("available ΔE thicknesses [µm]")
+        self.ed_E = QtWidgets.QLineEdit("500, 1000")
+        self.ed_E.setToolTip("available E thicknesses [µm]")
+        for e in (self.ed_dE, self.ed_E):
+            e.editingFinished.connect(self._telescope)
+        self.tbl_t = QtWidgets.QTableWidget(0, 4)
+        self.tbl_t.setHorizontalHeaderLabels(["ΔE + E [µm]", "punch ΔE", "stop in E", "|ΔE−E|/(ΔE+E)"])
+        self.tbl_t.verticalHeader().setVisible(False)
+        self.tbl_t.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.tbl_t.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_t.setMaximumHeight(170)
+        self.b_write = QtWidgets.QPushButton("Write to config.jsonc")
+        self.b_write.setToolTip("B, beam energy, array positions, recoil position and the chosen ΔE / E (saved; "
+                                "Ctrl+Z in Setup, then Save, undoes)")
+        self.b_write.setEnabled(False)
+        self.b_write.clicked.connect(self.write_config)
+        self.b_kin = QtWidgets.QPushButton("Show in Kinematics tab")
+        self.b_kin.setToolTip("the selected setup into the Kinematics tab's working copy, not into config.jsonc "
+                              "(that tab's Write to config.jsonc writes it)")
+        self.b_kin.setEnabled(False)
+        self.b_kin.clicked.connect(self.to_kinematics)
+        gsel = QtWidgets.QGroupBox("Selected setup (refined)")
+        vs = QtWidgets.QVBoxLayout(gsel)
+        vs.addWidget(self.tbl)
+        ht = QtWidgets.QHBoxLayout()
+        ht.addWidget(QtWidgets.QLabel("ΔE [µm]"))
+        ht.addWidget(self.ed_dE)
+        ht.addWidget(QtWidgets.QLabel("E [µm]"))
+        ht.addWidget(self.ed_E)
+        vs.addLayout(ht)
+        vs.addWidget(self.tbl_t)
+        hw = QtWidgets.QHBoxLayout()
+        hw.addWidget(self.b_kin)
+        hw.addWidget(self.b_write)
+        vs.addLayout(hw)
+
+        # ---- elum
+        self.cmb_el = QtWidgets.QComboBox()
+        self.cmb_el.addItems(["disk", "S1", "stub"])
+        self.sp_elz = dspin(1, 200, 5, 0, " mm", 20.0, "z step of the elum scan")
+        self.sp_eld = dspin(1, 500, 5, 1, " mm", ELUM_DEFAULTS["stub"]["perpDist"],
+                            "stub: its distance from the axis (perpDist_mm), fixed; the scan varies z only")
+        self.lbl_eld = QtWidgets.QLabel("distance")
+        self.cmb_el.currentTextChanged.connect(self._el_type)
+        self.b_el = QtWidgets.QPushButton("Find elum positions")
+        self.b_el.setEnabled(False)
+        self.b_el.clicked.connect(self.find_elum)
+        self.lbl_el = QtWidgets.QLabel()
+        self.lbl_el.setWordWrap(True)
+        self.bar_el = QtWidgets.QProgressBar()
+        self.bar_el.setTextVisible(True)
+        self.bar_el.setVisible(False)
+        self.tbl_el = QtWidgets.QTableWidget(0, 4)
+        self.tbl_el.setHorizontalHeaderLabels(["z [mm]", "θCM [deg]", "integrated σ [mb]", "E_a [MeV]"])
+        self.tbl_el.verticalHeader().setVisible(False)
+        self.tbl_el.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.tbl_el.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_el.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_el.setToolTip("allowed elum positions: the beam's elastic scattering on the target isotope there")
+        self.tbl_el.itemSelectionChanged.connect(self.redraw)
+        self._el_show = []
+        self.b_send = QtWidgets.QPushButton("Send to Elastic tab")
+        self.b_send.setToolTip("the selected row's elum as the Elastic tab's what-if elum (write the setup first, so "
+                               "that tab uses its field and energy)")
+        self.b_send.clicked.connect(self.send_elum)
+        gel = QtWidgets.QGroupBox("Elum: positions that block nothing of interest")
+        ve = QtWidgets.QVBoxLayout(gel)
+        he = QtWidgets.QHBoxLayout()
+        he.addWidget(QtWidgets.QLabel("type"))
+        he.addWidget(self.cmb_el)
+        he.addWidget(self.lbl_eld)
+        he.addWidget(self.sp_eld)
+        he.addWidget(QtWidgets.QLabel("step"))
+        he.addWidget(self.sp_elz)
+        he.addWidget(self.b_el)
+        ve.addLayout(he)
+        ve.addWidget(self.bar_el)
+        ve.addWidget(self.lbl_el)
+        ve.addWidget(self.tbl_el, 1)
+        ve.addWidget(self.b_send)
+
+        self.plot = PlotPanel(figsize=(10, 8))
+        self.plot.canvas.mpl_connect("button_press_event", self._click)
+        left = QtWidgets.QVBoxLayout()
+        left.addWidget(gs)
+        left.addWidget(self.tree)
+        left.addLayout(hr)
+        left.addWidget(self.status)
+        left.addWidget(gsel)
+        left.addWidget(gel, 1)
+        lw = QtWidgets.QWidget()
+        lw.setLayout(left)
+        sc = QtWidgets.QScrollArea()
+        sc.setWidget(lw)
+        sc.setWidgetResizable(True)
+        sc.setMinimumWidth(600)
+        sc.setMaximumWidth(700)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.addWidget(sc)
+        lay.addWidget(self.plot, 1)
+
+    # ---- config
+    def set_config(self, cfg):
+        off = self._unpicked_keys()           # levels unchecked by hand stay unchecked; new ones come checked
+        first = self.cfg is None
+        self.cfg = cfg
+        if cfg is None:
+            return
+        self.chk_fixE.setText(f"fix the beam energy at the config.jsonc value, {cfg.beam_E_MeVu:g} MeV/u")
+        if first:
+            E = cfg.beam_E_MeVu
+            self.sp_e1.setValue(max(0.5, E - 3))
+            self.sp_e2.setValue(min(15.0, E + 3))
+            if cfg.elum.type == "stub":
+                self.sp_eld.setValue(cfg.elum.perpDist)
+            self.cmb_el.setCurrentText(cfg.elum.type)
+            self._el_type()
+        self.sp_eld.setMaximum(cfg.bore_mm - 0.1)
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        for i, R in enumerate(cfg.reactions):
+            if not R.enabled:
+                continue
+            arrs = ", ".join(A.name for A in kinematics.reaching_arrays(cfg, R))
+            top = QtWidgets.QTreeWidgetItem([R.name, arrs])
+            top.setFlags(top.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsAutoTristate)
+            for L in R.levels:
+                it = QtWidgets.QTreeWidgetItem([f"Ex {L[0]:g} MeV", ""])
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                on = (R.name, float(L[0])) not in off
+                it.setCheckState(0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+                it.setData(0, Qt.ItemDataRole.UserRole, (i, float(L[0])))
+                top.addChild(it)
+            self.tree.addTopLevelItem(top)
+            top.setExpanded(True)
+        self.tree.blockSignals(False)
+        self.tree.resizeColumnToContents(0)
+        two = any(A.enabled and A.firstPos < 0 for A in cfg.arrays) and any(A.enabled and A.firstPos > 0 for A in cfg.arrays)
+        self.cmb_goal.setEnabled(two)
+        if not two:
+            self.cmb_goal.setCurrentIndex(0)
+        self._fill_table()
+
+    def _unpicked_keys(self):
+        out = set()
+        if self.cfg is None:
+            return out
+        for t in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(t)
+            for c in range(top.childCount()):
+                it = top.child(c)
+                if it.checkState(0) != Qt.CheckState.Checked:
+                    i, ex = it.data(0, Qt.ItemDataRole.UserRole)
+                    if i < len(self.cfg.reactions):
+                        out.add((self.cfg.reactions[i].name, ex))
+        return out
+
+    def picks(self):
+        p = {}
+        for t in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(t)
+            for c in range(top.childCount()):
+                it = top.child(c)
+                if it.checkState(0) == Qt.CheckState.Checked:
+                    i, ex = it.data(0, Qt.ItemDataRole.UserRole)
+                    p.setdefault(i, []).append(ex)
+        return p
+
+    def _fixE(self, on):
+        for w in (self.sp_e1, self.sp_e2, self.sp_es):
+            w.setEnabled(not on)
+
+    def ranges(self):
+        B = (self.sp_b1.value(), max(self.sp_b1.value(), self.sp_b2.value()), self.sp_bs.value())
+        if self.chk_fixE.isChecked():
+            E = (self.cfg.beam_E_MeVu, self.cfg.beam_E_MeVu, 1.0)
+        else:
+            E = (self.sp_e1.value(), max(self.sp_e1.value(), self.sp_e2.value()), self.sp_es.value())
+        return B, E
+
+    def explain(self):
+        d = QtWidgets.QDialog(self)
+        d.setWindowTitle("How the setup optimization works")
+        t = QtWidgets.QTextBrowser()
+        t.setOpenExternalLinks(False)
+        t.setHtml(OPTIMIZE_EXPLAIN.format(exp=optimize.EXP_DEG))
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(d.reject)
+        v = QtWidgets.QVBoxLayout(d)
+        v.addWidget(t)
+        v.addWidget(bb)
+        d.resize(720, 640)
+        self._explain = d
+        d.show()
+
+    def make_problem(self):
+        return optimize.Problem(self.cfg, self.picks(), optimize.WEIGHTS[self.cmb_w.currentIndex()],
+                                self.sp_len.value(), self.sp_gap.value(), True,
+                                only={1: "up", 2: "down"}.get(self.cmb_goal.currentIndex()))
+
+    # ---- the search (a thread; numpy releases the GIL)
+    def run(self, wait=False):
+        if self.cfg is None or self._job is not None:
+            return
+        try:
+            self.problem = self.make_problem()
+        except ValueError as e:
+            self.status.setText(f'<span style="color:#ec4647">{e}</span>')
+            return
+        B, E = self.ranges()
+        job = {"k": 0, "n": 1, "cancel": False, "result": None, "error": None, "t0": time.time()}
+
+        def work():
+            try:
+                job["result"] = self.problem.search(B, E, step=self.sp_step.value(),
+                                                    progress=lambda k, n: job.update(k=k, n=n),
+                                                    cancel=lambda: job["cancel"])
+            except Exception as e:          # shown in the status line
+                job["error"] = repr(e)
+        self._job = job
+        self.b_run.setEnabled(False)
+        self.b_stop.setEnabled(True)
+        self.status.setText("searching…")
+        th = threading.Thread(target=work, daemon=True)
+        job["thread"] = th
+        th.start()
+        if wait:                            # tests
+            th.join()
+            self._poll()
+        else:
+            self.poll.start()
+
+    def stop(self):
+        if self._job is not None:
+            self._job["cancel"] = True
+
+    def _poll(self):
+        job = self._job
+        if job is None:
+            self.poll.stop()
+            return
+        self.bar.setMaximum(max(job["n"], 1))
+        self.bar.setValue(job["k"])
+        if job["thread"].is_alive():
+            return
+        self.poll.stop()
+        self._job = None
+        self.b_run.setEnabled(True)
+        self.b_stop.setEnabled(False)
+        if job["error"]:
+            self.status.setText(f'<span style="color:#ec4647">search failed: {job["error"]}</span>')
+            return
+        self.result = job["result"]
+        r = self.result
+        dt = time.time() - job["t0"]
+        if not r.front:
+            self.status.setText("no feasible setup in these ranges")
+            self.redraw()
+            return
+        stopped = " (stopped)" if job["cancel"] else ""
+        self.status.setText(f"{r.n_eval} (B, E) pairs in {dt:.1f} s{stopped}; {len(r.front)} setup(s) on the front"
+                            + (" — click a point to select it" if len(r.front) > 1 else ""))
+        self.select(optimize.best_point(r.front))
+
+    # ---- selection
+    def _goal_changed(self):
+        """A different problem (the other array left out): search again."""
+        if self.result is not None and self._job is None:
+            self.run()
+
+    def select(self, point, keep_BE=False):
+        """keep_BE: refine the positions only, at the point's B and E (a point clicked on a score-vs-field curve)."""
+        P = self.problem
+        B, E = self.ranges()
+        if keep_BE:
+            b, e = point.setup.B, point.setup.E
+            s = P.refine(point.setup, fix_E=True, bounds={"B": (b, b), "E": (e, e)})
+        else:
+            s = P.refine(point.setup, fix_E=self.chk_fixE.isChecked(), bounds={"B": B[:2], "E": E[:2]})
+        ev = P.evaluate(s)
+        self.selected = (point, s, ev)
+        self.b_write.setEnabled(True)
+        self.b_kin.setEnabled(self.kin is not None)
+        self.b_el.setEnabled(True)
+        self.elum_rows = []
+        self.tbl_el.setRowCount(0)
+        self.lbl_el.setText("")
+        self._telescope()
+        self._fill_table()
+        self.redraw()
+
+    def _click(self, ev):
+        if self.result is None or not self.result.front or ev.inaxes is None or ev.inaxes is not getattr(self, "ax_t", None):
+            return
+        ax = ev.inaxes
+        best, dmin = None, 1e9
+        single = self.problem.sides() != ["up", "down"]
+        for p in (self.curve_points() if single else self.result.front):
+            x, y = self._xy(p)
+            px, py = ax.transData.transform((x, y))
+            d = math.hypot(px - ev.x, py - ev.y)
+            if d < dmin:
+                best, dmin = p, d
+        if best is not None and dmin < 30:
+            self.select(best, keep_BE=single)          # a clicked field stays (refined: positions)
+
+    def curve_points(self):
+        """One array: the best point of each (B, E), the dots of the score-vs-field curves."""
+        side = self.problem.sides()[0]
+        best = {}
+        for p in self.result.points:
+            v = p.s_up if side == "up" else p.s_down
+            k = (p.setup.B, p.setup.E)
+            if k not in best or v > best[k][0]:
+                best[k] = (v, p)
+        for p in self.result.front:              # the overall best stands for its (B, E)
+            best[(p.setup.B, p.setup.E)] = (0, p)
+        return [p for _, p in best.values()]
+
+    def _xy(self, p):
+        if self.problem.sides() == ["up", "down"]:
+            return p.s_up, p.s_down
+        return p.setup.B, (p.s_up if p.s_up is not None else p.s_down)
+
+    @staticmethod
+    def _floats(text):
+        out = []
+        for tok in re.split(r"[,\s]+", text.strip()):
+            try:
+                v = float(tok)
+            except ValueError:
+                continue
+            if v > 0:
+                out.append(v)
+        return out
+
+    def _telescope(self):
+        self.tele = None
+        self.tbl_t.setRowCount(0)
+        if self.selected is None:
+            return
+        _, s, ev = self.selected
+        try:
+            rows, best = self.problem.telescope_choice(s, self._floats(self.ed_dE.text()), self._floats(self.ed_E.text()),
+                                                       recoil.Tables(self.problem.config_for(s)), ev)
+        except ImportError:
+            self.status.setText(self.status.text() + " — ΔE–E needs pycatima")
+            return
+        self.tele = (rows, best)
+        self.tbl_t.setRowCount(len(rows))
+        for k, r in enumerate(rows):
+            vals = [f"{r['dE']:g} + {r['E']:g}", "yes" if r["punch"] else "no", "yes" if r["stop"] else "no",
+                    f"{r['metric']:.3f}" if r["metric"] == r["metric"] else "—"]
+            tip = "; ".join(f"{n} Ex {x:g}: {why}" for n, x, why in r["fails"]) or "every covered heavy recoil passes"
+            for j, v in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(v)
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                it.setToolTip(tip)
+                if k == best:
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                self.tbl_t.setItem(k, j, it)
+        self._fill_table()
+
+    def _fill_table(self):
+        c = self.cfg
+        if c is None:
+            return
+        rows = [("|B| [T]", f"{abs(c.B_T):g}"), ("beam E [MeV/u]", f"{c.beam_E_MeVu:g}")]
+        P = self.problem
+        ups = [A for A in c.arrays if A.enabled and A.firstPos < 0]
+        downs = [A for A in c.arrays if A.enabled and A.firstPos > 0]
+        for A in ups + downs:
+            rows.append((f"{A.name} firstPos [mm]", f"{A.firstPos:g}"))
+        rows.append(("recoil pos [mm]", f"{c.recoil_pos:g}"))
+        rows.append(("recoil ΔE + E [µm]", f"{c.recoil_dE_um:g} + {c.recoil_E_um:g}"))
+        sel = []
+        if self.selected is not None and P is not None:
+            _, s, ev = self.selected
+            sel = [f"{s.B:.3f}", f"{s.E:.3f}"]
+            for A in ups + downs:                     # by side: the config may have been reloaded since
+                f = s.up if A.firstPos < 0 else s.down
+                sel.append("—" if f is None else f"{f:.1f}")
+            sel.append(f"{s.zr:.1f}" + (" (after the array)" if P.A_down is not None and s.zr > s.down else ""))
+            t = self.tele
+            sel.append(f"{t[0][t[1]]['dE']:g} + {t[0][t[1]]['E']:g}" if t and t[1] is not None else "—")
+        n = len(rows)
+        extra = []
+        if self.selected is not None and P is not None:
+            _, s, ev = self.selected
+            for side in P.sides():
+                extra.append((f"score: {P.array(side).name}", "", f"{ev[side]:.2f}"))
+            for (i, ex), d in sorted(ev["per"].items()):
+                extra.append((f"{c.reactions[i].name} Ex {ex:g}", "", f"{d['degrees']:.1f}° covered"))
+        self.tbl.setRowCount(n + len(extra))
+        for k, (name, cv) in enumerate(rows):
+            for j, v in enumerate((name, cv, sel[k] if k < len(sel) else "")):
+                self.tbl.setItem(k, j, QtWidgets.QTableWidgetItem(v))
+        for k, (name, cv, v) in enumerate(extra):
+            for j, x in enumerate((name, cv, v)):
+                self.tbl.setItem(n + k, j, QtWidgets.QTableWidgetItem(x))
+
+    # ---- drawing
+    def redraw(self):
+        fig = self.plot.fig
+        fig.clear()
+        self.ax_t = None
+        if self.result is None or self.problem is None:
+            self.plot.canvas.draw_idle()
+            return
+        P, r = self.problem, self.result
+        gsp = fig.add_gridspec(2, 2, height_ratios=[3, 2])
+        ax_t, ax_l, ax_c = fig.add_subplot(gsp[0, 0]), fig.add_subplot(gsp[0, 1]), fig.add_subplot(gsp[1, :])
+        self.ax_t = ax_t
+        two = P.sides() == ["up", "down"]
+        if two:
+            xs = [p.s_up for p in r.points]
+            ys = [p.s_down for p in r.points]
+            ax_t.scatter(xs, ys, s=8, color=NEUTRAL, alpha=0.5, label="best per (B, E)", lw=0)
+            fx = [p.s_up for p in r.front]
+            fy = [p.s_down for p in r.front]
+            o = np.argsort(fx)
+            ax_t.plot(np.array(fx)[o], np.array(fy)[o], "-o", color=SERIES[0], ms=6, lw=2, label="trade-off (front)")
+            ax_t.set_xlabel(f"score: {P.A_up.name} array [weighted °]")
+            ax_t.set_ylabel(f"score: {P.A_down.name} array [weighted °]")
+            ax_t.set_title("trade-off (click a point)")
+        else:
+            side = P.sides()[0]
+            cps = self.curve_points()
+            Es = sorted({p.setup.E for p in cps})
+            for k, e in enumerate(Es):
+                pts = sorted(self._xy(p) for p in cps if p.setup.E == e)
+                ax_t.plot([x for x, _ in pts], [y for _, y in pts], "-o", color=SERIES[k % len(SERIES)], lw=1.5, ms=3.5,
+                          label=f"{e:g} MeV/u" if len(Es) <= 8 else None)
+            ax_t.set_xlabel("|B| [T]")
+            ax_t.set_ylabel(f"score: {P.array(side).name} array [weighted °]")
+            ax_t.set_title("best score vs field (click a point)")
+        if self.selected is not None:                    # on the dot picked (its refined values: the table)
+            x, y = self._xy(self.selected[0])
+            ax_t.plot([x], [y], "o", ms=12, mfc="none", mec=SERIES[1], mew=2.5, label="selected")
+        ax_t.grid(color=GRID)
+        ax_t.legend(fontsize=8, loc="best")
+        if self.selected is not None:
+            self._draw_layout(ax_l)
+            self._draw_coverage(ax_c)
+        self.plot.remember_view()
+        self.plot.canvas.draw_idle()
+
+    def _draw_layout(self, ax):
+        P = self.problem
+        _, s, ev = self.selected
+        c = self.cfg
+        m1, m2 = P.magnet(s)
+        ax.axvspan(m1, m2, color=NEUTRAL, alpha=0.12, lw=0, label=f"usable length {P.length:g} mm (centred)")
+        rids = sorted({i for (i, _) in ev["per"]})
+        rmax = 0.0
+        for t in P.tracks(s, ev):                        # first state, smallest covered thetaCM (as the bars below)
+            col = SERIES[rids.index(t["rid"]) % len(SERIES)]
+            name = self.cfg.reactions[t["rid"]].name
+            ax.plot(*t["light"], color=col, lw=1.3, label=f"{name} Ex {t['ex']:g}, θCM {t['th']:.1f}°: light")
+            ax.plot(*t["heavy"], color=col, lw=1.3, ls="--", label="heavy")
+            rmax = max(rmax, float(np.nanmax(t["light"][1])), float(np.nanmax(t["heavy"][1])))
+        for A, f, col in ((P.A_up, s.up, "#5a5a5a"), (P.A_down, s.down, "#8a8a8a")):   # neutrals: colour = reaction
+            if A is None or f is None:
+                continue
+            A2 = copy.copy(A)
+            A2.firstPos = f
+            for k, (z1, z2) in enumerate(kinematics.detector_spans(A2)):
+                ax.add_patch(matplotlib.patches.Rectangle((z1, A.perp), z2 - z1, 3, color=col,
+                                                          label=A.name if k == 0 else None))
+        ax.plot([s.zr, s.zr], [c.recoil_innerR, c.recoil_outerR], color="#222222", lw=4, solid_capstyle="butt",
+                label="recoil detector")
+        ax.plot([0], [0], marker="|", ms=20, color="black", label="target")
+        sel = self.tbl_el.currentRow()
+        if 0 <= sel < len(getattr(self, "_el_show", [])):
+            z = self._el_show[sel][0]
+            ax.axvline(z, color=SERIES[4], lw=2, ls="--", label="elum (selected row)")
+        ax.set_xlim(m1 - 50, m2 + 50)
+        ax.set_ylim(0, max(c.recoil_outerR * 1.4, rmax * 1.1, 15))
+        ax.set_xlabel("z [mm]")
+        ax.set_ylabel("distance from the axis [mm]")
+        ax.set_title(f"layout: |B| {s.B:.2f} T, {s.E:.2f} MeV/u")
+        ax.grid(color=GRID)
+        ax.legend(fontsize=7, loc="upper right", framealpha=0.85)
+
+    def _draw_coverage(self, ax):
+        P = self.problem
+        _, s, ev = self.selected
+        items = sorted(ev["per"].items())
+        rids = sorted({i for (i, _), _ in items})
+        for k, ((i, ex), d) in enumerate(items):
+            th, cov = d["th"], d["covered"]
+            if cov.any():
+                edges = np.flatnonzero(np.diff(np.r_[0, cov.astype(int), 0]))
+                for a, b in zip(edges[::2], edges[1::2]):
+                    ax.add_patch(matplotlib.patches.Rectangle((th[a], k - 0.35), th[b - 1] - th[a] + (th[1] - th[0]), 0.7,
+                                                              color=SERIES[rids.index(i) % len(SERIES)]))
+            if cov.any():
+                c_th = th[cov]
+                lab = f"{c_th.min():.1f}–{c_th.max():.1f}°, total {d['degrees']:.1f}°"
+            else:
+                lab = "not covered"
+            ax.text(181, k, lab, va="center", fontsize=7, color=TEXT2)
+        ax.set_yticks(range(len(items)))
+        ax.set_yticklabels([f"{self.cfg.reactions[i].name} Ex {ex:g}" for (i, ex), _ in items], fontsize=8)
+        ax.set_xlim(0, 215)
+        ax.set_xticks(range(0, 181, 15))
+        ax.set_ylim(-0.6, len(items) - 0.4)
+        ax.invert_yaxis()
+        ax.set_xlabel("θCM [deg]")
+        ax.set_title("θCM covered (light on an array and heavy on the recoil detector), refined setup; right: "
+                     "min–max and total covered θCM", fontsize=9)
+        ax.grid(color=GRID, axis="x")
+
+    # ---- elum
+    def elum_geo(self):
+        t = self.cmb_el.currentText()
+        g = copy.copy(self.cfg.elum) if self.cfg.elum.type == t else configcheck.ElumGeo()
+        if self.cfg.elum.type != t:
+            g.type = t
+            for k, v in ELUM_DEFAULTS[t].items():
+                setattr(g, k, v)
+        if g.type == "stub":
+            g.perpDist = self.sp_eld.value()
+        g.enabled = True
+        return g
+
+    def _el_type(self, *_):
+        stub = self.cmb_el.currentText() == "stub"
+        self.lbl_eld.setVisible(stub)
+        self.sp_eld.setVisible(stub)
+
+    def find_elum(self):
+        if self.selected is None:
+            return
+        P = self.problem
+        _, s, ev = self.selected
+        g = self.elum_geo()
+        m1, m2 = P.magnet(s)
+        dz = self.sp_elz.value()
+        z0 = max(g.blockerGap + 1, 10.0) if g.type != "stub" else 10.0
+        zs = np.arange(dz * math.ceil(max(z0, m1) / dz), m2 + 1e-9, dz)        # on multiples of the step
+        self.b_el.setEnabled(False)
+        self.bar_el.setVisible(True)
+
+        def step(k, n, what):
+            self.bar_el.setMaximum(max(n, 1))
+            self.bar_el.setValue(k)
+            self.bar_el.setFormat(f"{what}: %v / %m")
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        try:
+            self._find_elum(P, s, ev, g, zs, step)
+        finally:
+            self.bar_el.setVisible(False)
+            self.b_el.setEnabled(self.selected is not None)
+
+    def _find_elum(self, P, s, ev, g, zs, step):
+        rows = P.elum_scan(s, g, zs, ev, progress=lambda k, n: step(k, n, "positions checked"))
+        self.elum_rows = rows
+        iv = optimize.intervals(rows)
+        self.lbl_el.setText(("allowed z: " + ", ".join(f"{a:g}–{b:g} mm" if b > a else f"{a:g} mm" for a, b in iv))
+                            if iv else '<span style="color:#ec4647">no position blocks nothing</span>')
+        # the beam's elastic scattering on the target isotope, at the allowed positions
+        c = P.config_for(s)
+        chans = [R for R in configcheck.elastic_channels(c) if (R.targetA, R.targetZ) == (c.targetA, c.targetZ)]
+        show = []
+        if chans:
+            R = chans[0]
+            K = kinematics.Kinematics(c, R)
+            sign = 1 if c.B_T > 0 else -1
+            ok = [row for row in rows if row["allowed"]]
+            for k, row in enumerate(ok):
+                step(k, len(ok), "elastic scattering at the allowed positions")
+                g2 = copy.copy(g)
+                g2.pos = row["z"]
+                sc = elum.scan(K, g2, c.bore_mm, sign, nphi=120 if g.type == "stub" else None)
+                rr = elum.seen(K, sc, c.beamZ, R.targetZ)
+                show.append((row["z"], rr))
+        self._el_show = show
+        self.tbl_el.setRowCount(len(show))
+        for k, (z, rr) in enumerate(show):
+            reach = rr["sigma"] > 0
+            vals = [f"{z:g}", f"{rr['th'][0]:.1f} – {rr['th'][1]:.1f}" if reach else "—", f"{rr['sigma']:.4g}",
+                    f"{rr['e'][0]:.2f} – {rr['e'][1]:.2f}" if reach else "—"]
+            for j, v in enumerate(vals):
+                it = QtWidgets.QTableWidgetItem(v)
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.tbl_el.setItem(k, j, it)
+
+    def send_elum(self):
+        k = self.tbl_el.currentRow()
+        if self.ela is None or not (0 <= k < len(getattr(self, "_el_show", []))):
+            return
+        z = self._el_show[k][0]
+        self.ela.cmb_type.setCurrentText(self.cmb_el.currentText())
+        self.ela.sp_pos.setValue(z)
+
+    # ---- write
+    def changes(self):
+        """The selected setup as [(config path, value)]: B_T (the config's sign), beam E_MeVu, recoil pos_mm,
+        firstPos_mm of the arrays, and the chosen dE_um / E_um."""
+        P = self.problem
+        _, s, _ = self.selected
+        sign = 1 if self.cfg.B_T >= 0 else -1
+        ed = [(["field", "B_T"], round(sign * s.B, 3)), (["beam", "E_MeVu"], round(s.E, 3)),
+              (["detectors", "recoil", "pos_mm"], round(s.zr, 1))]
+        for A, f in ((P.A_up, s.up), (P.A_down, s.down)):
+            if A is not None and f is not None:
+                ed.append((["detectors", "arrays", P.cfg.arrays.index(A), "firstPos_mm"], round(f, 1)))
+        t = self.tele
+        if t and t[1] is not None:
+            for k, v in (("dE_um", t[0][t[1]]["dE"]), ("E_um", t[0][t[1]]["E"])):
+                ed.append((["detectors", "recoil", k], int(v) if float(v).is_integer() else v))
+        return ed
+
+    def to_kinematics(self):
+        if self.kin is None or self.selected is None:
+            return
+        if not self.kin.apply_design([(tuple(k), v) for k, v in self.changes()]):
+            return
+        if self.show_tab:
+            self.show_tab(self.kin)
+
+    def config_edits(self, text, source):
+        ed = self.changes()
+        for keys, v in ed:
+            add = keys[-1] in ("dE_um", "E_um")
+            text = configedit.set_value(text, source, keys, configedit.literal(float(v) if isinstance(v, float) else v),
+                                        add=add)
+        return text
+
+    def write_config(self):
+        if self.setup is None or self.selected is None:
+            return
+        ed = self.setup.editor
+        text = ed.toPlainText()
+        try:
+            new = self.config_edits(text, str(self.setup.path))
+            configcheck.load_text(new, str(self.setup.path), allow_empty_levels=True)
+        except (jsonc.Error, KeyError, IndexError) as e:
+            QtWidgets.QMessageBox.warning(self, "Write to config.jsonc", str(e))
+            return
+        if new != text:
+            ed.set_text_undoable(new)
+            self.setup.save()
+            self.setup.validate()
+        self.status.setText(self.status.text().split(" — written")[0] + " — written to config.jsonc (saved)")
+
+
 class KinematicsTab(QtWidgets.QWidget):
     """Design tab: a working copy ("design") of the config — field, beam, target, array positions (and
     on/off), recoil position, reactions
@@ -1039,6 +1804,20 @@ class KinematicsTab(QtWidgets.QWidget):
             d = d[k]
         d[path[-1]] = value
         self._design_changed()
+
+    def apply_design(self, changes):
+        """Put values into the working copy (not into config.jsonc): [(path, value)], e.g. from the Optimize
+        tab; the widgets and plots follow. False when there is no design."""
+        if self.design is None:
+            return False
+        for path, value in changes:
+            d = self.design
+            for k in path[:-1]:
+                d = d.setdefault(k, {}) if isinstance(k, str) else d[k]
+            d[path[-1]] = value
+        self._fill_widgets()
+        self._design_changed()
+        return True
 
     def _set_list(self, path, wdg):
         try:
@@ -4160,6 +4939,69 @@ class BeamYieldTab(QtWidgets.QWidget):
         self.compute_yield()
 
 
+OPTIMIZE_EXPLAIN = """
+<h3>What is optimized</h3>
+<p>The field |B|, the beam energy (unless fixed), the position of each array (its edge nearest the target) and the
+position of the recoil detector. The field sign, the detectors themselves and the target stay as in config.jsonc.</p>
+
+<h3>When a θCM counts</h3>
+<p>For each picked level of each enabled reaction, θCM is stepped (0.5° in the search, 0.05° for the selected setup).
+No Monte Carlo: the nominal beam on the axis, the reaction at the target centre. A θCM is <b>covered</b> when both</p>
+<ul>
+<li>the <b>light particle</b> hits a detector of its array on its first turn. The detectors are flat, so the hit is
+the z interval between reaching the detector's edge and its centre line (distance from the axis); it counts if
+that interval meets a detector's z span;</li>
+<li>the <b>heavy recoil</b> hits the recoil detector: its distance from the axis there, 2ρ|sin(πz/z0)|, is between
+innerR and outerR. It is largest (2ρ) at z0/2, so small θCM (small ρ) need the detector near z0/2 and a small
+inner radius;</li>
+<li>with the recoil detector <b>after</b> the downstream array, the heavy must also stay closer to the axis than that
+array's detectors all along it (otherwise it would hit the array).</li>
+</ul>
+
+<h3>The score</h3>
+<p>Score of a level = Σ w(θCM)·ΔθCM over the covered θCM, in weighted degrees. The weight (the combo):</p>
+<ul>
+<li><b>exponential</b> exp(−θCM/{exp:g}°): 1 at 0°, 0.37 at {exp:g}°, 0.05 at 90°; strongly favours forward θCM;</li>
+<li><b>forward</b> (1 + cos θCM)/2: 1 at 0°, 0.5 at 90°, 0 at 180°;</li>
+<li><b>flat</b>: 1, the covered span in degrees.</li>
+</ul>
+<p>Score of an array = the mean over the reactions reaching it of the mean over their picked levels (each reaction
+counts the same, however many levels are picked). Cross sections are not used.</p>
+
+<h3>Layout rules</h3>
+<ul>
+<li>upstream array – target – recoil detector, and the downstream array either before or after the recoil
+detector (both are searched);</li>
+<li>every detector at least <i>min gap</i> from the target and the recoil detector not inside the downstream array;</li>
+<li>everything from the far end of the upstream array to the farthest detector within the <i>usable length</i>
+(centred on the magnet).</li>
+</ul>
+
+<h3>The search</h3>
+<ol>
+<li><b>Global search</b>: every (B, E) of the grid; for each, every array position and recoil position in
+<i>position step</i> mm. The best setups of each (B, E) are kept.</li>
+<li><b>Two arrays</b> ("both"): the two scores are traded off. The front holds the setups that no other beats
+in both scores; the upper-left plot shows it and you click the one you want (the largest sum is selected first).
+<br><b>One array</b> (or "only upstream" / "only downstream", the other array ignored as if disabled):
+the best score of each (B, E) is plotted against the field; the best one is selected, any dot can be clicked.</li>
+<li><b>Refinement</b> of the selected setup: a coordinate search in finer and finer steps (B, E and positions,
+within the search ranges), a move taken when the score improves (two arrays: neither score drops and the sum
+grows). A clicked dot of the one-array plot keeps its B and E; only the positions are refined.</li>
+</ol>
+
+<h3>After a setup is selected</h3>
+<ul>
+<li><b>ΔE–E</b>: of the ΔE and E thicknesses listed, the heavy recoils must punch through ΔE, and ΔE ≈ E is
+preferred;</li>
+<li><b>Elum</b>: positions (z, in the z step; the stub at its fixed distance from the axis) where the elum stops
+none of the covered light particles and heavy recoils before their detectors and does not collide with a
+detector; the beam's elastic scattering on the target is listed for each.</li>
+</ul>
+<p>Nothing is written until <i>Write to config.jsonc</i>; <i>Show in Kinematics tab</i> only changes that tab's
+working copy.</p>
+"""
+
 ELUM_DEFAULTS = {   # per-type geometry of the what-if elum when its type differs from the config's (= ClassConfig.h defaults)
     "disk": dict(radius=math.sqrt(400 / math.pi), blockerInnerR=0.0, blockerOuterR=15.0, blockerGap=10.0, thickness=500.0),
     "S1": dict(innerR=24.0, outerR=48.0, rings=16, sectors=16, blockerInnerR=15.0, blockerOuterR=60.0, blockerGap=10.0,
@@ -4935,9 +5777,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ela.setup = self.setup
         self.rec = RecoilTab()
         self.rec.setup = self.setup
+        self.opt = OptimizeTab()
+        self.opt.setup = self.setup
+        self.opt.ela = self.ela
+        self.opt.kin = self.kin
+        self.opt.show_tab = self.tabs.setCurrentWidget
         self.sim = SimulateTab(self.setup, self.dwba)
         self.res = SimResultTab(self.setup, self.sim.checker)
-        for w, name in [(self.setup, "Setup"), (self.kin, "Kinematics"), (self.ela, "Elastic"),
+        for w, name in [(self.setup, "Setup"), (self.opt, "Optimize"), (self.kin, "Kinematics"), (self.ela, "Elastic"),
                         (self.rec, "Recoil ΔE-E"), (self.lev, "Levels"),
                         (self.dwba, "DWBA"), (self.sim, "Simulate"), (self.res, "Sim Result"), (self.beam, "Beam && Yield")]:
             self.tabs.addTab(w, name)
@@ -4963,6 +5810,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.beam.set_config(cfg)
         self.ela.set_config(cfg)
         self.rec.set_config(cfg)
+        self.opt.set_config(cfg)
         self.sim.set_config(cfg, raw)
 
     def _path_changed(self, path):
