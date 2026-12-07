@@ -84,24 +84,57 @@ struct Auxillary{
   double detPos1 = 0; // virtual recoil
   double detPos2 = 0; // virtual recoil
 
-  //========== enum
-  double elumPos1 = 0;
-  double elumPos2 = 0;
-
   void Print() const {
     printf("------------------------------- Auxillary\n");
     printf("     Recoil detector pos: %8.2f mm, radius: %6.2f - %6.2f mm \n", detPos, innerRadius, outerRadius);
 
-    if( elumPos1 != 0 || elumPos2 != 0 || detPos1 != 0 || detPos2 != 0){
+    if( detPos1 != 0 || detPos2 != 0){
       printf("=================================== Virtual Detectors\n");
-      if( elumPos1 != 0 ) printf("   Elum 1 pos.: %f mm \n", elumPos1);
-      if( elumPos2 != 0 ) printf("   Elum 2 pos.: %f mm \n", elumPos2);
       if( detPos1  != 0 ) printf(" Recoil 1 pos.: %f mm \n", detPos1);
       if( detPos2  != 0 ) printf(" Recoil 2 pos.: %f mm \n", detPos2);
       printf("=====================================================\n");
     }
   }
 
+};
+
+/// config.jsonc "detectors.elum": the luminosity detector (one per experiment, downstream), greatPlan.md S8.
+/// Geometry per type; the defaults are the real detectors (Ryan, 2026-12-07):
+///   disk : Si disk 400 mm2 (R 11.28 mm), 500 um; blocker = solid disk R 15 mm in front (target side)
+///   S1   : Micron S1, 24 - 48 mm, 16 rings x 16 sectors, 530 um; blocker = annulus 15 - 60 mm in front
+///   stub : 50 x 10 mm PSD near the magnet wall, facing in, long axis along z, 80 um; 100 mm from the axis, z 10 - 60 mm
+struct ElumGeo{
+  enum Type { Disk = 0, S1 = 1, Stub = 2 };
+
+  bool enable = false;
+  int type = Disk;
+  std::string typeName = "disk";
+  double pos = 0;               /// mm; disk / S1: detector plane; stub: start of the detector along z
+  double thickness = 0;         /// um of Si
+
+  double radius = 0;            /// disk: active radius, mm
+  double innerR = 0, outerR = 0;/// S1: active radii, mm
+  int rings = 16, sectors = 16; /// S1 segmentation
+  double blockerGap = 0;        /// disk / S1: blocker at pos - blockerGap
+  double blockerInnerR = 0;     /// disk: 0 (solid); S1: the hole
+  double blockerOuterR = 0;
+  double perpDist = 0, phi = 0; /// stub: distance from the axis (mm) and azimuth (deg)
+  double length = 0, width = 0; /// stub: along z and across, mm
+
+  int maxLoops = 3;             /// a hit after more turns than this is not counted (as the arrays, HELIOS -13)
+  long long events = 0;         /// events per elastic channel (default: simulation.events)
+
+  double BlockerPos() const { return pos - blockerGap; }
+
+  void Print() const {
+    if( !enable ){ printf("     elum : off\n"); return; }
+    if( type == Disk ) printf("     elum : disk R %.2f mm, %.0f um, z = %.1f mm; blocker R %.1f mm at z = %.1f mm\n", radius, thickness, pos, blockerOuterR, BlockerPos());
+    if( type == S1   ) printf("     elum : S1 %.1f - %.1f mm (%d rings x %d sectors), %.0f um, z = %.1f mm; blocker %.1f - %.1f mm at z = %.1f mm\n",
+                              innerR, outerR, rings, sectors, thickness, pos, blockerInnerR, blockerOuterR, BlockerPos());
+    if( type == Stub ) printf("     elum : stub %.0f x %.0f mm, %.0f um, z = %.1f - %.1f mm, %.1f mm from the axis at phi %.1f deg\n",
+                              length, width, thickness, pos, pos + length, perpDist, phi);
+    printf("            hits within %d turn(s)\n", maxLoops);
+  }
 };
 
 class DetGeo {
@@ -121,6 +154,7 @@ public:
   //=================== array
   std::vector<Array> array;
   std::vector<Auxillary> aux;
+  ElumGeo elum;
 
   void Print( int printArray = 0) ; // 0 = no print, -1 = print all, 1 = print only enabled
   void Finalize();                   // derived quantities after array[] / aux[] are filled

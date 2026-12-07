@@ -8,6 +8,7 @@ Same rules and the same messages as ClassConfig.h, so the C++ programs and the P
 reject the same files; tests/config/run_tests.py runs every case through both. Change them together.
 Standard library only.
 """
+import math
 import os
 from pathlib import Path
 
@@ -149,6 +150,32 @@ class Array_:
     pass
 
 
+ELUM_TYPE_KEYS = {"disk": ("radius_mm", "blockerR_mm", "blockerGap_mm"),
+                  "S1": ("innerR_mm", "outerR_mm", "rings", "sectors", "blockerInnerR_mm", "blockerOuterR_mm",
+                         "blockerGap_mm"),
+                  "stub": ("perpDist_mm", "phi_deg", "length_mm", "width_mm")}
+ELUM_THICKNESS = {"disk": 500.0, "S1": 530.0, "stub": 80.0}     # um of Si (Ryan, 2026-12-07)
+
+
+class ElumGeo:
+    """config.jsonc "detectors.elum" (= ClassDetGeo.h ElumGeo); lengths in mm, thickness in um, phi in deg."""
+    def __init__(self):
+        self.enabled = False
+        self.type = "disk"
+        self.pos = 0.0
+        self.thickness = 0.0
+        self.radius = 0.0
+        self.innerR = self.outerR = 0.0
+        self.rings = self.sectors = 16
+        self.blockerGap = self.blockerInnerR = self.blockerOuterR = 0.0
+        self.perpDist = self.phi = self.length = self.width = 0.0
+        self.maxLoops = 3
+        self.events = -1
+
+    def blocker_pos(self):
+        return self.pos - self.blockerGap
+
+
 class Reaction:
     pass
 
@@ -240,6 +267,7 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
         c.material.append((c.target_name, c.targetA, c.targetZ, 1.0))
     c.material_name = "_".join(name + ("" if n == 1 else f"{n:g}") for name, A, Z, n in c.material)
     c.stopping_table = lambda ion: f"stopping/{ion}_in_{c.material_name}.txt"   # as Config::StoppingTable
+    c.elum_table = lambda ion: f"stopping/{ion}_in_Si.txt"                     # as Config::ElumTable (elum Si)
     c.stopping_source = t.one_of("stopping", ["pycatima", "tables"], "pycatima")
     if c.stopping_source == "tables":
         c.beam_table = t.str("beamTable")
@@ -277,12 +305,77 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     else:
         d.known("extraRecoil")
 
+    # elum (luminosity detector, greatPlan.md S8): one per experiment, downstream; per-type defaults are the
+    # real detectors; keys of another type are refused; checked even when disabled. = ClassConfig.h
+    c.elum = ElumGeo()
     if d.has("elum"):
         e = d.sub("elum")
-        on = e.bool("enabled")
-        e.one_of("type", ["stub", "S1"])
-        if on:
-            e.fail_key("enabled", 'elum is not implemented yet in the simulation (geometry per type still to be added); set "enabled": false')
+        g = c.elum
+        g.enabled = e.bool("enabled")
+        g.type = e.one_of("type", ["disk", "S1", "stub"])
+        own = ELUM_TYPE_KEYS[g.type]
+        for t, keys in ELUM_TYPE_KEYS.items():
+            if t == g.type:
+                continue
+            for k in keys:
+                if k in own:
+                    continue
+                if e.has(k):
+                    e.fail_key(k, f'is not used by type "{g.type}"')
+                e.known(k)
+        if g.type == "stub":
+            g.pos = e.num("pos_mm", 10)                # stub: z of its upstream end
+            _require(g.pos > 0, e, "pos_mm", "must be > 0 (the elum is downstream of the target)")
+        elif g.enabled or e.has("pos_mm"):
+            g.pos = e.num("pos_mm")
+            _require(g.pos > 0, e, "pos_mm", "must be > 0 (the elum is downstream of the target)")
+        else:
+            e.known("pos_mm")
+        g.thickness = e.num("thickness_um", ELUM_THICKNESS[g.type])
+        _require(g.thickness > 0, e, "thickness_um", "must be > 0")
+        if g.type == "disk":
+            g.radius = e.num("radius_mm", math.sqrt(400 / math.pi))
+            g.blockerInnerR = 0.0
+            g.blockerOuterR = e.num("blockerR_mm", 15)
+            g.blockerGap = e.num("blockerGap_mm", 10)
+            _require(g.radius > 0, e, "radius_mm", "must be > 0")
+            _require(g.blockerOuterR >= 0, e, "blockerR_mm", "must be >= 0")
+        elif g.type == "S1":
+            g.innerR = e.num("innerR_mm", 24)
+            g.outerR = e.num("outerR_mm", 48)
+            nr, ns = e.int("rings", 16), e.int("sectors", 16)
+            g.blockerInnerR = e.num("blockerInnerR_mm", 15)
+            g.blockerOuterR = e.num("blockerOuterR_mm", 60)
+            g.blockerGap = e.num("blockerGap_mm", 10)
+            _require(g.innerR >= 0, e, "innerR_mm", "must be >= 0")
+            _require(g.outerR > g.innerR, e, "outerR_mm", "must be larger than innerR_mm")
+            _require(1 <= nr <= 1000, e, "rings", "must be between 1 and 1000")
+            _require(1 <= ns <= 1000, e, "sectors", "must be between 1 and 1000")
+            g.rings, g.sectors = nr, ns
+            _require(g.blockerInnerR >= 0, e, "blockerInnerR_mm", "must be >= 0")
+            _require(g.blockerOuterR > g.blockerInnerR, e, "blockerOuterR_mm", "must be larger than blockerInnerR_mm")
+        else:
+            g.perpDist = e.num("perpDist_mm", 100)
+            g.phi = e.num("phi_deg", 0)
+            g.length = e.num("length_mm", 50)
+            g.width = e.num("width_mm", 10)
+            _require(g.perpDist > 0, e, "perpDist_mm", "must be > 0")
+            _require(g.perpDist < c.bore_mm, e, "perpDist_mm", "must be inside the bore (< bore_mm)")
+            _require(g.length > 0, e, "length_mm", "must be > 0")
+            _require(g.width > 0, e, "width_mm", "must be > 0")
+        if g.type != "stub":
+            _require(g.blockerGap >= 0, e, "blockerGap_mm", "must be >= 0")
+            if g.pos > 0:
+                _require(g.blockerGap < g.pos, e, "blockerGap_mm",
+                         "must be smaller than pos_mm (the blocker is between the target and the detector)")
+        g.maxLoops = e.int("maxLoops", 3)
+        _require(1 <= g.maxLoops <= 1000, e, "maxLoops", "must be between 1 and 1000")
+        if e.has("events"):
+            g.events = e.int("events")
+            _require(0 < g.events <= 2000000000, e, "events", "must be between 1 and 2e9")
+        else:
+            e.known("events")
+            g.events = -1
         e.done()
     else:
         d.known("elum")
@@ -434,9 +527,45 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     seed = s.int("seed", 0)
     _require(seed >= 0, s, "seed", "must be >= 0 (0 = a new seed every run)")
     s.done()
+    c.events = n
+
+    # ---- elastic channels of the elum (greatPlan.md S8) = ClassConfig.h: the beam on every nucleus of the
+    # target material, Rutherford, its own event count. Kept apart from c.reactions (the config's list);
+    # in transfer.root their reaction index follows the config's reactions.
+    c.beam_name = beam_name
+    c.elastic = []
+    if c.elum.enabled:
+        if c.elum.events < 0:
+            c.elum.events = n
+        c.elastic = elastic_channels(c)
 
     top.done()
     return c
+
+
+def elastic_channels(c):
+    """The elum's elastic channels of a config: the beam on every nucleus of the target material (= what
+    ClassConfig.h adds when the elum is enabled; SolSim's Elastic tab also uses it with the elum off)."""
+    out = []
+    for name, A, Z, cnt in c.material:
+        R = Reaction()
+        R.index = len(c.reactions) + len(out)
+        R.isElastic = True
+        R.enabled = True
+        R.side = "both"
+        R.targetA, R.targetZ = A, Z
+        R.lightA, R.lightZ = A, Z
+        R.heavyA, R.heavyZ = c.beamA, c.beamZ
+        R.name = f"{c.beam_name}({name},{name}){c.beam_name}"
+        R.light_name = name
+        R.light_table = c.stopping_table(name)
+        R.heavy_table = c.beam_table
+        R.isDecay = False
+        R.levels = [[0.0, 1.0, 1.0, 0.0]]
+        R.weight = 1.0
+        R.per_molecule = cnt
+        out.append(R)
+    return out
 
 
 def load_file(path, allow_empty_levels=False):
@@ -460,14 +589,14 @@ def summary(c):
 
 
 # ------------------------------------------------------------------ simChecker.jsonc
-PLOT_NAMES = ["pEZ", "pRecoilXY", "pThetaCM", "pExCal", "pArrayXY", "pInfo", "pElum1XY", "pRecoilXY1",
-              "pRecoilXY2", "pTDiffZ", "pRecoilRThetaCM", "pRecoilRZ", "pEElum1R", "pRecoilRTR",
-              "pThetaCM_Z", "pElum1RThetaCM", "pBeamXY", "pExCalBudget", "pHitID", "pEmpty"]   # SimChecker.C StringToPlotID
+PLOT_NAMES = ["pEZ", "pRecoilXY", "pThetaCM", "pExCal", "pArrayXY", "pInfo", "pElumXY", "pRecoilXY1",
+              "pRecoilXY2", "pTDiffZ", "pRecoilRThetaCM", "pRecoilRZ", "pElumE", "pRecoilRTR",
+              "pThetaCM_Z", "pElumThetaCM", "pBeamXY", "pExCalBudget", "pHitID", "pEmpty"]   # SimChecker.C StringToPlotID
 EXCAL_OPTIONS = ("E", "XY", "EXY", "fit")  # "pExCal_option": ExCal_E, _XY, _EXY overlaid on pExCal; "fit" = FWHM per level
 
 
 class SimCheckerConfig:
-    """canvas (rows padded with "pEmpty" to equal length), gate, elumMax_mm, thetaCMMax_deg (None = "auto"),
+    """canvas (rows padded with "pEmpty" to equal length), gate, thetaCMMax_deg (None = "auto"),
     pExCal_option (list of "E" / "XY" / "EXY" / "fit"), kinematicLines (bool), exRange_MeV ((min, max) or None = "auto")."""
     pass
 
@@ -501,7 +630,6 @@ def load_simchecker_text(text, source):
             out.append(name)
         c.canvas.append(out)
     c.gate = top.str("gate", "hit == 1")
-    c.elumMax_mm = top.num("elumMax_mm", 60)
     c.thetaCMMax_deg = None
     if top.has("thetaCMMax_deg") and isinstance(top.j["thetaCMMax_deg"], str):
         if top.str("thetaCMMax_deg") != "auto":

@@ -152,6 +152,13 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", plot
                     else 'check the paths of "beamTable" / "tables" ("stopping": "tables")')
             raise RunError("target scattering needs stopping tables that are missing: " + ", ".join(missing) + f"; {hint}")
 
+    if cfg.elum.enabled:
+        import stopping
+        missing = [rel for name, rel, full, ok in stopping.elum_table_status(config, cfg) if not ok]
+        if missing:
+            raise RunError("the elum needs Si range tables that are missing: " + ", ".join(missing)
+                           + "; make them with `Solaris stopping`")
+
     out = Path(out)
     out = out if out.is_absolute() else workdir / out
 

@@ -40,9 +40,9 @@ enum plotID { pEZ,               /// 0
               pRecoilRThetaCM,   /// 10
               pArrayXY,          /// 11
               pInfo,             /// 12
-              pElum1XY,          /// 13
-              pEElum1R,          /// 14
-              pElum1RThetaCM,    /// 15
+              pElumXY,           /// 13 elum hit position (disk, S1: x-y; stub: along z vs across)
+              pElumE,            /// 14 energy deposited in the elum vs r (disk, S1) or z (stub)
+              pElumThetaCM,      /// 15 thetaCM of the events that hit the elum
               pBeamXY,           /// 16 reaction vertex (beam spot)
               pExCalBudget,      /// 17 Ex resolution budget: ExCal(_E,_XY,_EXY) - Ex
               pHitID,            /// 18 hit codes of all events (why events miss the array)
@@ -53,11 +53,10 @@ public:
   Plotter(TTree * tree, short reactionID, std::string reactionName, DetGeo detGeo, std::vector<int> arrays, ExcitedEnergies exList, TString gate, std::vector<plotID> padPlotID);
   ~Plotter();
 
-  void SetRanges(double zMin, double zMax, double eMax, double elumMax, double thetaCM_Max){
+  void SetRanges(double zMin, double zMax, double eMax, double thetaCM_Max){
     this->zRange[0] = zMin;
     this->zRange[1] = zMax;
     this->eMax = eMax;
-    this->elumMax = elumMax;
     this->thetaCM_Max = thetaCM_Max;
   }
   /// simChecker.jsonc "pExCal_option" (ExCal variants overlaid on pExCal), "kinematicLines", "exRange_MeV"
@@ -104,7 +103,6 @@ private:
   double eMax;
   double recoilOut;
   double recoilIn;
-  double elumMax;
   double thetaCM_Max;
   std::vector<std::string> exCalOptions;
   bool kinematicLines = false;
@@ -116,7 +114,6 @@ private:
   TH2F * hez;
   TH2F * hArrayXY;
   TH2F * heavyXY;
-  TH2F * hElum1XY;
   TH1F ** hThetaCM;
   TH1F * hExCal;
   TH1F * hHit;
@@ -125,14 +122,13 @@ private:
   TH2F * hTDiffZ;
   TH2F * hRecoilRThetaCM;
   TH2F * hRecoilRZ;
-  TH2F * hEElum1Rho;
   TH2F * hRecoilRTR;
-  TH2F * hElum1RThetaCM;
   TH2F * hThetaCM_Z;
   
   Isotope heavy;
 
   std::vector<double> FindRange(TString branch);
+  void ElumPad(plotID pID);
 
 }; 
 
@@ -166,7 +162,6 @@ Plotter::Plotter(TTree * tree, short reactionID, std::string reactionName, DetGe
   hez = nullptr;
   hArrayXY = nullptr;
   heavyXY = nullptr;
-  hElum1XY = nullptr;
   hThetaCM = nullptr;
   hExCal = nullptr;
   hHit = nullptr;
@@ -175,9 +170,7 @@ Plotter::Plotter(TTree * tree, short reactionID, std::string reactionName, DetGe
   hTDiffZ = nullptr;
   hRecoilRThetaCM = nullptr;
   hRecoilRZ = nullptr;
-  hEElum1Rho = nullptr;
   hRecoilRTR = nullptr;
-  hElum1RThetaCM = nullptr;
   hThetaCM_Z = nullptr;
 
   std::size_t pos1 = reactionName.find(")") + 1;
@@ -200,16 +193,13 @@ Plotter::~Plotter(){
   if( hez ) delete hez;
   if( hArrayXY ) delete hArrayXY;
   if( heavyXY ) delete heavyXY;
-  if( hElum1XY ) delete hElum1XY;
   if( hExCal ) delete hExCal;
   if( hRecoilXY1 ) delete hRecoilXY1;
   if( hRecoilXY2 ) delete hRecoilXY2;
   if( hTDiffZ ) delete hTDiffZ;
   if( hRecoilRThetaCM ) delete hRecoilRThetaCM;
   if( hRecoilRZ ) delete hRecoilRZ;
-  if( hEElum1Rho ) delete hEElum1Rho;
   if( hRecoilRTR ) delete hRecoilRTR;
-  if( hElum1RThetaCM ) delete hElum1RThetaCM;
   if( hThetaCM_Z ) delete hThetaCM_Z;
 
   if(hThetaCM ){
@@ -455,21 +445,8 @@ inline void Plotter::Plot(){
       // }
     }
 
-    //&======================================= 6
-    if( pID == pElum1XY ){
-      hElum1XY = new TH2F(Form("hElum1XY%d", rID), 
-                                Form("Elum-1 XY [gated] @ %.0f mm ; X [mm]; Y [mm]", detGeo.aux[0].elumPos1),  
-                                400, -elumMax, elumMax, 
-                                400, -elumMax, elumMax);
-      tree->Draw(Form("yElum1:xElum1>>hElum1XY%d", rID), gateTrue, "colz");
-        
-      double count = hElum1XY->GetEntries();        
-      if( count < 2000. ) {
-        hElum1XY->SetMarkerStyle(7);
-        if( count < 500. ) hElum1XY->SetMarkerStyle(3);
-        hElum1XY->Draw("scat");
-      }
-    }
+    //&======================================= 6: elum pads, see ElumPad()
+    if( pID == pElumXY || pID == pElumE || pID == pElumThetaCM ) ElumPad(pID);
 
     //&======================================= 7
     if( pID == pRecoilXY1       ){
@@ -517,15 +494,6 @@ inline void Plotter::Plot(){
       tree->Draw(Form("rhoRecoil:z>>hRecoilRZ%d", rID), gateTrue, "colz");
     }
 
-    //&======================================= 12
-    if( pID == pEElum1R ){
-      hEElum1Rho = new TH2F(Form("hEElum1Rho%d", rID), 
-                            "Elum-1 E-R [gated]; R[mm]; Energy[MeV]",  
-                            400, 0, elumMax, 
-                            400, 0, eMax);
-      tree->Draw(Form("Tb:rhoElum1>>hEElum1Rho%d", rID), gateTrue, "colz");
-    }
-
     //&======================================= 13
     if( pID == pRecoilRTR      ){
       std::vector<double> recoilERange =  FindRange("TB");
@@ -543,65 +511,6 @@ inline void Plotter::Plot(){
                             400, zRange[0], zRange[1], 
                             400, 0, thetaCM_Max);
       tree->Draw(Form("thetaCM:z>>hThetaCM_Z%d", rID), gateTrue,"col");
-    }
-
-    //&======================================= 15
-    if( pID == pElum1RThetaCM){
-      int angBin = 400;
-      
-      hElum1RThetaCM = new TH2F(Form("hElum1RThetaCM%d", rID), 
-                                "Elum-1 rho vs ThetaCM [gated]; thatCM [deg]; Elum- rho [mm]", 
-                                angBin, 0, thetaCM_Max,  
-                                400, 0, elumMax);
-      tree->Draw(Form("rhoElum1:thetaCM>>hElum1RThetaCM%d", rID), gateTrue, "colz");   
-      
-      TH1 * htemp = hElum1RThetaCM->ProjectionX("htemp");  
-      
-      double rel = (thetaCM_Max)*1.0/angBin;
-      printf("angular resolution : %f deg \n", rel);
-      
-      std::vector<double> xList;
-      double old_y = 0;
-      for( int i = 1; i <= angBin; i++){
-        double y = htemp->GetBinContent(i);
-        if( old_y == 0 && y > 0) xList.push_back(htemp->GetBinCenter(i));
-        if( old_y > 0 && y == 0 ) xList.push_back(htemp->GetBinCenter(i));
-        old_y = y;
-      }
-      if( xList.size() % 2 == 1 ) xList.push_back(htemp->GetXaxis()->GetXmax());   /// covered up to the last bin
-              
-      printf("list of gaps :\n");
-      for( int i = 0; i < (int) xList.size(); i+=2){
-        printf("%d | %.3f - %.3f deg\n", i, xList[i], xList[i+1]);
-      }
-      
-      TF1 f1("f1", "sin(x)");
-      double acceptance = 0;
-      double err1 = 0;
-      double err2 = 0;
-      for( int i = 0; i < (int) xList.size(); i += 2 ){
-        acceptance += f1.Integral(xList[i] * TMath::DegToRad(), xList[i+1] * TMath::DegToRad() ) * TMath::TwoPi();
-        err1 += f1.Integral((xList[i]-rel) * TMath::DegToRad(), (xList[i+1] + rel) * TMath::DegToRad() ) * TMath::TwoPi();
-        err2 += f1.Integral((xList[i]+rel) * TMath::DegToRad(), (xList[i+1] - rel) * TMath::DegToRad() ) * TMath::TwoPi();
-      }
-      printf("acceptance = %f sr +- %f \n", acceptance, (err1-err2)/2);
-      
-      TLatex text;
-      text.SetTextFont(82);
-      text.SetTextSize(0.06);
-      text.SetTextColor(2);
-      text.SetTextAngle(90);
-
-      for( int i = 0; i < (int) xList.size(); i++){
-        text.DrawLatex(xList[i], elumMax/2, Form("%.2f", xList[i]));
-      }
-      
-      text.SetNDC();
-      text.SetTextAngle(0);
-      text.DrawLatex(0.15, 0.15, Form("accp. = %.2f(%.2f) msr", acceptance * 1000., (err1-err2)*1000./2));         
-
-      delete htemp;
-
     }
 
     //&======================================= beam spot
@@ -692,6 +601,83 @@ inline void Plotter::Plot(){
   }///===== end of pad loop
 
   cCheck->Update();
+}
+
+/// The elum pads (greatPlan.md S8). Gate: the events of this reaction that hit the elum (elumHit == 1),
+/// not the pad gate: the elum is read on its own, whatever the array saw.
+inline void Plotter::ElumPad(plotID pID){
+  TLatex text; text.SetNDC(); text.SetTextFont(82); text.SetTextSize(0.05);
+  const ElumGeo & g = detGeo.elum;
+  if( !g.enable || tree->GetBranch("elumHit") == nullptr ){
+    text.DrawLatex(0.05, 0.5, "elum not enabled");
+    text.DrawLatex(0.05, 0.4, "(\"elum\" in config.jsonc \"detectors\")");
+    return;
+  }
+  const TString cut = Form("elumHit == 1 && rID == %d", rID);
+  const bool stub = g.type == ElumGeo::Stub;
+  const double c0 = TMath::Cos(g.phi * TMath::DegToRad()), s0 = TMath::Sin(g.phi * TMath::DegToRad());
+  const TString across = Form("(-xElum * %.10g + yElum * %.10g)", s0, c0);   /// stub: across the detector
+  const double rMax = g.type == ElumGeo::Disk ? std::max(g.radius, g.blockerOuterR) * 1.2 : g.outerR * 1.2;
+  const TString where = stub ? Form("stub @ z %.0f - %.0f mm", g.pos, g.pos + g.length) : Form("%s @ %.0f mm", g.typeName.c_str(), g.pos);
+
+  if( pID == pElumXY ){
+    TH2F * h;
+    if( stub ){
+      h = new TH2F(Form("hElumXY%d", rID), Form("elum hits, %s; z [mm]; across [mm]", where.Data()),
+                   200, g.pos, g.pos + g.length, 100, -g.width * 0.6, g.width * 0.6);
+      tree->Draw(across + Form(":zElum>>hElumXY%d", rID), cut, "colz");
+    }else{
+      h = new TH2F(Form("hElumXY%d", rID), Form("elum hits, %s; x [mm]; y [mm]", where.Data()), 400, -rMax, rMax, 400, -rMax, rMax);
+      tree->Draw(Form("yElum:xElum>>hElumXY%d", rID), cut, "colz");
+      const double rs[3] = { g.type == ElumGeo::Disk ? g.radius : g.innerR, g.type == ElumGeo::Disk ? 0 : g.outerR, g.blockerOuterR };
+      for( int k = 0; k < 3; k++ ){
+        if( rs[k] <= 0 ) continue;
+        TArc * a = new TArc(0, 0, rs[k]);
+        a->SetFillStyle(0); a->SetLineColor(k == 2 ? kGray + 1 : kBlue - 8); if( k == 2 ) a->SetLineStyle(2);
+        a->Draw("same");
+      }
+    }
+    h->SetDirectory(0);
+  }
+
+  if( pID == pElumE ){
+    if( tree->GetEstimate() <= tree->GetEntries() ) tree->SetEstimate(tree->GetEntries() + 1);
+    Long64_t ne = tree->Draw("eElum", cut, "goff");
+    double eTop = ne > 0 ? TMath::MaxElement(ne, tree->GetV1()) * 1.1 : 1;
+    if( !(eTop > 0) ) eTop = 1;
+    TH2F * h = stub ? new TH2F(Form("hElumE%d", rID), Form("elum deposited energy, %s; z [mm]; E_{dep} [MeV]", where.Data()),
+                                200, g.pos, g.pos + g.length, 200, 0, eTop)
+                    : new TH2F(Form("hElumE%d", rID), Form("elum deposited energy, %s; r [mm]; E_{dep} [MeV]", where.Data()),
+                                200, 0, rMax, 200, 0, eTop);
+    tree->Draw(Form("eElum:%s>>hElumE%d", stub ? "zElum" : "rhoElum", rID), cut, "colz");
+    h->SetDirectory(0);
+    text.SetTextSize(0.04);
+    text.DrawLatex(0.15, 0.85, Form("%.0f um Si; punch-through: %lld", g.thickness, tree->GetEntries(cut + " && elumPunch == 1")));
+  }
+
+  if( pID == pElumThetaCM ){
+    if( tree->GetEstimate() <= tree->GetEntries() ) tree->SetEstimate(tree->GetEntries() + 1);
+    Long64_t n = tree->Draw("thetaCM", cut, "goff");
+    double top = n > 0 ? std::min(180., 5. * std::ceil(TMath::MaxElement(n, tree->GetV1()) / 5. + 1e-9)) : 50.;
+    TH1F * h = new TH1F(Form("hElumThetaCM%d", rID), "#theta_{CM} of the elum hits; #theta_{CM} [deg]; count", 200, 0, top);
+    tree->Draw(Form("thetaCM>>hElumThetaCM%d", rID), cut, "");
+    h->SetDirectory(0);
+    /// elastic channel: the cross-section the elum sees, from SimTransfer's "elumElastic"
+    TFile * f = tree->GetCurrentFile();
+    TMacro * m = f ? (TMacro *) f->Get("elumElastic") : nullptr;
+    text.SetTextSize(0.04);
+    text.DrawLatex(0.15, 0.85, Form("%lld hits", n));
+    TIter next(m ? m->GetListOfLines() : nullptr);
+    while( m ){
+      TObjString * l = (TObjString *) next();
+      if( !l ) break;
+      int r; char nm[128]; double t1, t2, A, sig; long long N, nh;
+      if( sscanf(l->GetString().Data(), "%d %127s %lf %lf %lf %lf %lld %lld", &r, nm, &t1, &t2, &A, &sig, &N, &nh) == 8 && r == rID ){
+        text.DrawLatex(0.15, 0.79, Form("Rutherford %.1f - %.1f deg: %.4g mb", t1, t2, sig));
+        text.DrawLatex(0.15, 0.73, Form("elum sees %lld / %lld x #sigma = %.4g mb", nh, N, N > 0 ? sig * nh / N : 0.));
+      }
+    }
+  }
 }
 
 std::vector<double> Plotter::FindRange(TString branch){

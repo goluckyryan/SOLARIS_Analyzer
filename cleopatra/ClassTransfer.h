@@ -276,7 +276,9 @@ void TransferReaction::SetReactionFromReactionConfigClass(ReactionConfig reactCo
 
   config = reactConfigClassObject;
   SetA(config.beamA, config.beamZ);
-  Seta(config.targetA, config.targetZ);
+  /// an elum elastic channel has its own target nucleus (one of the target material)
+  if( ID < config.recoil.size() && config.recoil[ID].targetA > 0 ) Seta(config.recoil[ID].targetA, config.recoil[ID].targetZ);
+  else Seta(config.targetA, config.targetZ);
 
   SetExA(config.beamEx);
 

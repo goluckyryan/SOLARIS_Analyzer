@@ -228,6 +228,8 @@ public:
   /// stopping table of an ion in the target material, relative to the config's folder
   /// (written by `Solaris stopping`): "stopping/<ion>_in_<material>.txt"
   std::string StoppingTable(const std::string & ion) const { return "stopping/" + ion + "_in_" + materialName + ".txt"; }
+  /// range table of an ion in the elum's Si (written by `Solaris stopping` when the elum is enabled)
+  static std::string ElumTable(const std::string & ion) { return "stopping/" + ion + "_in_Si.txt"; }
 
   /// the reactions' names, e.g. "32Si(d,p)33Si", indexed like reaction.recoil
   std::vector<std::string> ReactionNames() const {
@@ -366,13 +368,79 @@ inline void Config::Fill(const jsonc::json & root){
       d.Known("extraRecoil");
     }
 
-    /// elum (luminosity detector): { "enabled": bool, "type": "stub" | "S1" }.
-    /// Its geometry is not implemented yet, so an enabled elum is refused rather than ignored.
+    /// elum (luminosity detector, greatPlan.md S8): one per experiment, downstream. The per-type
+    /// defaults are the real detectors; keys of another type are refused. Checked even when disabled.
     if( d.Has("elum") ){
       Obj e = d.Sub("elum");
-      bool on = e.Bool("enabled");
-      e.OneOf("type", {"stub", "S1"});
-      if( on ) e.FailKey("enabled", "elum is not implemented yet in the simulation (geometry per type still to be added); set \"enabled\": false");
+      ElumGeo & g = detGeo.elum;
+      g.enable   = e.Bool("enabled");
+      g.typeName = e.OneOf("type", {"disk", "S1", "stub"});
+      g.type     = g.typeName == "disk" ? ElumGeo::Disk : (g.typeName == "S1" ? ElumGeo::S1 : ElumGeo::Stub);
+      static const std::vector<std::vector<std::string>> typeKeys = {
+        {"radius_mm", "blockerR_mm", "blockerGap_mm"},
+        {"innerR_mm", "outerR_mm", "rings", "sectors", "blockerInnerR_mm", "blockerOuterR_mm", "blockerGap_mm"},
+        {"perpDist_mm", "phi_deg", "length_mm", "width_mm"}};
+      for( int t = 0; t < 3; t++ ){
+        if( t == g.type ) continue;
+        for( const auto & k : typeKeys[t] ){
+          bool own = false;
+          for( const auto & m : typeKeys[g.type] ) own |= (m == k);
+          if( !own && e.Has(k) ) e.FailKey(k, "is not used by type \"" + g.typeName + "\"");
+          if( !own ) e.Known(k);
+        }
+      }
+      if( g.type == ElumGeo::Stub ){
+        g.pos = e.Num("pos_mm", 10);                                  /// stub: z of its upstream end
+        Require(g.pos > 0, e, "pos_mm", "must be > 0 (the elum is downstream of the target)");
+      }else if( g.enable || e.Has("pos_mm") ){
+        g.pos = e.Num("pos_mm");
+        Require(g.pos > 0, e, "pos_mm", "must be > 0 (the elum is downstream of the target)");
+      }else{
+        e.Known("pos_mm");
+      }
+      static const double defThick[3] = {500, 530, 80};
+      g.thickness = e.Num("thickness_um", defThick[g.type]);
+      Require(g.thickness > 0, e, "thickness_um", "must be > 0");
+      if( g.type == ElumGeo::Disk ){
+        g.radius        = e.Num("radius_mm", std::sqrt(400. / M_PI));   /// 400 mm2
+        g.blockerInnerR = 0;
+        g.blockerOuterR = e.Num("blockerR_mm", 15);
+        g.blockerGap    = e.Num("blockerGap_mm", 10);
+        Require(g.radius > 0, e, "radius_mm", "must be > 0");
+        Require(g.blockerOuterR >= 0, e, "blockerR_mm", "must be >= 0");
+      }else if( g.type == ElumGeo::S1 ){
+        g.innerR        = e.Num("innerR_mm", 24);
+        g.outerR        = e.Num("outerR_mm", 48);
+        long long nr    = e.Int("rings", 16), ns = e.Int("sectors", 16);
+        g.blockerInnerR = e.Num("blockerInnerR_mm", 15);
+        g.blockerOuterR = e.Num("blockerOuterR_mm", 60);
+        g.blockerGap    = e.Num("blockerGap_mm", 10);
+        Require(g.innerR >= 0, e, "innerR_mm", "must be >= 0");
+        Require(g.outerR > g.innerR, e, "outerR_mm", "must be larger than innerR_mm");
+        Require(nr >= 1 && nr <= 1000, e, "rings", "must be between 1 and 1000");
+        Require(ns >= 1 && ns <= 1000, e, "sectors", "must be between 1 and 1000");
+        g.rings = (int) nr; g.sectors = (int) ns;
+        Require(g.blockerInnerR >= 0, e, "blockerInnerR_mm", "must be >= 0");
+        Require(g.blockerOuterR > g.blockerInnerR, e, "blockerOuterR_mm", "must be larger than blockerInnerR_mm");
+      }else{
+        g.perpDist = e.Num("perpDist_mm", 100);
+        g.phi      = e.Num("phi_deg", 0);
+        g.length   = e.Num("length_mm", 50);
+        g.width    = e.Num("width_mm", 10);
+        Require(g.perpDist > 0, e, "perpDist_mm", "must be > 0");
+        Require(g.perpDist < detGeo.bore, e, "perpDist_mm", "must be inside the bore (< bore_mm)");
+        Require(g.length > 0, e, "length_mm", "must be > 0");
+        Require(g.width > 0, e, "width_mm", "must be > 0");
+      }
+      if( g.type != ElumGeo::Stub ){
+        Require(g.blockerGap >= 0, e, "blockerGap_mm", "must be >= 0");
+        if( g.pos > 0 ) Require(g.blockerGap < g.pos, e, "blockerGap_mm", "must be smaller than pos_mm (the blocker is between the target and the detector)");
+      }
+      long long ml = e.Int("maxLoops", 3);
+      Require(ml >= 1 && ml <= 1000, e, "maxLoops", "must be between 1 and 1000");
+      g.maxLoops = (int) ml;
+      g.events = e.Has("events") ? e.Int("events") : (e.Known("events"), -1);   /// -1: simulation.events
+      if( g.events != -1 ) Require(g.events > 0 && g.events <= 2000000000LL, e, "events", "must be between 1 and 2e9");
       e.Done();
     }else{
       d.Known("elum");
@@ -551,6 +619,30 @@ inline void Config::Fill(const jsonc::json & root){
     s.Done();
   }
 
+  //================================================ elastic channels of the elum (greatPlan.md S8)
+  /// With the elum enabled, the beam's elastic scattering on every nucleus of the target material is
+  /// added, e.g. 32Si(d,d)32Si and 32Si(12C,12C)32Si for CD2: Rutherford, its own event count. A reaction
+  /// of config.jsonc with the same name stays as it is (isotropic / DWBA).
+  if( detGeo.elum.enable ){
+    if( detGeo.elum.events < 0 ) detGeo.elum.events = R.numEvents;
+    for( const auto & m : material ){
+      Recoil rec;
+      rec.isElastic = true;
+      rec.targetA = m.A; rec.targetZ = m.Z;
+      rec.light  = LookUpAZ(m.A, m.Z, top, "the elum elastic target");
+      rec.lightA = m.A; rec.lightZ = m.Z;
+      rec.heavyA = R.beamA; rec.heavyZ = R.beamZ;
+      rec.name   = R.beam.Name + "(" + m.name + "," + m.name + ")" + R.beam.Name;
+      rec.side   = "both";
+      rec.lightStoppingPowerFile = StoppingTable(m.name);
+      rec.heavyStoppingPowerFile = R.beamStoppingPowerFile;
+      ExcitedEnergies ex;
+      ex.Add(0, 1, 1, 0);
+      R.recoil.push_back(rec);
+      R.exList.push_back(ex);
+    }
+  }
+
   top.Done();
 }
 
@@ -570,10 +662,15 @@ inline void Config::Print() const {
     const Auxillary & x = detGeo.aux[0];
     printf(" recoil  : z = %.1f mm, r = %.1f - %.1f mm%s\n", x.detPos, x.innerRadius, x.outerRadius, x.isCoincident ? ", coincidence required" : "");
   }
+  detGeo.elum.Print();
   for( size_t i = 0; i < reaction.recoil.size(); i++ ){
     const Recoil & r = reaction.recoil[i];
     std::string weight = std::to_string(r.weight);
     std::string decay  = r.isDecay ? ", decay -> A=" + std::to_string(r.decayA) + " Z=" + std::to_string(r.decayZ) : "";
+    if( r.isElastic ){
+      printf(" reaction: %-18s elastic for the elum (Rutherford), %lld events\n", r.name.c_str(), detGeo.elum.events);
+      continue;
+    }
     printf(" reaction: %-18s %-8s side %-10s weight %s, %zu level(s)%s\n", r.name.c_str(), r.enabled ? "enabled" : "off", r.side.c_str(),
            weight.c_str(), reaction.exList[i].ExList.size(), decay.c_str());
   }

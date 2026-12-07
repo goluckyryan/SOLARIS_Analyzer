@@ -15,7 +15,7 @@
   //------------------------------------------------------------------ magnet
   "field": {
     "B_T": -3.00,                            // field in tesla; the sign is the field direction
-    "bore_mm": 462.5                        // bore diameter
+    "bore_mm": 462.5                        // bore radius
   },
 
   //------------------------------------------------------------------ beam
@@ -97,9 +97,19 @@
       "enabled": true,
       "pos_mm": [500, 1300]                 // up to 2 planes, z in mm
     },
-    "elum": {                                // luminosity detector
-      "enabled": false,                      //TODO geometry per type not implemented yet: must stay false
-      "type": "stub"                         // "stub" or "S1"
+    "elum": {                                // luminosity detector: one, downstream. Enabled, SimTransfer adds the
+                                             // beam's elastic scattering on each target nucleus (Rutherford);
+                                             // SolSim's Elastic tab shows what it sees and where to put it
+      "enabled": false,
+      "type": "stub",                        // "disk" | "S1" | "stub"; unset keys take the real detector's value:
+      //   disk : "pos_mm" (required), "radius_mm" 11.28 (400 mm2), "blockerR_mm" 15, "blockerGap_mm" 10, "thickness_um" 500
+      //   S1   : "pos_mm" (required), "innerR_mm" 24, "outerR_mm" 48, "rings" 16, "sectors" 16,
+      //          "blockerInnerR_mm" 15, "blockerOuterR_mm" 60, "blockerGap_mm" 10, "thickness_um" 530
+      //   stub : "pos_mm" 10 (upstream end), "perpDist_mm" 100 (from the axis), "phi_deg" 0, "length_mm" 50,
+      //          "width_mm" 10, "thickness_um" 80
+      //   all  : "maxLoops" 3 (hits after more turns are not counted, as the arrays),
+      //          "events" (per elastic channel; default simulation.events)
+      "pos_mm": 10
     }
   },
 

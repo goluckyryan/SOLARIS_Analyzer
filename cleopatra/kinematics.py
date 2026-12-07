@@ -35,7 +35,8 @@ class Kinematics:
         self.B = abs(cfg.B_T)
         self.zb, self.zB = reaction.lightZ, reaction.heavyZ
         self.mA = mt.mass(cfg.beamA, cfg.beamZ) + cfg.beam_Ex_MeV
-        self.ma = mt.mass(cfg.targetA, cfg.targetZ)
+        tA, tZ = getattr(reaction, "targetA", 0) or cfg.targetA, getattr(reaction, "targetZ", 0) or cfg.targetZ
+        self.ma = mt.mass(tA, tZ)                  # an elum elastic channel has its own target nucleus
         self.mb = mt.mass(reaction.lightA, reaction.lightZ)
         self.mB0 = mt.mass(reaction.heavyA, reaction.heavyZ)
         self.name = reaction.name

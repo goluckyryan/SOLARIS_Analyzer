@@ -28,6 +28,11 @@ struct Recoil {
   std::string lightStoppingPowerFile = "";  ///stopping_power_for_light_recoil
   std::string heavyStoppingPowerFile = "";  ///stopping_power_for_heavy_recoil
 
+  /// elastic channel of the elum (added by Config when the elum is enabled, greatPlan.md S8): the
+  /// target nucleus is (targetA, targetZ), one nucleus of the target material, not the config target
+  bool isElastic = false;
+  unsigned short targetA = 0, targetZ = 0;   /// 0: the config's target
+
   bool isDecay = false;        ///isDacay
   unsigned short decayA = 0;     ///decayNucleus_A
   unsigned short decayZ = 0;     ///decayNucleus_Z

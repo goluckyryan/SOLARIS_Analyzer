@@ -152,7 +152,6 @@ void SimChecker(TString filename = "transfer.root",
   //^################################################ plot settings: simChecker.jsonc
   TString gate;
   std::vector<plotID> padPlotID;
-  float elumMax = 60;
   float thetaCMMax = -1;   /// < 0 = "auto": per reaction, from the thetaCM its hits reach
   std::vector<std::string> exCalOptions;   /// "pExCal_option": ExCal variants overlaid on pExCal ("E", "XY", "EXY"), "fit" = FWHM of each level
   bool kinematicLines = false;              /// "kinematicLines": the e-z curves of the levels on pEZ
@@ -185,7 +184,6 @@ void SimChecker(TString filename = "transfer.root",
       }
     }
     gate       = top.Str("gate", "hit == 1").c_str();
-    elumMax    = top.Num("elumMax_mm", 60);
     if( top.Has("thetaCMMax_deg") && root["thetaCMMax_deg"].is_string() ){
       if( top.Str("thetaCMMax_deg") != "auto" ) top.FailKey("thetaCMMax_deg", "must be a number or \"auto\"");
     }else{
@@ -235,7 +233,6 @@ void SimChecker(TString filename = "transfer.root",
   }
 
   printf("Gate : %s \n", gate.Data());
-  printf("elum Max : %.2f mm\n", elumMax);
   if( thetaCMMax > 0 ) printf("thetaCM Max : %.2f deg\n", thetaCMMax);
   else                 printf("thetaCM Max : auto\n");
 
@@ -253,7 +250,7 @@ void SimChecker(TString filename = "transfer.root",
       thMax = n > 0 ? std::min(180., 10. * std::ceil(TMath::MaxElement(n, tree->GetV1()) / 10. + 1e-9)) : 50.;   /// = SolSim
       printf("%s: thetaCM axis 0 - %.0f deg (auto)\n", reactionList[i].c_str(), thMax);
     }
-    plotter[i]->SetRanges(zRange[i][0], zRange[i][1], eMax[i], elumMax, thMax);
+    plotter[i]->SetRanges(zRange[i][0], zRange[i][1], eMax[i], thMax);
     plotter[i]->SetOptions(exCalOptions, kinematicLines, exRangeAuto, exRange[0], exRange[1]);
     plotter[i]->SetCanvas(colCount, rowCount, 500, padPlotID);
     plotter[i]->Plot();
@@ -274,16 +271,16 @@ plotID StringToPlotID(TString str, bool * ok){
   if( str == "pExCal" )          return plotID::pExCal;           /// 3
   if( str == "pArrayXY" )        return plotID::pArrayXY;         /// 4
   if( str == "pInfo" )           return plotID::pInfo;            /// 5
-  if( str == "pElum1XY" )        return plotID::pElum1XY;         /// 6
+  if( str == "pElumXY" )         return plotID::pElumXY;          /// 6
   if( str == "pRecoilXY1" )      return plotID::pRecoilXY1;       /// 7
   if( str == "pRecoilXY2" )      return plotID::pRecoilXY2;       /// 8
   if( str == "pTDiffZ" )         return plotID::pTDiffZ;          /// 9
   if( str == "pRecoilRThetaCM" ) return plotID::pRecoilRThetaCM;  /// 10
   if( str == "pRecoilRZ" )       return plotID::pRecoilRZ;        /// 11
-  if( str == "pEElum1R" )        return plotID::pEElum1R;         /// 12
+  if( str == "pElumE" )          return plotID::pElumE;           /// 12
   if( str == "pRecoilRTR" )      return plotID::pRecoilRTR;       /// 13
   if( str == "pThetaCM_Z" )      return plotID::pThetaCM_Z;       /// 14
-  if( str == "pElum1RThetaCM" )  return plotID::pElum1RThetaCM;   /// 15
+  if( str == "pElumThetaCM" )    return plotID::pElumThetaCM;     /// 15
   if( str == "pBeamXY" )         return plotID::pBeamXY;          /// 16
   if( str == "pExCalBudget" )    return plotID::pExCalBudget;     /// 17
   if( str == "pHitID" )          return plotID::pHitID;           /// 18

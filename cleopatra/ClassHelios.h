@@ -16,6 +16,7 @@
 #include "../cleopatra/AnalysisLib.h"
 #include "../cleopatra/ClassDetGeo.h"
 #include "../cleopatra/ClassReactionConfig.h"
+#include "../cleopatra/ClassHelix.h"
 
 //=======================================================
 //#######################################################
@@ -102,11 +103,11 @@ public:
   /// clockwise rotation for B-field along the z-axis, sign = 1.
   double XPos(double Zpos, double theta, double phi, double rho, int sign){
     if( TMath::IsNaN(Zpos) ) return TMath::QuietNaN();
-    return rho * ( TMath::Sin( TMath::Tan(theta) * Zpos / rho - sign * phi ) + sign * TMath::Sin(phi) ) + xOff;
+    return helix::X(Zpos, theta, phi, rho, sign, xOff);
   }
   double YPos(double Zpos, double theta, double phi, double rho, int sign){
     if( TMath::IsNaN(Zpos) ) return TMath::QuietNaN();
-    return rho * sign * (TMath::Cos( TMath::Tan(theta) * Zpos / rho - sign * phi ) - TMath::Cos(phi)) + yOff;
+    return helix::Y(Zpos, theta, phi, rho, sign, yOff);
   }
   double RPos(double Zpos, double theta, double phi, double rho, int sign){
     if( TMath::IsNaN(Zpos) ) return TMath::QuietNaN();
