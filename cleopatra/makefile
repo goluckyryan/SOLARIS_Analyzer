@@ -28,7 +28,7 @@ Cleopatra: Cleopatra.C InFileCreator.h ExtractXSec.h
 FindThetaCM: FindThetaCM.C FindThetaCM.h $(depend)
 	$(CC) $(CFLAG) FindThetaCM.C -o FindThetaCM `root-config --cflags --glibs`
 
-SimTransfer: SimTransfer.C ClassTransfer.h $(depend) ../cleopatra/ClassReactionConfig.h ../cleopatra/ClassDetGeo.h
+SimTransfer: SimTransfer.C ClassTransfer.h $(depend) ClassReactionConfig.h ClassDetGeo.h ClassConfig.h Jsonc.h json.hpp ClassTargetScattering.h
 	$(CC) $(CFLAG) SimTransfer.C -o SimTransfer `root-config --cflags --glibs`
 
 SimAlpha: SimAlpha.C ClassHelios.h 

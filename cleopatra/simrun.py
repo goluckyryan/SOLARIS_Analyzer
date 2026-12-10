@@ -137,10 +137,12 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", plot
     if events is not None:
         if events < 1:
             raise RunError("--events must be >= 1")
-        text = configedit.set_value(config.read_text(encoding="utf-8"), str(config), ["simulation", "events"], str(events))
-        tmp = workdir / f".{config.stem}.solaris-sim.jsonc"
-        tmp.write_text(text, encoding="utf-8")
-        run_config = tmp
+        text = config.read_text(encoding="utf-8")
+        if jsonc.loads(text, str(config))["simulation"]["events"] != events:
+            text = configedit.set_value(text, str(config), ["simulation", "events"], str(events))
+            tmp = workdir / f".{config.stem.lstrip('.')}.solaris-sim.jsonc"
+            tmp.write_text(text, encoding="utf-8")
+            run_config = tmp
 
     dwba_path = str(dwba_root) if dwba_root else ""
 

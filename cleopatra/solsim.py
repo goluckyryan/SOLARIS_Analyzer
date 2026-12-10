@@ -30,7 +30,6 @@ The GUI never does physics of its own: it calls configcheck / kinematics in-proc
 Solaris CLI (hence SimTransfer, InFileCreator, ptolemy, ExtractXSec) as a subprocess, so what it does
 is exactly what the terminal does. Needs PyQt6, matplotlib, numpy, uproot (requirements.txt).
 """
-import ast
 import copy
 import json
 import math
@@ -796,6 +795,8 @@ class OptimizeTab(QtWidgets.QWidget):
     thicknesses from the available ones, and the elum positions that block nothing of interest.
     "Write to config.jsonc" writes the setup. The physics is cleopatra/optimize.py."""
 
+    ELUM_THETA_CM_MAX = 40.0
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.cfg = None
@@ -918,12 +919,12 @@ class OptimizeTab(QtWidgets.QWidget):
         self.b_write.setEnabled(False)
         self.b_write.clicked.connect(self.write_config)
         self.b_kin = QtWidgets.QPushButton("Show in Kinematics tab")
-        self.b_kin.setToolTip("the selected setup into the Kinematics tab's working copy, not into config.jsonc "
-                              "(that tab's Write to config.jsonc writes it)")
+        self.b_kin.setToolTip("the selected setup into the Kinematics tab's working copy, not into config.jsonc; "
+                              "each covered level's r-z angle is its minimum θCM in the bottom plot "
+                              "(that tab's Write to config.jsonc writes the setup)")
         self.b_kin.setEnabled(False)
         self.b_kin.clicked.connect(self.to_kinematics)
-        gsel = QtWidgets.QGroupBox("Selected setup (refined)")
-        vs = QtWidgets.QVBoxLayout(gsel)
+        vs = QtWidgets.QVBoxLayout()
         vs.addWidget(self.tbl)
         ht = QtWidgets.QHBoxLayout()
         ht.addWidget(QtWidgets.QLabel("ΔE [µm]"))
@@ -943,6 +944,7 @@ class OptimizeTab(QtWidgets.QWidget):
         self.sp_elz = dspin(1, 200, 5, 0, " mm", 20.0, "z step of the elum scan")
         self.sp_eld = dspin(1, 500, 5, 1, " mm", ELUM_DEFAULTS["stub"]["perpDist"],
                             "stub: its distance from the axis (perpDist_mm), fixed; the scan varies z only")
+        self.sp_eld.valueChanged.connect(self._clear_elum)
         self.lbl_eld = QtWidgets.QLabel("distance")
         self.cmb_el.currentTextChanged.connect(self._el_type)
         self.b_el = QtWidgets.QPushButton("Find elum positions")
@@ -954,7 +956,7 @@ class OptimizeTab(QtWidgets.QWidget):
         self.bar_el.setTextVisible(True)
         self.bar_el.setVisible(False)
         self.tbl_el = QtWidgets.QTableWidget(0, 4)
-        self.tbl_el.setHorizontalHeaderLabels(["z [mm]", "θCM [deg]", "integrated σ [mb]", "E_a [MeV]"])
+        self.tbl_el.setHorizontalHeaderLabels(["z [mm]", "θCM bands [deg]", "integrated σ [mb]", "E_a [MeV]"])
         self.tbl_el.verticalHeader().setVisible(False)
         self.tbl_el.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.tbl_el.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -977,6 +979,37 @@ class OptimizeTab(QtWidgets.QWidget):
         he.addWidget(self.sp_elz)
         he.addWidget(self.b_el)
         ve.addLayout(he)
+        self.lbl_el_gate = QtWidgets.QLabel(f"Elastic acceptance: θCM < {self.ELUM_THETA_CM_MAX:g}°; maxLoops = 3")
+        self.lbl_el_gate.setWordWrap(True)
+        self.lbl_el_gate.setToolTip("Adjust maxLoops in the Elum controls. It starts from the configured value "
+                                    "for matching types, otherwise 3. Hits beyond it or the bore wall are excluded. "
+                                    "Transfer-particle protection is separate and is not limited to these turns.")
+        self.b_el_criteria = QtWidgets.QPushButton("Criteria")
+        self.b_el_criteria.setToolTip("Elum acceptance rules, transfer protection, and model limitations")
+        self.b_el_criteria.clicked.connect(self.show_elum_criteria)
+        self.sp_el_loops = QtWidgets.QSpinBox()
+        self.sp_el_loops.setRange(1, 1000)
+        self.sp_el_loops.setValue(3)
+        self.sp_el_loops.setToolTip("Maximum elastic turns; sub-one-turn hits are included. Change this, then find positions again.")
+        self.sp_el_loops.valueChanged.connect(self._el_loops_changed)
+        limits = QtWidgets.QHBoxLayout()
+        limits.addWidget(QtWidgets.QLabel("maxLoops"))
+        limits.addWidget(self.sp_el_loops)
+        limits.addStretch()
+        limits.addWidget(self.b_el_criteria)
+        ve.addLayout(limits)
+        self._elum_criteria = QtWidgets.QDialog(self)
+        self._elum_criteria.setWindowTitle("Elum criteria and considerations")
+        criteria_layout = QtWidgets.QVBoxLayout(self._elum_criteria)
+        criteria_layout.addWidget(self.lbl_el_gate)
+        criteria_text = QtWidgets.QTextBrowser()
+        criteria_text.setOpenExternalLinks(False)
+        criteria_text.setHtml(ELUM_CRITERIA)
+        criteria_layout.addWidget(criteria_text)
+        criteria_close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        criteria_close.rejected.connect(self._elum_criteria.reject)
+        criteria_layout.addWidget(criteria_close)
+        self._elum_criteria.resize(720, 640)
         ve.addWidget(self.bar_el)
         ve.addWidget(self.lbl_el)
         ve.addWidget(self.tbl_el, 1)
@@ -984,22 +1017,31 @@ class OptimizeTab(QtWidgets.QWidget):
 
         self.plot = PlotPanel(figsize=(10, 8))
         self.plot.canvas.mpl_connect("button_press_event", self._click)
-        left = QtWidgets.QVBoxLayout()
-        left.addWidget(gs)
-        left.addWidget(self.tree)
-        left.addLayout(hr)
-        left.addWidget(self.status)
-        left.addWidget(gsel)
-        left.addWidget(gel, 1)
-        lw = QtWidgets.QWidget()
-        lw.setLayout(left)
-        sc = QtWidgets.QScrollArea()
-        sc.setWidget(lw)
-        sc.setWidgetResizable(True)
-        sc.setMinimumWidth(600)
-        sc.setMaximumWidth(700)
+        array_page = QtWidgets.QWidget()
+        array_layout = QtWidgets.QVBoxLayout(array_page)
+        array_layout.addWidget(gs)
+        array_layout.addWidget(self.tree)
+        array_layout.addLayout(hr)
+        array_layout.addWidget(self.status)
+        array_layout.addLayout(vs)
+        array_layout.addStretch()
+        elum_page = QtWidgets.QWidget()
+        elum_layout = QtWidgets.QVBoxLayout(elum_page)
+        elum_hint = QtWidgets.QLabel("Select an optimized setup in Array + RDT first; ELUM uses that setup.")
+        elum_hint.setWordWrap(True)
+        elum_layout.addWidget(elum_hint)
+        elum_layout.addWidget(gel, 1)
+        self.search_tabs = QtWidgets.QTabWidget()
+        for title, page in (("Array + RDT", array_page), ("ELUM", elum_page)):
+            scroll = QtWidgets.QScrollArea()
+            scroll.setWidget(page)
+            scroll.setWidgetResizable(True)
+            self.search_tabs.addTab(scroll, title)
+        extra_search_width = round(30 * self.logicalDpiX() / 72)
+        self.search_tabs.setMinimumWidth(600 + extra_search_width)
+        self.search_tabs.setMaximumWidth(700 + extra_search_width)
         lay = QtWidgets.QHBoxLayout(self)
-        lay.addWidget(sc)
+        lay.addWidget(self.search_tabs)
         lay.addWidget(self.plot, 1)
 
     # ---- config
@@ -1021,6 +1063,8 @@ class OptimizeTab(QtWidgets.QWidget):
             self.cmb_el.setCurrentText(cfg.elum.type)
             self._el_type()
         self.sp_eld.setMaximum(cfg.bore_mm - 0.1)
+        self._reset_elum_loops()
+        self._clear_elum()
         self.tree.blockSignals(True)
         self.tree.clear()
         for i, R in enumerate(cfg.reactions):
@@ -1192,9 +1236,7 @@ class OptimizeTab(QtWidgets.QWidget):
         self.b_write.setEnabled(True)
         self.b_kin.setEnabled(self.kin is not None)
         self.b_el.setEnabled(True)
-        self.elum_rows = []
-        self.tbl_el.setRowCount(0)
-        self.lbl_el.setText("")
+        self._clear_elum()
         self._telescope()
         self._fill_table()
         self.redraw()
@@ -1362,7 +1404,10 @@ class OptimizeTab(QtWidgets.QWidget):
         _, s, ev = self.selected
         c = self.cfg
         m1, m2 = P.magnet(s)
-        ax.axvspan(m1, m2, color=NEUTRAL, alpha=0.12, lw=0, label=f"usable length {P.length:g} mm (centred)")
+        ax.add_patch(matplotlib.patches.Rectangle(
+            (m1, 0), m2 - m1, c.bore_mm, facecolor=NEUTRAL, alpha=0.12, lw=0,
+            label=f"usable length {P.length:g} mm; bore radius {c.bore_mm:g} mm"))
+        ax.plot([m1, m2], [c.bore_mm, c.bore_mm], color=NEUTRAL, lw=1, ls='--', label='bore wall')
         rids = sorted({i for (i, _) in ev["per"]})
         rmax = 0.0
         for t in P.tracks(s, ev):                        # first state, smallest covered thetaCM (as the bars below)
@@ -1382,10 +1427,29 @@ class OptimizeTab(QtWidgets.QWidget):
         ax.plot([s.zr, s.zr], [c.recoil_innerR, c.recoil_outerR], color="#222222", lw=4, solid_capstyle="butt",
                 label="recoil detector")
         ax.plot([0], [0], marker="|", ms=20, color="black", label="target")
-        sel = self.tbl_el.currentRow()
+        sel = self.tbl_el.currentRow() if self.tbl_el.selectionModel().hasSelection() else -1
         if 0 <= sel < len(getattr(self, "_el_show", [])):
             z = self._el_show[sel][0]
-            ax.axvline(z, color=SERIES[4], lw=2, ls="--", label="elum (selected row)")
+            g = self.elum_geo()
+            if g.type == "stub":
+                ax.plot([z, z + g.length], [g.perpDist, g.perpDist], color=SERIES[4], lw=4,
+                        label="elum stub (selected row)")
+                rmax = max(rmax, g.perpDist)
+            else:
+                inner, outer = (g.innerR, g.outerR) if g.type == "S1" else (0.0, g.radius)
+                ax.plot([z, z], [inner, outer], color=SERIES[4], lw=4, solid_capstyle="butt",
+                        label=f"elum {g.type} (selected row)")
+                rmax = max(rmax, outer)
+            for track in self._elum_tracks(s, z):
+                col = SERIES[2] if track['isotope'] == 'd' else SERIES[3]
+                if 'z' not in track:
+                    ax.plot([], [], color=col, ls=':', label=f"elastic {track['isotope']}: no hits below 40°")
+                    continue
+                ax.plot(track['z'], track['r'], color=col, ls=':' if track['bound'] == 'min' else '-.', lw=1.6,
+                        label=f"elastic {track['isotope']}, θCM {track['theta']:.2f}°, "
+                              f"{track['bound']} turns {track['turns']:.3f}")
+                ax.plot(track['z'][-1], track['r'][-1], 'o', color=col, ms=4)
+                rmax = max(rmax, float(np.max(track['r'])))
         ax.set_xlim(m1 - 50, m2 + 50)
         ax.set_ylim(0, max(c.recoil_outerR * 1.4, rmax * 1.1, 15))
         ax.set_xlabel("z [mm]")
@@ -1393,6 +1457,58 @@ class OptimizeTab(QtWidgets.QWidget):
         ax.set_title(f"layout: |B| {s.B:.2f} T, {s.E:.2f} MeV/u")
         ax.grid(color=GRID)
         ax.legend(fontsize=7, loc="upper right", framealpha=0.85)
+
+    def _elum_tracks(self, s, z):
+        g = self.elum_geo()
+        g.pos = z
+        c = self.problem.config_for(s)
+        key = (s.key(), tuple(sorted(vars(g).items())), c.bore_mm,
+               tuple((a, b, d, n) for a, b, d, n in c.material), c.beamA, c.beamZ, c.beam_Ex_MeV, c.B_T)
+        cached = getattr(self, '_elum_track_cache', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        tracks = []
+        sign = 1 if c.B_T > 0 else -1
+        detector = elum.Elum(g, c.bore_mm)
+        for R in configcheck.elastic_channels(c):
+            isotope = {(2, 1): 'd', (12, 6): '¹²C'}.get((R.targetA, R.targetZ))
+            if isotope is None:
+                continue
+            K = kinematics.Kinematics(c, R)
+            sc = elum.scan(K, g, c.bore_mm, sign)
+            accepted = np.flatnonzero((sc['frac'] > 0) & (sc['th'] < self.ELUM_THETA_CM_MAX))
+            if not accepted.size:
+                tracks.append({'isotope': isotope})
+                continue
+            theta = sc['th'][accepted]
+            light = K.light(0.0, theta)
+            rho = np.asarray(light['rho'], float)
+            lab = np.radians(180 - np.asarray(light['thetaLab'], float))
+            if g.type == 'stub':
+                phis = np.radians(np.arange(360))
+                hits, turns = detector.stub_hits(lab[:, None], phis[None, :], rho[:, None], sign)
+            else:
+                phis = np.array([0.0])
+                hits, turns = detector.round_hits(lab[:, None], rho[:, None])
+            # Stub scan turns are azimuthal means; find extrema over actual hits instead.
+            candidates = np.flatnonzero(hits & np.isfinite(turns))
+            if not candidates.size:
+                tracks.append({'isotope': isotope})
+                continue
+            values = turns.ravel()[candidates]
+            for bound, index in (('min', candidates[np.argmin(values)]),
+                                 ('max', candidates[np.argmax(values)])):
+                row, col = np.unravel_index(index, hits.shape)
+                hit = detector.cal_hit(float(lab[row]), float(phis[col]), float(rho[row]), sign)
+                if hit['code'] != elum.HIT:
+                    continue
+                z0 = float(np.asarray(light['z0'])[row])
+                zz = np.linspace(0, hit['z'], max(200, int(hit['turns'] * 200)))
+                rr = 2 * rho[row] * np.abs(np.sin(np.pi * zz / z0))
+                tracks.append(dict(isotope=isotope, bound=bound, turns=hit['turns'],
+                                   theta=float(theta[row]), phi=float(np.degrees(phis[col])), z=zz, r=rr))
+        self._elum_track_cache = (key, tracks)
+        return tracks
 
     def _draw_coverage(self, ax):
         P = self.problem
@@ -1433,13 +1549,56 @@ class OptimizeTab(QtWidgets.QWidget):
                 setattr(g, k, v)
         if g.type == "stub":
             g.perpDist = self.sp_eld.value()
+        g.maxLoops = self.sp_el_loops.value()
         g.enabled = True
         return g
 
+    def _clear_elum(self, *_):
+        self._elum_track_cache = None
+        self.elum_rows = []
+        self._el_show = []
+        self.tbl_el.setRowCount(0)
+        self.lbl_el.clear()
+        self.redraw()
+
+    def show_elum_criteria(self):
+        self._update_elum_gate()
+        self._elum_criteria.show()
+        self._elum_criteria.raise_()
+        self._elum_criteria.activateWindow()
+
+    def _update_elum_gate(self):
+        if self.cfg is None:
+            return
+        self.lbl_el_gate.setText(
+            f"Elastic acceptance: θCM < {self.ELUM_THETA_CM_MAX:g}°; maxLoops = {self.elum_geo().maxLoops} "
+            f"(turns ≤ limit); bore radius = {self.cfg.bore_mm:g} mm. "
+            "Hits reaching the bore wall before Elum are excluded.")
+
+    def _reset_elum_loops(self):
+        if self.cfg is None:
+            return
+        limit = self.cfg.elum.maxLoops if self.cfg.elum.type == self.cmb_el.currentText() else 3
+        with QtCore.QSignalBlocker(self.sp_el_loops):
+            self.sp_el_loops.setValue(limit)
+        self._update_elum_gate()
+
+    def _el_loops_changed(self, *_):
+        self._update_elum_gate()
+        self._clear_elum()
+
     def _el_type(self, *_):
+        self._reset_elum_loops()
         stub = self.cmb_el.currentText() == "stub"
         self.lbl_eld.setVisible(stub)
         self.sp_eld.setVisible(stub)
+        self.tbl_el.horizontalHeaderItem(0).setText("z start [mm]" if stub else "z [mm]")
+        self.tbl_el.setToolTip("Elastic acceptance for the selected optimized field and beam energy, not the saved setup. "
+                              "Separate θCM bands are separated by semicolons. "
+                              "For a stub, z is its upstream edge; hits span its full length. "
+                              "Select a row to show minimum- and maximum-turn elastic d and ¹²C paths below θCM 40°. "
+                              "Elastic paths ignore interception by the arrays and recoil detector.")
+        self._clear_elum()
 
     def find_elum(self):
         if self.selected is None:
@@ -1468,9 +1627,6 @@ class OptimizeTab(QtWidgets.QWidget):
     def _find_elum(self, P, s, ev, g, zs, step):
         rows = P.elum_scan(s, g, zs, ev, progress=lambda k, n: step(k, n, "positions checked"))
         self.elum_rows = rows
-        iv = optimize.intervals(rows)
-        self.lbl_el.setText(("allowed z: " + ", ".join(f"{a:g}–{b:g} mm" if b > a else f"{a:g} mm" for a, b in iv))
-                            if iv else '<span style="color:#ec4647">no position blocks nothing</span>')
         # the beam's elastic scattering on the target isotope, at the allowed positions
         c = P.config_for(s)
         chans = [R for R in configcheck.elastic_channels(c) if (R.targetA, R.targetZ) == (c.targetA, c.targetZ)]
@@ -1484,15 +1640,23 @@ class OptimizeTab(QtWidgets.QWidget):
                 step(k, len(ok), "elastic scattering at the allowed positions")
                 g2 = copy.copy(g)
                 g2.pos = row["z"]
-                sc = elum.scan(K, g2, c.bore_mm, sign, nphi=120 if g.type == "stub" else None)
+                sc = elum.scan(K, g2, c.bore_mm, sign)
+                sc["frac"] = np.where(sc["th"] < self.ELUM_THETA_CM_MAX, sc["frac"], 0.0)
                 rr = elum.seen(K, sc, c.beamZ, R.targetZ)
-                show.append((row["z"], rr))
+                if rr["sigma"] > 0:
+                    show.append((row["z"], rr))
+        accepted_z = {z for z, _ in show}
+        iv = optimize.intervals([dict(row, allowed=row["z"] in accepted_z) for row in rows])
+        gate = f"θCM < {self.ELUM_THETA_CM_MAX:g}°"
+        self.lbl_el.setText((f"allowed z ({gate}): " + ", ".join(
+            f"{a:g}–{b:g} mm" if b > a else f"{a:g} mm" for a, b in iv))
+            if iv else f"No non-blocking position has elastic acceptance with {gate}.")
         self._el_show = show
+        self.tbl_el.clearSelection()
         self.tbl_el.setRowCount(len(show))
         for k, (z, rr) in enumerate(show):
-            reach = rr["sigma"] > 0
-            vals = [f"{z:g}", f"{rr['th'][0]:.1f} – {rr['th'][1]:.1f}" if reach else "—", f"{rr['sigma']:.4g}",
-                    f"{rr['e'][0]:.2f} – {rr['e'][1]:.2f}" if reach else "—"]
+            bands = "; ".join(f"{lo:.2f} – {hi:.2f}" for lo, hi in rr["bands"])
+            vals = [f"{z:g}", bands, f"{rr['sigma']:.4g}", f"{rr['e'][0]:.2f} – {rr['e'][1]:.2f}"]
             for j, v in enumerate(vals):
                 it = QtWidgets.QTableWidgetItem(v)
                 it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1503,8 +1667,21 @@ class OptimizeTab(QtWidgets.QWidget):
         if self.ela is None or not (0 <= k < len(getattr(self, "_el_show", []))):
             return
         z = self._el_show[k][0]
-        self.ela.cmb_type.setCurrentText(self.cmb_el.currentText())
+        g = self.elum_geo()
+        self.ela.cmb_type.setCurrentText(g.type)
         self.ela.sp_pos.setValue(z)
+        self.ela.sp_loops.setValue(g.maxLoops)
+        self.ela.sp_thk.setValue(g.thickness)
+        if g.type == "stub":
+            self.ela.sp_perp.setValue(g.perpDist)
+            self.ela.sp_phi.setValue(g.phi)
+        else:
+            self.ela.sp_gap.setValue(g.blockerGap)
+        c = self.problem.config_for(self.selected[1])
+        for i, R in enumerate(self.ela.channels):
+            if (R.targetA, R.targetZ) == (c.targetA, c.targetZ):
+                self.ela.cmb.setCurrentIndex(i)
+                break
 
     # ---- write
     def changes(self):
@@ -1529,6 +1706,16 @@ class OptimizeTab(QtWidgets.QWidget):
             return
         if not self.kin.apply_design([(tuple(k), v) for k, v in self.changes()]):
             return
+        for (i, ex), coverage in self.selected[2]["per"].items():
+            covered = coverage["th"][coverage["covered"]]
+            if not covered.size or self.kin.dcfg is None or not 0 <= i < len(self.kin.dcfg.reactions):
+                continue
+            if i not in self.kin.levels:
+                self.kin.levels[i] = [[row[0], "", "config", TH_RZ, row[3]]
+                                      for row in self.kin.dcfg.reactions[i].levels]
+            for level in self.kin.levels[i]:
+                if abs(level[0] - ex) < 0.0001:
+                    level[3] = float(covered.min())
         if self.show_tab:
             self.show_tab(self.kin)
 
@@ -1565,6 +1752,8 @@ class KinematicsTab(QtWidgets.QWidget):
     on/off), recoil position, reactions
     and their levels — drawn as e-z, thetaCM-z and r-z without Monte Carlo; "Write to config.jsonc" puts
     the changes into the Setup editor (only what changed; comments kept; one Ctrl+Z there undoes it)."""
+
+    settings_changed = QtCore.pyqtSignal()
 
     SIDES = ["both", "upstream", "downstream"]
 
@@ -2004,6 +2193,21 @@ class KinematicsTab(QtWidgets.QWidget):
 
     def _update_status(self):
         ch = self.changes()
+        if self.setup is not None and self.setup.cfg is None:
+            self._note('<span style="color:#ec4647">The config has errors (Setup tab); the design keeps the last valid one.</span>')
+        elif ch and self.synced is not None:
+            setup_changed = self.setup.raw != self.synced
+            design_changed = self.changes_without(self.synced)
+            if setup_changed and design_changed:
+                message = "Both the Setup configuration and Kinematics settings have changed since they last matched."
+            elif setup_changed:
+                message = "The Setup configuration has changed since they last matched; Kinematics settings are unchanged."
+            else:
+                message = "Kinematics settings have changed since they last matched; the Setup configuration is unchanged."
+            self._note(message + " They do not match. Reset to config to use the Setup settings, "
+                       "or Write to config.jsonc to apply the Kinematics settings.")
+        else:
+            self._note("")
         if self.design_err:
             self.lbl_design.setText(f'<b style="color:#ec4647">✖ design not valid</b> (plots show the last valid one):<br>'
                                     f'{_html(self.design_err)}')
@@ -2018,6 +2222,21 @@ class KinematicsTab(QtWidgets.QWidget):
             self.lbl_design.setText('<span style="color:#008a17">✔ design = config.jsonc</span>')
         self.btn_write.setEnabled(bool(ch) and not self.design_err)
         self.btn_write.setText("Write to config.jsonc" + (" *" if ch else ""))
+        self.settings_changed.emit()
+
+    def simulation_text(self, text, source):
+        """Apply the working design and physical levels without changing any widget or file."""
+        if self.design is None or self.design_err:
+            raise ValueError(self.design_err or "Kinematics has no configuration")
+        design = copy.deepcopy(self.design)
+        # Run controls belong to Simulation/Setup, not the Kinematics working copy.
+        raw = jsonc.loads(text, source)
+        if "simulation" in raw:
+            design["simulation"] = raw["simulation"]
+        levels = {i: self.consolidated(rows) for i, rows in self.levels.items()}
+        for i, reaction in enumerate(design.get("reactions", [])):
+            levels.setdefault(i, [(row[0], "", row[3]) for row in reaction.get("levels", [])])
+        return configedit.write_design(text, source, design, levels=levels)[0]
 
     def reset_design(self):
         raw = self.setup.raw if self.setup else None
@@ -2034,8 +2253,11 @@ class KinematicsTab(QtWidgets.QWidget):
     def _write(self):
         if self.setup is None or self.design is None or self.design_err:
             return
+        # Validation notifies every tab synchronously; retain this pending design while checking Setup.
+        design, levels = copy.deepcopy(self.design), copy.deepcopy(self.levels)
         if not self.setup.require_valid():
             return
+        self.design, self.levels = design, levels
         ed = self.setup.editor
         text = ed.toPlainText()
         n_cfg = self._n_config_reactions()
@@ -2051,7 +2273,8 @@ class KinematicsTab(QtWidgets.QWidget):
             return
         for L in [x for v in self.levels.values() for x in v]:
             L[2] = "config"
-        self.synced = copy.deepcopy(self.design)    # the config is now the design: follow it from here
+        self.design = jsonc.loads(new, str(self.setup.path))
+        self.synced = copy.deepcopy(self.design)    # include the written levels in the new baseline
         ed.set_text_undoable(new)
         saved = self.setup.save()             # to disk too: what the design shows is what the file holds
         self.setup.validate()                 # -> set_config: the design follows the new config
@@ -2201,8 +2424,6 @@ class KinematicsTab(QtWidgets.QWidget):
         self.cfg = cfg
         raw = self.setup.raw if self.setup else None
         if self.design is not None and self.changes_without(self.synced):     # changes made here, not written
-            self._note("config.jsonc changed in the Setup tab; your design (with changes not written) is kept. "
-                              "Reset to config to follow it.")
             self._update_status()
             return
         # follow the config: design = config; level lists you did not change follow it too (their r-z thetaCM kept)
@@ -2236,7 +2457,16 @@ class KinematicsTab(QtWidgets.QWidget):
             return True
         if len(self.design.get("reactions", [])) > len(raw.get("reactions", [])):
             return True
-        return any(any(L[2] != "config" for L in v) for v in self.levels.values())
+        reactions = raw.get("reactions", [])
+        for i, rows in self.levels.items():
+            if i >= len(reactions):
+                return True
+            current = sorted((round(e, 4), round(w, 6)) for e, _, w in self.consolidated(rows))
+            baseline = sorted((round(row[0], 4), round(row[3], 6))
+                              for row in reactions[i].get("levels", []))
+            if current != baseline:
+                return True
+        return False
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -2766,11 +2996,18 @@ class MatchDialog(QtWidgets.QDialog):
 class SimulateTab(QtWidgets.QWidget):
     finished_ok = QtCore.pyqtSignal(object)    # output path
 
-    def __init__(self, setup, dwba_tab, parent=None):
+    def __init__(self, setup, dwba_tab, parent=None, *, kinematics=None):
         super().__init__(parent)
         self.setup = setup
         self.dwba_tab = dwba_tab
+        self.kinematics = kinematics
         self.lbl_cfg = QtWidgets.QLabel()
+        self.lbl_kinematics = QtWidgets.QLabel()
+        self.lbl_kinematics.setWordWrap(True)
+        self.lbl_kinematics.hide()
+        if kinematics is not None:
+            kinematics.settings_changed.connect(self._update_kinematics_status)
+            setup.editor.document().modificationChanged.connect(self._update_kinematics_status)
         self.sp_ev = QtWidgets.QSpinBox(minimum=1, maximum=2000000000, value=100000, singleStep=10000)
         self.sp_ev.setGroupSeparatorShown(True)
         self.sp_seed = QtWidgets.QSpinBox(minimum=0, maximum=2147483647, value=0)
@@ -2819,6 +3056,7 @@ class SimulateTab(QtWidgets.QWidget):
 
         form = QtWidgets.QFormLayout()
         form.addRow("config", self.lbl_cfg)
+        form.addRow("", self.lbl_kinematics)
         form.addRow("events", self.sp_ev)
         form.addRow("seed", self.sp_seed)
         form.addRow("output", self.ed_out)
@@ -2852,6 +3090,7 @@ class SimulateTab(QtWidgets.QWidget):
 
     def set_config(self, cfg, raw):
         self.lbl_cfg.setText(str(self.setup.path))
+        self._update_kinematics_status()
         if raw and isinstance(raw.get("simulation"), dict):
             s = raw["simulation"]
             for key, sp in (("events", self.sp_ev), ("seed", self.sp_seed)):
@@ -2862,7 +3101,56 @@ class SimulateTab(QtWidgets.QWidget):
 
     def set_path(self, cfg_path):
         self.lbl_cfg.setText(str(cfg_path))
+        self._update_kinematics_status()
         self.checker.load(Path(cfg_path).parent / "simChecker.jsonc")
+
+    def _kinematics_differ(self):
+        kin = self.kinematics
+        if kin is None or kin.design is None:
+            return False
+        try:
+            raw = jsonc.loads(self.setup.path.read_text(encoding="utf-8"), str(self.setup.path))
+        except (OSError, jsonc.Error):
+            return True
+        if not isinstance(raw, dict):
+            return True
+        # Events/seed and plot-only controls are not Kinematics changes.
+        design = {key: value for key, value in kin.design.items() if key != "simulation"}
+        saved = {key: value for key, value in raw.items() if key != "simulation"}
+        if saved != design:
+            return True
+        comparison = copy.deepcopy(raw)
+        if "simulation" in kin.design:
+            comparison["simulation"] = kin.design["simulation"]
+        return kin.changes_without(comparison)
+
+    def _update_kinematics_status(self, *_):
+        differs = self._kinematics_differ()
+        self.lbl_kinematics.setText(
+            '<span style="color:#b5520f">Kinematics settings differ from the saved configuration. '
+            'Run simulation will ask which settings to use.</span>' if differs else "")
+        self.lbl_kinematics.setVisible(differs)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._update_kinematics_status()
+
+    def _choose_kinematics(self):
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Simulation configuration")
+        box.setText(f"Kinematics settings differ from the saved {self.setup.path.name}.")
+        box.setInformativeText(
+            "Run saved file ignores Kinematics and unsaved Setup changes. "
+            "Kinematics choices apply the working design to the current Setup editor "
+            "(including its other unsaved settings). Run Kinematics leaves the editor and file unchanged; "
+            "Update config and run saves the combined settings first.")
+        disk = box.addButton("Run saved file", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+        memory = box.addButton("Run Kinematics", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+        save = box.addButton("Update config and run", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return {disk: "disk", memory: "kinematics", save: "kinematics-save"}.get(box.clickedButton())
 
     def use_dwba(self, path):
         try:
@@ -2939,27 +3227,49 @@ class SimulateTab(QtWidgets.QWidget):
 
     def _prepare_config(self):
         self._release_config()
-        choice = self._choose_config() if unsaved(self.setup.editor, self.setup.path) else "save"
+        self._update_kinematics_status()
+        if self._kinematics_differ():
+            choice = self._choose_kinematics()
+        else:
+            choice = self._choose_config() if unsaved(self.setup.editor, self.setup.path) else "save"
         if choice is None:
             return False
-        self.setup.validate()
+        overrides = {key: sp.value() for key, sp in (("events", self.sp_ev), ("seed", self.sp_seed))
+                     if sp.property("fromConfig") is not None and sp.value() != sp.property("fromConfig")}
         source = self.setup.path
+        from_kinematics = choice in ("kinematics", "kinematics-save")
         try:
             text = source.read_text(encoding="utf-8") if choice == "disk" else self.setup.editor.toPlainText()
+            # Capture the selected design before validation notifies the connected tabs.
+            if from_kinematics:
+                text = self.kinematics.simulation_text(text, str(source))
+            self.setup.validate()
             cfg = configcheck.load_text(text, str(source))
-        except (OSError, jsonc.Error) as e:
+        except (OSError, ValueError, KeyError, IndexError) as e:
             QtWidgets.QMessageBox.warning(self, "Simulate", f"Cannot run the selected configuration:\n{e}")
             return False
-        if choice == "save" and unsaved(self.setup.editor, source) and not self.setup.save():
+        if choice == "kinematics-save":
+            self.setup.editor.set_text_undoable(text)
+            if not self.setup.save():
+                return False
+            self.setup.validate()
+            self.kinematics.reset_design()
+            choice = "save"
+        elif choice == "kinematics":
+            choice = "memory"
+        elif choice == "save" and unsaved(self.setup.editor, source) and not self.setup.save():
             return False
         self._run_cfg, self._run_text = cfg, text
         self._run_source, self._run_choice = source, choice
+        simulation = jsonc.loads(text, str(source)).get("simulation", {})
+        self._run_options = {key: overrides.get(key, simulation.get(key, default))
+                             for key, default in (("events", 100000), ("seed", 0))}
         return True
 
     def _release_config(self):
         if self._run_path is not None:
             # The CLI's events override belongs to this unique snapshot too (including after Stop).
-            override = self._run_path.with_name(f".{self._run_path.stem}.solaris-sim.jsonc")
+            override = self._run_path.with_name(f".{self._run_path.stem.lstrip('.')}.solaris-sim.jsonc")
             for path in (override, self._run_path):
                 try:
                     path.unlink(missing_ok=True)
@@ -3132,21 +3442,25 @@ class SimulateTab(QtWidgets.QWidget):
 
     def _sim(self):
         try:
-            # Keep relative stopping-table paths rooted in the original config folder.
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".solsim-run-",
-                                             suffix=".jsonc", dir=self._run_source.parent, delete=False) as f:
-                self._run_path = Path(f.name)
-                f.write(self._run_text)
+            cfgp = self._run_source
+            if cfgp.read_text(encoding="utf-8") != self._run_text:
+                # Only run-only edits or disk changes during DWBA need a snapshot.
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".solsim-run-",
+                                                 suffix=".jsonc", dir=cfgp.parent, delete=False) as f:
+                    self._run_path = Path(f.name)
+                    f.write(self._run_text)
+                cfgp = self._run_path
         except OSError as e:
             self._busy(None)
             self._release_config()
             QtWidgets.QMessageBox.warning(self, "Simulate", f"Cannot prepare the run configuration:\n{e}")
             return
-        cfgp = self._run_path
-        self.proc.append(f"Configuration: {self._run_source} ({self._run_choice}; validated snapshot)\n")
+        kind = "run-only snapshot" if self._run_path is not None else "saved file"
+        self.proc.append(f"Configuration: {self._run_source} ({self._run_choice}; {kind})\n")
         out = Path(self.ed_out.text().strip() or "transfer.root")
         self.out_path = out if out.is_absolute() else cfgp.parent / out
-        args = ["sim", cfgp, "--no-plot", "--out", self.out_path, "--events", self.sp_ev.value(), "--seed", self.sp_seed.value()]
+        args = ["sim", cfgp, "--no-plot", "--out", self.out_path,
+                "--events", self._run_options["events"], "--seed", self._run_options["seed"]]
         if self._use:
             args += ["--dwba", self.ed_dwba.text().strip() or "DWBA.root"]
         self._busy("sim")
@@ -4117,147 +4431,9 @@ class DwbaTab(QtWidgets.QWidget):
 
 
 # ================================================================= Sim Result tab
-class GateError(ValueError):
-    pass
-
-
-class ResultReadError(RuntimeError):
-    pass
-
-
-def gate_branches(expr):
-    """Names a TTree-style cut uses."""
-    return set(re.findall(r"[A-Za-z_]\w*", expr)) - {"abs", "sqrt", "TMath", "Abs", "Sqrt", "and", "or", "not"}
-
-
-def eval_gate(expr, arrays):
-    """Evaluate a TTree-style cut ("hit == 1 && loop <= 1 && thetaCM > 10") on numpy arrays.
-    Only comparisons, && || !, + - * /, numbers, branch names, abs() and sqrt(); nothing is exec'd."""
-    if not expr.strip():
-        n = len(next(iter(arrays.values())))
-        return np.ones(n, dtype=bool)
-    py = re.sub(r"!(?!=)", " not ", expr.replace("&&", " and ").replace("||", " or "))
-    py = py.replace("TMath::Abs", "abs").replace("TMath::Sqrt", "sqrt").strip()
-    try:
-        tree = ast.parse(py, mode="eval")
-    except SyntaxError as e:
-        raise GateError(f"cannot read the gate: {e.msg}") from None
-    cmp = {ast.Eq: np.equal, ast.NotEq: np.not_equal, ast.Lt: np.less, ast.LtE: np.less_equal,
-           ast.Gt: np.greater, ast.GtE: np.greater_equal}
-    binop = {ast.Add: np.add, ast.Sub: np.subtract, ast.Mult: np.multiply, ast.Div: np.divide}
-
-    def ev(n):
-        if isinstance(n, ast.Expression):
-            return ev(n.body)
-        if isinstance(n, ast.BoolOp):
-            f = np.logical_and if isinstance(n.op, ast.And) else np.logical_or
-            out = ev(n.values[0])
-            for v in n.values[1:]:
-                out = f(out, ev(v))
-            return out
-        if isinstance(n, ast.UnaryOp):
-            if isinstance(n.op, ast.Not):
-                return np.logical_not(ev(n.operand))
-            if isinstance(n.op, ast.USub):
-                return -ev(n.operand)
-        if isinstance(n, ast.Compare):
-            left, out = ev(n.left), None
-            for op, right in zip(n.ops, n.comparators):
-                r = ev(right)
-                if type(op) not in cmp:
-                    raise GateError("unsupported comparison")
-                c = cmp[type(op)](left, r)
-                out = c if out is None else np.logical_and(out, c)
-                left = r
-            return out
-        if isinstance(n, ast.BinOp) and type(n.op) in binop:
-            return binop[type(n.op)](ev(n.left), ev(n.right))
-        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
-            return n.value
-        if isinstance(n, ast.Name):
-            if n.id not in arrays:
-                raise GateError(f'no branch "{n.id}" in the tree')
-            return arrays[n.id]
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("abs", "sqrt") and len(n.args) == 1:
-            return (np.abs if n.func.id == "abs" else np.sqrt)(ev(n.args[0]))
-        raise GateError("the gate may use only branches, numbers, comparisons, && || !, + - * /, abs(), sqrt()")
-
-    out = np.asarray(ev(tree))
-    if out.shape == ():
-        out = np.full(len(next(iter(arrays.values()))), bool(out))
-    return out.astype(bool)
-
-
-PAD_BRANCHES = {   # branches each pad reads (besides rID, ExID and the gate)
-    "pEZ": ["e", "z"], "pRecoilXY": ["xRecoil", "yRecoil"], "pRecoilXY1": ["xRecoil1", "yRecoil1"],
-    "pRecoilXY2": ["xRecoil2", "yRecoil2"], "pThetaCM": ["thetaCM"], "pExCal": ["ExCal"],
-    "pArrayXY": ["xArray", "yArray"], "pTDiffZ": ["t", "tB", "z"],
-    "pRecoilRThetaCM": ["rhoRecoil", "thetaCM"], "pRecoilRZ": ["rhoRecoil", "z"],
-    "pRecoilRTR": ["rhoRecoil", "TB"], "pThetaCM_Z": ["thetaCM", "z"],
-    "pBeamXY": ["beamX", "beamY"], "pExCalBudget": ["Ex", "ExCal", "ExCal_E", "ExCal_XY", "ExCal_EXY"],
-    "pHitID": ["hit"], "pInfo": [], "pEmpty": [],
-}
-# "pExCal_option": the ExCal variants pExCal overlays (colours as pExCalBudget), and what a config needs for each
-EXCAL_VARIANTS = {"E": ("true beam E", "beam E_sigma_MeVu > 0 or target scattering"),
-                  "XY": ("true vertex", "a beam offset or spot"),
-                  "EXY": ("true E + vertex", "both")}
-HIT_NO_ENERGY = -404                       # SimTransfer: neither particle has kinetic energy (not in hitMeaning)
-
-def fit_gauss(centers, counts, lo, hi):
-    """Fit A exp(-(x - mu)^2 / 2 sigma^2) to the histogram bins in [lo, hi], as ROOT's default chi2 fit does
-    (empty bins skipped, weights 1/count). Damped Gauss-Newton in numpy (no scipy). Returns (A, mu, sigma) or None."""
-    m = (centers >= lo) & (centers <= hi) & (counts > 0)
-    x, y = centers[m], counts[m].astype(float)
-    if y.sum() < 10 or len(x) < 3:
-        return None
-    w = 1.0 / y
-    mu = float((x * y).sum() / y.sum())
-    sg = float(np.sqrt(max((y * (x - mu) ** 2).sum() / y.sum(), 1e-8)))
-    p = np.array([y.max(), mu, sg])
-    lam = 1e-3
-
-    def chi2(q):
-        return float((w * (y - q[0] * np.exp(-0.5 * ((x - q[1]) / q[2]) ** 2)) ** 2).sum())
-
-    c = chi2(p)
-    for _ in range(100):
-        g = np.exp(-0.5 * ((x - p[1]) / p[2]) ** 2)
-        J = np.stack([g, p[0] * g * (x - p[1]) / p[2] ** 2, p[0] * g * (x - p[1]) ** 2 / p[2] ** 3], axis=1)
-        r = y - p[0] * g
-        H = J.T @ (J * w[:, None])
-        try:
-            step = np.linalg.solve(H + lam * np.diag(np.diag(H)), J.T @ (w * r))
-        except np.linalg.LinAlgError:
-            return None
-        q = p + step
-        if q[2] > 0 and (cq := chi2(q)) <= c:
-            done = c - cq < 1e-9 * max(c, 1.0)
-            p, c, lam = q, cq, lam / 10
-            if done:
-                break
-        else:
-            lam *= 10
-            if lam > 1e8:
-                break
-    return (float(p[0]), float(p[1]), abs(float(p[2])))
-
-
-def fit_levels(values, levels, lo, hi, bins=400):
-    """pExCal "fit": one Gaussian per level, window +- min(0.5 MeV, half the gap to the nearest level).
-    Returns [(mu, sigma, A) or None per level], with the histogram binning of pExCal."""
-    counts, edges = np.histogram(values, bins=bins, range=(lo, hi))
-    centers = 0.5 * (edges[1:] + edges[:-1])
-    out = []
-    for k, ex in enumerate(levels):
-        half = min([0.5] + [abs(e - ex) / 2 for j, e in enumerate(levels) if j != k and e != ex])
-        f = fit_gauss(centers, counts, ex - half, ex + half)
-        out.append((f[1], f[2], f[0]) if f and f[2] < half else None)
-    return out
-
-
-def fwhm_text(fits):
-    """", FWHM 95, 102, - keV" (keV, one per level; - = no fit)"""
-    return ", FWHM " + ", ".join("-" if f is None else f"{2.3548 * f[1] * 1000:.0f}" for f in fits) + " keV"
+import resultdata
+from resultdata import (GateError, ResultReadError, gate_branches, eval_gate, PAD_BRANCHES,
+                        EXCAL_VARIANTS, HIT_NO_ENERGY, fit_gauss, fit_levels, fwhm_text)
 
 
 class SimResultTab(QtWidgets.QWidget):
@@ -4275,6 +4451,17 @@ class SimResultTab(QtWidgets.QWidget):
         self.branches = set()
         self.data = None
         self.dirty = False
+        self._worker = None
+        self._generation = 0
+        self._cache = resultdata.ResultCache()
+        self._aggregate = None
+        self.chunk_threshold = 100_000
+        self.chunk_step_size = "4 MB"
+        self._pending_reduction = None
+        self._reduce_timer = QtCore.QTimer(self)
+        self._reduce_timer.setSingleShot(True)
+        self._reduce_timer.timeout.connect(self._start_reduction)
+        self._large = False
         bar = QtWidgets.QHBoxLayout()
         b_open = QtWidgets.QPushButton("Open…")
         b_open.clicked.connect(self.open)
@@ -4309,6 +4496,7 @@ class SimResultTab(QtWidgets.QWidget):
             self.lbl_gate.setText('  <span style="color:#ec4647">simChecker.jsonc has errors (Simulate tab); '
                                   'showing the last valid settings</span>')
             return
+        self._invalidate_work()
         self.chk = c
         self.lbl_gate.setText(f"  gate: <code>{_html(c.gate)}</code>   (simChecker.jsonc, Simulate tab)")
         self.dirty = True
@@ -4325,7 +4513,18 @@ class SimResultTab(QtWidgets.QWidget):
         if f:
             self.load(f)
 
+    def _invalidate_work(self):
+        self._reduce_timer.stop()
+        self._pending_reduction = None
+        self._generation += 1
+        if self._worker is not None:
+            self._worker.cancel()
+            self._worker = None
+        self._aggregate = None
+
     def _clear_result(self):
+        self._invalidate_work()
+        self._cache.clear()
         if self._file is not None:
             self._file.close()
             self._file = None
@@ -4359,10 +4558,15 @@ class SimResultTab(QtWidgets.QWidget):
         self._clear_result()
         self.path = path = Path(path).resolve()
         try:
-            self._file = f = uproot.open(path)
+            self._file_identity = resultdata.file_identity(path)
+            self._file = f = uproot.open(path, array_cache=None)
             self.tree = f["tree"]
             self.branches = set(self.tree.keys())
-            self.data = self.tree.arrays(["hit", "rID", "ExID"], library="np")
+            missing = {"hit", "rID", "ExID"} - self.branches
+            if missing:
+                raise ResultReadError("Missing required branches: " + ", ".join(sorted(missing)))
+            self._large = self.tree.num_entries > self.chunk_threshold
+            self.data = {} if self._large else self.tree.arrays(["hit", "rID", "ExID"], library="np")
 
             def lines(name):
                 return [str(x).rstrip("\n") for x in f[name].member("fLines")] if name in f else []
@@ -4391,7 +4595,7 @@ class SimResultTab(QtWidgets.QWidget):
         except Exception as e:
             self._result_error(e)
             return
-        self.lbl.setText(f"{self.path}   ({len(self.data['hit']):,} events)"
+        self.lbl.setText(f"{self.path}   ({self.tree.num_entries:,} events)"
                          + ("" if self.cfg else "   — its config could not be read: no detector geometry"))
         self.cmb.blockSignals(True)
         self.cmb.clear()
@@ -4408,6 +4612,8 @@ class SimResultTab(QtWidgets.QWidget):
         """Branch as a numpy array (read on first use), or None if the tree has no such branch."""
         if name not in self.branches:
             return None
+        if self._large:
+            raise ResultReadError("Large results must use chunked reduction")
         if name not in self.data:
             try:
                 self.data.update(self.tree.arrays([name], library="np"))
@@ -4417,44 +4623,106 @@ class SimResultTab(QtWidgets.QWidget):
 
     # ---- drawing
     def redraw(self):
+        self._invalidate_work()
         if self.data is None or self.chk is None or self.cmb.currentIndex() < 0:
             return
         self.dirty = False
-        c, r = self.chk, self.cmb.currentData()
-        fig = self.plot.fig
-        fig.clear()
+        self.plot.fig.clear()
+        r = self.cmb.currentData()
+        c = copy.deepcopy(self.chk)
+        metadata = dict(config=copy.deepcopy(self.cfg), levels=copy.deepcopy(self.levels),
+                        reactions=dict(self.reactions))
         try:
-            for b in gate_branches(c.gate):
-                self.get(b)
-            g = eval_gate(c.gate, self.data)
-        except GateError as e:
-            self.info.setPlainText(f"gate in simChecker.jsonc: {e}")
+            key = resultdata.result_key(self.path, r, c, **metadata)
+            if key[:-1] != self._file_identity:
+                self.load(self.path)
+                if self.data is not None and not self.isVisible():
+                    self.redraw()
+                return
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._render_result(cached)
+                return
+            if not self._large:
+                self.data = resultdata.read_union(self.tree, c)
+                inR = self.data["rID"] == r
+                self.inR = inR
+                self.sel = np.zeros(len(inR), dtype=bool)
+                self.sel[inR] = eval_gate(c.gate, {k: v[inR] for k, v in self.data.items()})
+                result = resultdata.aggregate_arrays(self.data, r, c, **metadata,
+                                                     context_builder=lambda _: self._context(r))
+                self._cache.put(key, result)
+                self._render_result(result)
+                return
+        except Exception as e:
+            self._reduction_error(e)
+            return
+        self._pending_reduction = (key, self._generation, self.path, r, c, metadata)
+        self.info.setPlainText("Reading result in bounded chunks…")
+        self.plot.canvas.draw_idle()
+        self._start_reduction()
+
+    def _start_reduction(self):
+        if self._pending_reduction is None:
+            return
+        if any(w.owner is self for w in Worker.active):
+            self._reduce_timer.start(10)
+            return
+        key, generation, path, r, c, metadata = self._pending_reduction
+        self._pending_reduction = None
+        if getattr(self.window(), "_closing", False):
+            return
+        step_size = self.chunk_step_size
+        worker = Worker(lambda: resultdata.aggregate_file(
+            path, r, c, **metadata, step_size=step_size, cancelled=lambda: worker.cancelled), self)
+        self._worker = worker
+        worker.request_key = key
+        worker.generation = generation
+        worker.finished_with.connect(self._reduced)
+        worker.start()
+
+    @QtCore.pyqtSlot(object, object)
+    def _reduced(self, result, error):
+        worker = self.sender()
+        if worker is not self._worker or worker.generation != self._generation:
+            return
+        try:
+            key = resultdata.result_key(self.path, self.cmb.currentData(), self.chk,
+                                        config=self.cfg, levels=self.levels, reactions=self.reactions)
+            if key != worker.request_key:
+                return
+        except OSError:
+            return
+        if error is not None:
+            self._reduction_error(error)
+            return
+        self._cache.put(key, result)
+        self._render_result(result)
+
+    def _reduction_error(self, error):
+        if isinstance(error, GateError):
+            self.info.setPlainText(f"gate in simChecker.jsonc: {error}")
             self.plot.remember_view()
             self.plot.canvas.draw_idle()
-            return
-        except Exception as e:
-            self._result_error(e)
-            return
-        try:
-            inR = self.data["rID"] == r
-            self.inR = inR                     # every event of the reaction (pHitID is not gated)
-            self.sel = g & inR
-            ctx = self._context(r)
-        except Exception as e:
-            self._result_error(e)
-            return
+        elif not isinstance(error, resultdata.Cancelled):
+            self._result_error(error)
+
+    def _render_result(self, result):
+        self._aggregate = result
+        ctx, c, fig = result.context, self.chk, self.plot.fig
+        fig.clear()
         rows, cols = len(c.canvas), len(c.canvas[0])
         self.pad_errors = []
         for i in range(rows):
             for j in range(cols):
                 ax = fig.add_subplot(rows, cols, i * cols + j + 1)
                 name = c.canvas[i][j]
+                self._drawing_pad = name
                 try:
+                    if name in result.errors:
+                        raise ValueError(result.errors[name])
                     self._pad(ax, name, ctx)
-                except ResultReadError as e:
-                    self._result_error(e)
-                    return
-                except Exception as e:          # one bad pad must not hide the others
+                except Exception as e:
                     self.pad_errors.append(f"{name}: {e!r}")
                     ax.clear()
                     ax.set_axis_off()
@@ -4462,10 +4730,8 @@ class SimResultTab(QtWidgets.QWidget):
                             wrap=True, transform=ax.transAxes)
         self.plot.remember_view()
         self.plot.canvas.draw_idle()
-
-        n_r, n_g = int(inR.sum()), int(self.sel.sum())
-        hits = self.data["hit"][inR]
-        codes, counts = np.unique(hits, return_counts=True)
+        n_r, n_g = result.reaction_count, result.selected_count
+        codes, counts = result.hit_codes, result.hit_counts
         order = np.argsort(-counts)
         self.info.setPlainText(
             f"{ctx['name']}: {n_r:,} events, gated {n_g:,} ({100 * n_g / max(n_r, 1):.2f} %)    "
@@ -4475,79 +4741,43 @@ class SimResultTab(QtWidgets.QWidget):
                          for k in order[:6]))
 
     def _context(self, r):
-        """Ranges as SimChecker.C: z over the arrays the reaction reaches (+-50 mm), e up to 1.1 x the
-        largest level-curve e inside them (rounded up), thetaCM max from simChecker.jsonc or auto."""
-        cfg = self.cfg
-        R = cfg.reactions[r] if cfg and r < len(cfg.reactions) else None
-        arrays = kinematics.reaching_arrays(cfg, R) if R else []
-        levels = self.levels.get(r, [row[0] for row in R.levels] if R else [0.0])
-        zlo, zhi = 1e9, -1e9
-        for A in arrays:
-            zs = [v for p in kinematics.detector_spans(A) for v in p]
-            zlo, zhi = min(zlo, min(zs) - 50), max(zhi, max(zs) + 50)
-        if zlo >= zhi:
-            z = self.get("z")[self.sel]
-            z = z[np.isfinite(z)]
-            zlo, zhi = (float(z.min()), float(z.max())) if len(z) else (-500.0, 500.0)
-        eMax = -1
-        if R:
-            K = kinematics.Kinematics(cfg, R)
-            for A in arrays:
-                zs = [v for p in kinematics.detector_spans(A) for v in p]
-                for Ex in levels:
-                    zz, ee = K.ez_curve(Ex, A.perp, n=100)
-                    m = (zz >= min(zs) - 50) & (zz <= max(zs) + 50) & np.isfinite(ee)
-                    if m.any():
-                        eMax = max(eMax, float(ee[m].max()))
-        eMax = math.ceil((eMax if eMax > 0 else 10) * 1.1)
-        if self.chk.thetaCMMax_deg:
-            thMax = self.chk.thetaCMMax_deg
-        else:
-            th = self.get("thetaCM")[self.sel]
-            th = th[np.isfinite(th)]
-            thMax = min(180.0, 10 * math.ceil(float(th.max()) / 10 + 1e-9)) if len(th) else 50.0
-        heavy = (R.heavyA, R.heavyZ) if R else None
-        return {"name": self.reactions.get(r, f"rID {r}"), "R": R, "arrays": arrays, "levels": levels,
-                "z": (zlo, zhi), "eMax": eMax, "thMax": thMax, "heavy": heavy,
-                "maxPerp": max([A.perp for A in arrays] + [1.0]),
-                "recIn": cfg.recoil_innerR if cfg else 0.0, "recOut": cfg.recoil_outerR if cfg else 50.0,
-                "recPos": cfg.recoil_pos if cfg else 0.0,
-                "recPosExtra": list(getattr(cfg, "extra_recoil_pos", [])) if cfg else [], "B": cfg.B_T if cfg else 0.0}
+        """Small-file compatibility path; large-file ranges are reduced in the worker."""
+        ranges = {}
+        for branch in ("z", "thetaCM"):
+            if branch == "thetaCM" and self.chk.thetaCMMax_deg:
+                continue
+            values = self.get(branch)
+            bounds = resultdata.extrema(values[self.sel]) if values is not None else None
+            if bounds is not None:
+                ranges[branch] = bounds
+        return resultdata.context(self.cfg, self.chk, r, self.levels, self.reactions, ranges)
 
     def _missing(self, ax, names):
         ax.set_axis_off()
         ax.text(0.5, 0.5, "not in this file: " + ", ".join(names), ha="center", va="center", color=TEXT2,
                 fontsize=8, transform=ax.transAxes)
 
-    def _h2(self, ax, x, y, xr, yr, title, xl, yl, bins=200, sel=None):
-        m = (self.sel if sel is None else sel) & np.isfinite(x) & np.isfinite(y)
-        if xr[0] >= xr[1]:
-            xr = (xr[0] - 1, xr[0] + 1)
-        if yr[0] >= yr[1]:
-            yr = (yr[0] - 1, yr[0] + 1)
-        if m.any():
-            ax.hist2d(x[m], y[m], bins=bins, range=[xr, yr], cmap=BLUES, norm=LogNorm(), cmin=1)
-        ax.set_xlim(xr)
-        ax.set_ylim(yr)
+    def _h2(self, ax, title, xl, yl):
+        h = self._aggregate.histograms[self._drawing_pad]["main"]
+        if h.counts.any():
+            ax.pcolormesh(*h.edges, np.ma.masked_less(h.counts.T, 1), cmap=BLUES, norm=LogNorm())
+        ax.set_xlim(h.edges[0][0], h.edges[0][-1])
+        ax.set_ylim(h.edges[1][0], h.edges[1][-1])
         ax.set_title(title)
         ax.set_xlabel(xl)
         ax.set_ylabel(yl)
 
-    def _range(self, v):
-        v = v[self.sel & np.isfinite(v)]
-        return (float(v.min()), float(v.max())) if len(v) else (0.0, 1.0)
-
     def _pad(self, ax, name, ctx):
         need = [b for b in PAD_BRANCHES.get(name, []) if b not in ("ExCal_E", "ExCal_XY", "ExCal_EXY")]
-        miss = [b for b in need if self.get(b) is None]
+        miss = [b for b in need if b not in self.branches]
         if miss and name != "pBeamXY":
             return self._missing(ax, miss)
-        G = self.get
+        hist = self._aggregate.histograms.get(name, {})
         z, eMax, thMax = ctx["z"], ctx["eMax"], ctx["thMax"]
         ro = ctx["recOut"]
         if name == "pEZ":
             names = ", ".join(f"{A.name} @ {A.firstPos:g} mm" for A in ctx["arrays"])
-            self._h2(ax, G("z"), G("e"), z, (0, eMax), f"e–z [gated] {names}", "z [mm]", "e [MeV]")
+            self._h2(ax, f"e–z [gated] {names}", "z [mm]", "e [MeV]")
             if self.chk.kinematicLines and ctx["R"] is not None:
                 # the levels' e-z curves, as the EZCurve graphs SimTransfer saves (one per array reached)
                 K = kinematics.Kinematics(self.cfg, ctx["R"])
@@ -4564,19 +4794,16 @@ class SimResultTab(QtWidgets.QWidget):
                 at = f" @ {ex[int(k) - 1]:.0f} mm" if int(k) <= len(ex) else " (no such plane in config)"
             else:
                 at = f" @ {ctx['recPos']:.0f} mm"
-            self._h2(ax, G("xRecoil" + k), G("yRecoil" + k), (-ro, ro), (-ro, ro),
-                     f"recoil{('-' + k) if k else ''} x–y [gated]{at}", "x [mm]", "y [mm]")
+            self._h2(ax, f"recoil{('-' + k) if k else ''} x–y [gated]{at}", "x [mm]", "y [mm]")
             if not k:
                 for rad in (ctx["recIn"], ro):
                     ax.add_patch(matplotlib.patches.Circle((0, 0), rad, fill=False, ec=NEUTRAL, lw=1))
             ax.set_aspect("equal", adjustable="box")
         elif name == "pThetaCM":
-            th, ex = G("thetaCM"), G("ExID")
             lv = ctx["levels"]
             for h, Ex in enumerate(lv):
-                m = self.sel & (ex == h)
-                ax.hist(th[m], bins=200, range=(0, thMax), histtype="step", color=series_color(h, len(lv)), lw=1.3,
-                        label=f"Ex = {Ex:g} MeV")
+                ax.stairs(hist[h].counts, hist[h].edges[0], color=series_color(h, len(lv)), lw=1.3,
+                          label=f"Ex = {Ex:g} MeV")
             ax.set_xlim(0, thMax)
             ax.set_title("θCM [gated]")
             ax.set_xlabel("θCM [deg]")
@@ -4590,33 +4817,31 @@ class SimResultTab(QtWidgets.QWidget):
             lo, hi = lo - pad, hi + pad
             if self.chk.exRange_MeV:
                 lo, hi = self.chk.exRange_MeV
-            x = G("ExCal")[self.sel]
             opts = self.chk.pExCal_option
             do_fit = "fit" in opts
             fit_lv = ctx["levels"] or []
 
-            def draw(v, color, label):
-                v = v[np.isfinite(v)]
+            def draw(branch, color, label):
+                h = hist[branch]
                 if do_fit and fit_lv:
-                    fits = fit_levels(v, fit_lv, lo, hi)
+                    fits = h.fits
                     label += fwhm_text(fits)
                     for f in fits:
                         if f is not None:
                             xx = np.linspace(f[0] - 3 * f[1], f[0] + 3 * f[1], 120)
                             ax.plot(xx, f[2] * np.exp(-0.5 * ((xx - f[0]) / f[1]) ** 2), color=color, lw=0.9, ls="--")
-                ax.hist(v, bins=400, range=(lo, hi), histtype="step", color=color, lw=1.2, label=label)
+                ax.stairs(h.counts, h.edges[0], color=color, lw=1.2, label=label)
 
-            draw(x, SERIES[0], "ExCal (nominal, analysis)")
+            draw("ExCal", SERIES[0], "ExCal (nominal, analysis)")
             notes = []
             for k, o in enumerate(("E", "XY", "EXY")):
                 if o not in opts:
                     continue
                 what, _ = EXCAL_VARIANTS[o]
-                v = G("ExCal_" + o)
-                if v is None:
+                if "ExCal_" + o not in self.branches:
                     notes.append(f"ExCal_{o}: not valid")
                     continue
-                draw(v[self.sel], SERIES[k + 1], f"ExCal_{o} ({what})")
+                draw("ExCal_" + o, SERIES[k + 1], f"ExCal_{o} ({what})")
             if opts:
                 ax.legend(fontsize=9, loc="upper right", title="\n".join(notes) or None,
                           title_fontsize=9)
@@ -4630,8 +4855,7 @@ class SimResultTab(QtWidgets.QWidget):
                     ax.axvline(S, color=NEUTRAL, lw=1, ls="--")
                     ax.text(S, 0.95, f" {label}", transform=ax.get_xaxis_transform(), va="top", fontsize=8, color=TEXT2)
         elif name == "pArrayXY":
-            m = ctx["maxPerp"] * 1.5
-            self._h2(ax, G("xArray"), G("yArray"), (-m, m), (-m, m), "array x–y [gated]", "x [mm]", "y [mm]")
+            self._h2(ax, "array x–y [gated]", "x [mm]", "y [mm]")
             ax.set_aspect("equal", adjustable="box")
         elif name == "pInfo":
             ax.set_axis_off()
@@ -4641,38 +4865,34 @@ class SimResultTab(QtWidgets.QWidget):
                     "", "gate:"] + ["   " + p + (" &&" if k < len(parts) - 1 else "") for k, p in enumerate(parts)]
             ax.text(0.02, 0.95, "\n".join(text), va="top", family="monospace", fontsize=9, transform=ax.transAxes)
         elif name == "pTDiffZ":
-            dt = G("t") - G("tB")
-            self._h2(ax, G("z"), dt, z, self._range(dt), "t(array) − t(recoil) vs z [gated]", "z [mm]", "Δt [ns]")
+            self._h2(ax, "t(array) − t(recoil) vs z [gated]", "z [mm]", "Δt [ns]")
         elif name == "pRecoilRThetaCM":
-            self._h2(ax, G("thetaCM"), G("rhoRecoil"), (0, 60), (0, ro), "recoil r vs θCM [gated]", "θCM [deg]", "recoil r [mm]")
+            self._h2(ax, "recoil r vs θCM [gated]", "θCM [deg]", "recoil r [mm]")
         elif name == "pRecoilRZ":
-            self._h2(ax, G("z"), G("rhoRecoil"), z, (0, ro), "recoil r vs z [gated]", "z [mm]", "recoil r [mm]")
+            self._h2(ax, "recoil r vs z [gated]", "z [mm]", "recoil r [mm]")
         elif name == "pRecoilRTR":
-            self._h2(ax, G("TB"), G("rhoRecoil"), self._range(G("TB")), (0, ro), "recoil r vs recoil E [gated]",
+            self._h2(ax, "recoil r vs recoil E [gated]",
                      "recoil E [MeV]", "recoil r [mm]")
         elif name == "pThetaCM_Z":
-            self._h2(ax, G("z"), G("thetaCM"), z, (0, thMax), "θCM vs z [gated]", "z [mm]", "θCM [deg]")
+            self._h2(ax, "θCM vs z [gated]", "z [mm]", "θCM [deg]")
         elif name == "pBeamXY":
-            if G("beamX") is None:
+            if "beamX" not in self.branches:
                 ax.set_axis_off()
                 ax.text(0.05, 0.5, "beam on axis, no spot\n(beam x_mm, y_mm, *_sigma_mm = 0)", fontsize=9,
                         color=TEXT2, transform=ax.transAxes)
             else:
-                self._h2(ax, G("beamX"), G("beamY"), (-10, 10), (-10, 10), "reaction vertex (beam spot) [gated]", "x [mm]", "y [mm]")
+                self._h2(ax, "reaction vertex (beam spot) [gated]", "x [mm]", "y [mm]")
                 ax.set_aspect("equal", adjustable="box")
         elif name == "pExCalBudget":
-            ex = G("Ex")
             labels = {"ExCal": "nominal (analysis)", "ExCal_E": "true beam E", "ExCal_XY": "true vertex",
                       "ExCal_EXY": "true E + vertex"}
             k = 0
             for b, lab in labels.items():
-                v = G(b)
-                if v is None:
+                if b not in self.branches:
                     continue
-                d = (v - ex)[self.sel]
-                d = d[np.isfinite(d) & (np.abs(d) <= 0.5)]      # sigma inside the axis, as TH1::GetStdDev
-                ax.hist(d, bins=200, range=(-0.5, 0.5), histtype="step", color=SERIES[k], lw=1.3,
-                        label=f"{lab}: σ = {np.std(d) * 1000 if len(d) else 0:.0f} keV")
+                h = hist[b]
+                ax.stairs(h.counts, h.edges[0], color=SERIES[k], lw=1.3,
+                          label=f"{lab}: σ = {h.sigma * 1000:.0f} keV")
                 k += 1
             ax.set_title("Ex resolution budget [gated]")
             ax.set_xlabel("Ex_rec − Ex [MeV]")
@@ -4681,8 +4901,7 @@ class SimResultTab(QtWidgets.QWidget):
         elif name == "pHitID":
             # every event of the reaction (not gated: the gate usually asks for hit == 1), log y; the
             # meanings come from the file's hitMeaning (HELIOS::AcceptanceCodeToMsg), -404 from SimTransfer
-            h = G("hit")[self.inR]
-            codes, counts = np.unique(h[np.isfinite(h)].astype(int), return_counts=True) if len(h) else ([], [])
+            codes, counts = self._aggregate.hit_codes, self._aggregate.hit_counts
             meaning = dict(self.hit_meaning)
             meaning.setdefault(HIT_NO_ENERGY, "no kinetic energy (kinematically forbidden)")
             order = sorted(range(len(codes)), key=lambda k: -int(codes[k]))      # 1, 0, -1, ... -404
@@ -5171,7 +5390,61 @@ class BeamYieldTab(QtWidgets.QWidget):
         self.compute_yield()
 
 
+ELUM_CRITERIA = """
+<h3>Criteria currently applied</h3>
+<ul>
+<li><b>Transfer-particle protection:</b> Elum must intercept none of the sampled covered light particles
+or heavy recoils before their detectors. Even a tiny intercepted fraction rejects a position.
+This protects the transfer measurement; rejection does not mean elastic particles cannot reach Elum.
+This obstruction check is separate from the elastic maxLoops gate.</li>
+<li><b>Elastic acceptance:</b> a position must have nonzero accepted Rutherford cross section for the
+configured target isotope below the displayed θCM gate. Only hits within maxLoops are counted.
+Adjust <b>maxLoops</b> in the Elum controls, then find positions again. Sub-one-turn hits are included;
+there is no one-turn minimum. Config refresh or detector-type changes reset this control to the
+configured value for matching types, otherwise 3. This is a what-if setting, not a config-file edit;
+Send to Elastic carries it to that tab.</li>
+<li><b>Bore and blocker:</b> elastic particles reaching the bore wall before Elum are rejected, even if
+an orbit would later return inside the bore. Disk/S1 blocker interception is also checked.</li>
+<li><b>Placement:</b> the detector and its blocker must fit in the usable magnet length. Disk/S1 checks
+also reject overlap with the downstream array, proximity to the recoil detector, and a blocker behind
+the target. Stub z is its upstream edge; its full length is considered.</li>
+</ul>
+<h3>Reading the display</h3>
+<p>Separate θCM bands are listed separately. The table uses the selected optimized field and beam
+energy, and the configured target isotope. Selecting a position draws representative d and ¹²C
+trajectories when those isotopes are in the target material, at the minimum and maximum sampled
+accepted turn counts below the θCM gate. Legends show actual fractional turns; dotted paths are minima
+and dash-dot paths are maxima. These are examples, not the full trajectory envelope. Magnet shading spans the usable z length and
+r = 0 to the bore radius; the dashed upper edge is the bore wall. The vertical scale follows the
+transfer trajectories and, when Elum is selected, its elastic trajectories, with enough extent to
+keep the recoil detector and selected Elum visible. The bore wall does not set the scale and may
+be outside the view.</p>
+<h3>Limitations and additional experimental considerations</h3>
+<ul>
+<li><b>Other detectors:</b> elastic acceptance and overlays do not account for interception by the
+arrays or recoil detector before Elum. Transfer protection does not perform this reverse check.</li>
+<li><b>Sampling and tolerances:</b> zero interception is based on sampled θCM and azimuth values.
+Narrow features can be missed. Recheck candidate positions with finer sampling and position variations;
+prefer positions well inside an allowed interval.</li>
+<li><b>Measured signal:</b> the table shows incident energy, not deposited energy. Silicon thickness,
+incidence angle, punch-through, dead layers, and electronics thresholds affect detection and are not
+position-selection criteria.</li>
+<li><b>Beam and target:</b> acceptance uses an on-axis nominal beam. Beam size, divergence, target
+energy loss, thickness, and straggling can shift or broaden the actual acceptance.</li>
+<li><b>Composition and rates:</b> the table evaluates the configured target isotope, not all compound
+constituents together; overlays currently support only d and ¹²C. Backgrounds, beam intensity, target
+areal density, detector rate limits, and departures from Rutherford scattering need separate assessment.</li>
+<li><b>Mechanical clearance:</b> active geometry checks do not represent the complete detector assembly.
+Mounts, frames, cables, beam clearance, and installation tolerances need separate checks.</li>
+</ul>
+"""
+
+
 OPTIMIZE_EXPLAIN = """
+<p>The search controls have two tabs: <b>Array + RDT</b> for the setup search, reaction levels,
+selected geometry and recoil telescope, and <b>ELUM</b> for Elum positions, maxLoops and Criteria.
+Select an optimized setup first; both tabs share it and the plots on the right.
+Switching tabs preserves settings and results.</p>
 <h3>What is optimized</h3>
 <p>The field |B|, the beam energy (unless fixed), the position of each array (its edge nearest the target) and the
 position of the recoil detector. The field sign, the detectors themselves and the target stay as in config.jsonc.</p>
@@ -5228,10 +5501,32 @@ grows). A clicked dot of the one-array plot keeps its B and E; only the position
 preferred;</li>
 <li><b>Elum</b>: positions (z, in the z step; the stub at its fixed distance from the axis) where the elum stops
 none of the covered light particles and heavy recoils before their detectors and does not collide with a
-detector; the beam's elastic scattering on the target is listed for each.</li>
+detector; the beam's elastic scattering on the target is listed for each, with a fixed θCM &lt; 40°
+acceptance gate. Click <b>Criteria</b> in the Elum section for the current <b>maxLoops</b> turn limit,
+bore radius, acceptance rules, and model limitations.
+Elastic hits after the turn limit or after their first bore-wall collision are excluded, even if the orbit
+would later return inside the bore. The shaded magnet region spans the usable z length and r = 0 to the
+configured bore radius; its dashed upper edge marks the wall.
+Only hits below the angle gate contribute to the angle/energy ranges and integrated cross section;
+positions with no gated acceptance are omitted. Separate accepted θCM bands are listed separately (angles
+in the gaps do not hit). For a stub, z is its upstream edge, not a single hit plane; the acceptance uses
+its full length. The layout draws the disk from the axis to its radius and S1 from its inner to outer
+radius, rather than a full-height position marker. Selecting an Elum row also overlays elastic d and ¹²C
+trajectories when those isotopes are in the target material. Both minimum- and maximum-turn sampled hits
+below θCM 40° are shown, ending at actual Elum hits (dots), labeled with angles and fractional turns.
+The maxLoops control adjusts the upper turn gate; sub-one-turn hits are allowed. A channel with no
+accepted hit is indicated in the legend. These elastic paths, like the acceptance scan, do not include
+interception by the arrays or recoil detector. The numbers use the selected optimized field and beam energy. Changing detector type or
+stub distance or maxLoops clears the old results; rerun the position scan. Send to Elastic copies the geometry and
+selects the target-isotope channel; write the optimized setup first to compare at the same field and energy.
+Blocking checks still protect all covered particles: even a tiny intercepted fraction rejects a position.
+This is Elum blocking transfer particles on their way to the arrays or recoil detector, not those detectors
+blocking elastic deuterons or ¹²C on their way to Elum. An excluded position can therefore still have
+elastic acceptance below 40°.</li>
 </ul>
 <p>Nothing is written until <i>Write to config.jsonc</i>; <i>Show in Kinematics tab</i> only changes that tab's
-working copy.</p>
+working copy. Each covered level's θCM for the r-z plot is set to its minimum covered angle in the
+bottom coverage plot. Uncovered or unselected levels keep their current r-z angles.</p>
 """
 
 ELUM_DEFAULTS = {   # per-type geometry of the what-if elum when its type differs from the config's (= ClassConfig.h defaults)
@@ -5255,7 +5550,8 @@ def target_nuclei(cfg, per_molecule):
 
 class ElasticTab(QtWidgets.QWidget):
     """Elastic scattering A(a,a)A of the beam on the target nuclei, seen by the elum (greatPlan.md S8): the
-    kinematics (E_a vs theta_a, E_A vs theta_A, theta_A vs theta_a), the thetaCM range that reaches a what-if elum
+    kinematics (E_a vs theta_a with an inset upper thetaCM axis, E_A vs theta_A, theta_A vs theta_a),
+    the thetaCM range that reaches a what-if elum
     (type, position, blocker gap, distance, Si thickness; starts from the config, "Write to config.jsonc"
     puts it back), the energy deposited in it, the Rutherford cross-section it sees, the luminosity from it,
     and a table of the same for a list of elum positions (click a row to move the elum there). No Monte Carlo:
@@ -5553,7 +5849,21 @@ class ElasticTab(QtWidgets.QWidget):
                 ax1.plot(s["thLab"], ed, color=SERIES[2], lw=2, ls="--",
                          label=f"deposited in {g.thickness:g} µm Si")
         ax1.set_xlim(0, 90)
-        ax1.legend(fontsize=8, loc="upper right")
+        # Elastic recoil angles decrease with θCM; include the zero-energy endpoint by its limit.
+        lab_angles = np.r_[0.0, s["thLab"][::-1], 90.0]
+        cm_angles = np.r_[180.0, s["th"][::-1], 0.0]
+        cm_axis = ax1.secondary_xaxis("top", functions=(
+            lambda lab: np.interp(lab, lab_angles, cm_angles),
+            lambda cm: np.interp(cm, cm_angles[::-1], lab_angles[::-1])))
+        ax1.set_axisbelow(True)
+        cm_axis.set_zorder(4)
+        cm_axis.set_xticks(np.arange(0, 181, 30))
+        cm_axis.set_xlabel("θ$_{CM}$ [deg]", fontsize=9)
+        cm_axis.tick_params(axis="x", direction="in", pad=-16, labelsize=8)
+        cm_axis.xaxis.set_label_coords(0.5, 0.88, transform=ax1.transAxes)
+        for label in [cm_axis.xaxis.label, *cm_axis.get_xticklabels()]:
+            label.set_bbox(dict(facecolor=ax1.get_facecolor(), edgecolor="none", pad=1))
+        ax1.legend(fontsize=8, loc="lower left")
         curve(ax2, H["thetaLab"], H["e"], f"θ$_{{lab}}$ of {A} [deg]", f"E of {A} [MeV]", f"{A}: E vs θ$_{{lab}}$")
         curve(ax3, s["thLab"], H["thetaLab"], f"θ$_{{lab}}$ of {a} [deg]", f"θ$_{{lab}}$ of {A} [deg]", f"θ$_{{{A}}}$ vs θ$_{{{a}}}$")
         ax3.set_xlim(0, 90)
@@ -6018,7 +6328,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.opt.ela = self.ela
         self.opt.kin = self.kin
         self.opt.show_tab = self.tabs.setCurrentWidget
-        self.sim = SimulateTab(self.setup, self.dwba)
+        self.sim = SimulateTab(self.setup, self.dwba, kinematics=self.kin)
         self.res = SimResultTab(self.setup, self.sim.checker)
         for w, name in [(self.setup, "Setup"), (self.opt, "Optimize"), (self.kin, "Kinematics"), (self.ela, "Elastic"),
                         (self.rec, "Recoil ΔE-E"), (self.lev, "Levels"),

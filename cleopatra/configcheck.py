@@ -181,7 +181,9 @@ class Reaction:
 
 class Config:
     """What ClassConfig.h fills, in plain attributes."""
-    pass
+
+    def stopping_table(self, ion):
+        return f"stopping/{ion}_in_{self.material_name}.txt"
 
 
 def _lookup(mt, name, where, key):
@@ -265,7 +267,6 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
         t.known("compound")
         c.material.append((c.target_name, c.targetA, c.targetZ, 1.0))
     c.material_name = "_".join(name + ("" if n == 1 else f"{n:g}") for name, A, Z, n in c.material)
-    c.stopping_table = lambda ion: f"stopping/{ion}_in_{c.material_name}.txt"   # as Config::StoppingTable
     c.stopping_source = t.one_of("stopping", ["pycatima", "tables"], "pycatima")
     if c.stopping_source == "tables":
         c.beam_table = t.str("beamTable")

@@ -20,14 +20,7 @@ root_data
 *.dat
 
 
-tests/*
-!tests/solsim/
-tests/solsim/*
-!tests/solsim/test_process.py
-!tests/solsim/test_iaea.py
-!tests/solsim/test_result.py
-!tests/solsim/test_setup.py
-!tests/solsim/test_workers.py
+tests/
 working/iaea/
 
 cleopatra/ExtractXSec
