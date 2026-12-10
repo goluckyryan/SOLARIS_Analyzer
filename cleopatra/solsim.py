@@ -37,6 +37,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -428,18 +429,55 @@ class RichHeader(QtWidgets.QHeaderView):
 
 
 class Worker(QtCore.QThread):
-    """Run fn() off the GUI thread; finished_with(result, exception)."""
+    """App-owned work; deliver results on the GUI thread only after the thread exits."""
     finished_with = QtCore.pyqtSignal(object, object)
+    active = set()
 
     def __init__(self, fn, parent=None):
-        super().__init__(parent)
+        super().__init__(QtWidgets.QApplication.instance())
         self.fn = fn
+        self.owner = parent
+        self.window = parent
+        while self.window is not None and self.window.parentWidget() is not None:
+            self.window = self.window.parentWidget()
+        self.cancelled = False
+        self.result = self.error = None
+        if parent is not None:
+            parent.destroyed.connect(self.cancel)
+        self.finished.connect(self._finished)
+        self.active.add(self)
+        if getattr(self.window, "_closing", False):
+            self.cancel()
+
+    @QtCore.pyqtSlot()
+    def cancel(self):
+        self.cancelled = True
+        self.requestInterruption()
 
     def run(self):
         try:
-            self.finished_with.emit(self.fn(), None)
-        except Exception as e:      # reported in the GUI
-            self.finished_with.emit(None, e)
+            if not self.cancelled:
+                self.result = self.fn()
+        except Exception as e:
+            self.error = e
+
+    @QtCore.pyqtSlot()
+    def _finished(self):
+        try:
+            if not self.cancelled:
+                self.finished_with.emit(self.result, self.error)
+        finally:
+            if self.owner is not None and getattr(self.owner, "_worker", None) is self:
+                self.owner._worker = None
+            self.active.discard(self)
+            self.fn = self.owner = self.window = self.result = self.error = None
+            self.deleteLater()
+
+
+def background_busy(window):
+    opt = getattr(window, "opt", None)
+    return (any(w.window is window for w in Worker.active)
+            or (opt is not None and opt._job is not None))
 
 
 class ProcessLog(QtWidgets.QWidget):
@@ -457,12 +495,18 @@ class ProcessLog(QtWidgets.QWidget):
         lay.addWidget(self.log)
         self.proc = None
         self._buf = ""
+        self._stopping = False
 
     def running(self):
         return self.proc is not None and self.proc.state() != QtCore.QProcess.ProcessState.NotRunning
 
     def start(self, args, cwd):
+        if self.running():
+            return
+        if self.proc is not None:
+            self.proc.deleteLater()
         self._buf = ""
+        self._stopping = False
         self.proc = QtCore.QProcess(self)
         self.proc.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
         env = QtCore.QProcessEnvironment.systemEnvironment()
@@ -471,16 +515,24 @@ class ProcessLog(QtWidgets.QWidget):
         self.proc.setProcessEnvironment(env)
         self.proc.setWorkingDirectory(str(cwd))
         self.proc.readyReadStandardOutput.connect(self._read)
+        self.proc.started.connect(self._started)
         self.proc.finished.connect(self._finished)
         self.proc.errorOccurred.connect(self._error)
         self.append(f"$ {' '.join(args)}\n")
-        self.proc.start(args[0], args[1:])
+        self.proc.start(sys.executable, [str(_HERE / "runprocess.py"), *map(str, args)])
+
+    def _started(self):
+        if self._stopping:
+            self.proc.closeWriteChannel()
 
     def stop(self):
-        if self.running():
-            self.proc.terminate()
-            if not self.proc.waitForFinished(2000):
-                self.proc.kill()
+        if self.running() and not self._stopping:
+            self._stopping = True
+            self.append("\n[stopping run…]\n")
+            # EOF asks the supervisor to terminate, then kill and reap its owned group.
+            # If QProcess is still starting, _started delivers the same request.
+            if self.proc.state() == QtCore.QProcess.ProcessState.Running:
+                self.proc.closeWriteChannel()
 
     def append(self, text):
         self.log.moveCursor(QtGui.QTextCursor.MoveOperation.End)
@@ -496,9 +548,11 @@ class ProcessLog(QtWidgets.QWidget):
             self.line.emit(ln)
 
     def _finished(self, code, status):
+        self._read()
         if self._buf:
             self.line.emit(self._buf)
-        ok = status == QtCore.QProcess.ExitStatus.NormalExit
+            self._buf = ""
+        ok = status == QtCore.QProcess.ExitStatus.NormalExit and not self._stopping
         self.append(f"\n[exit status {code if ok else 'crashed/stopped'}]\n")
         self.done.emit(code if ok else -1)
 
@@ -637,13 +691,24 @@ class SetupTab(QtWidgets.QWidget):
         return True
 
     # ---- validation
+    def require_valid(self):
+        self.validate()
+        if self.cfg is None:
+            QtWidgets.QMessageBox.warning(self, "Write to config.jsonc", "The Setup editor has errors; fix them first.")
+            return False
+        return True
+
     def validate(self):
+        self.timer.stop()
+        self.cfg = None
+        self.raw = None
         text = self.editor.toPlainText()
         self.error_pos = None
         try:
             self.raw = jsonc.loads(text, self.path.name)
         except jsonc.Error as e:
             self.raw = None
+            self.tree.clear()
             self._show_error(e, text)
             self.config_changed.emit(None, None)
             return
@@ -939,6 +1004,8 @@ class OptimizeTab(QtWidgets.QWidget):
 
     # ---- config
     def set_config(self, cfg):
+        if self._job is not None:
+            self._job.update(cancel=True, stale=True)
         off = self._unpicked_keys()           # levels unchecked by hand stay unchecked; new ones come checked
         first = self.cfg is None
         self.cfg = cfg
@@ -1038,7 +1105,7 @@ class OptimizeTab(QtWidgets.QWidget):
 
     # ---- the search (a thread; numpy releases the GIL)
     def run(self, wait=False):
-        if self.cfg is None or self._job is not None:
+        if self.cfg is None or self._job is not None or getattr(self.window(), "_closing", False):
             return
         try:
             self.problem = self.make_problem()
@@ -1046,11 +1113,13 @@ class OptimizeTab(QtWidgets.QWidget):
             self.status.setText(f'<span style="color:#ec4647">{e}</span>')
             return
         B, E = self.ranges()
-        job = {"k": 0, "n": 1, "cancel": False, "result": None, "error": None, "t0": time.time()}
+        problem, step = self.problem, self.sp_step.value()
+        job = {"k": 0, "n": 1, "cancel": False, "result": None, "error": None, "t0": time.time(),
+               "stale": False}
 
         def work():
             try:
-                job["result"] = self.problem.search(B, E, step=self.sp_step.value(),
+                job["result"] = problem.search(B, E, step=step,
                                                     progress=lambda k, n: job.update(k=k, n=n),
                                                     cancel=lambda: job["cancel"])
             except Exception as e:          # shown in the status line
@@ -1085,6 +1154,9 @@ class OptimizeTab(QtWidgets.QWidget):
         self._job = None
         self.b_run.setEnabled(True)
         self.b_stop.setEnabled(False)
+        if getattr(self, "_shutdown", False) or job["stale"]:
+            self.status.setText("Search discarded: closing or configuration changed.")
+            return
         if job["error"]:
             self.status.setText(f'<span style="color:#ec4647">search failed: {job["error"]}</span>')
             return
@@ -1471,6 +1543,8 @@ class OptimizeTab(QtWidgets.QWidget):
     def write_config(self):
         if self.setup is None or self.selected is None:
             return
+        if not self.setup.require_valid():
+            return
         ed = self.setup.editor
         text = ed.toPlainText()
         try:
@@ -1504,6 +1578,8 @@ class KinematicsTab(QtWidgets.QWidget):
         self.setup = None            # SetupTab, set by MainWindow
         self.levels = {}             # reaction index -> [[Ex, jp, source, thetaCM_rz, width], ...]
         self.synced = None           # the parsed config the design last followed
+        self._design_generation = 0
+        self._iaea_request = None
 
         self.cmb = QtWidgets.QComboBox()
         self.cmb.setToolTip("the reaction drawn and edited here")
@@ -1860,6 +1936,7 @@ class KinematicsTab(QtWidgets.QWidget):
         self._design_changed(select=max(i - 1, 0))
 
     def _design_changed(self, select=None):
+        self._design_generation += 1
         try:
             self.dcfg = configcheck.load_text(json.dumps(self.design), "design", allow_empty_levels=True)
             self.design_err = None
@@ -1956,6 +2033,8 @@ class KinematicsTab(QtWidgets.QWidget):
 
     def _write(self):
         if self.setup is None or self.design is None or self.design_err:
+            return
+        if not self.setup.require_valid():
             return
         ed = self.setup.editor
         text = ed.toPlainText()
@@ -2056,12 +2135,16 @@ class KinematicsTab(QtWidgets.QWidget):
         self.redraw_timer.start()
 
     def _load_iaea(self):
+        if getattr(self.window(), "_closing", False):
+            return
         i, R = self._R()
-        if R is None:
+        if R is None or self.design_err or self._iaea_request is not None:
             return
         import nucdata
         src = str(self.setup.path) if self.setup else None
         A, Z, flt, mx = R.heavyA, R.heavyZ, self.cmb_flt.currentText(), self.sp_maxEx.value()
+        request = (self._design_generation, i, R, A, Z)
+        self._iaea_request = request
         self.btn_iaea.setEnabled(False)
         self.btn_iaea.setText("Loading…")
 
@@ -2072,12 +2155,24 @@ class KinematicsTab(QtWidgets.QWidget):
             return mt.name(A, Z), nucdata.filter_levels(lv, flt, mx), info
 
         self._worker = Worker(job, self)
-        self._worker.finished_with.connect(lambda res, err: self._iaea_done(i, res, err))
+        self._worker.finished_with.connect(lambda res, err: self._iaea_done(request, res, err))
         self._worker.start()
 
-    def _iaea_done(self, i, res, err):
+    def _iaea_done(self, request, res, err):
+        if request is not self._iaea_request:
+            return
+        self._iaea_request = None
         self.btn_iaea.setEnabled(True)
         self.btn_iaea.setText("Load IAEA levels")
+        generation, i, reaction, A, Z = request
+        # A generation rejects edits even when parsing kept the last valid config.
+        # Object identity also rejects replacements/reordering with the same nucleus.
+        if (generation != self._design_generation or self.design_err or self.dcfg is None
+                or not 0 <= i < len(self.dcfg.reactions)
+                or self.dcfg.reactions[i] is not reaction
+                or (reaction.heavyA, reaction.heavyZ) != (A, Z)):
+            self.lbl_lv.setText("IAEA result discarded: the design changed while loading. Load levels again.")
+            return
         if err is not None:
             QtWidgets.QMessageBox.warning(self, "IAEA levels", str(err))
             return
@@ -2111,6 +2206,7 @@ class KinematicsTab(QtWidgets.QWidget):
             self._update_status()
             return
         # follow the config: design = config; level lists you did not change follow it too (their r-z thetaCM kept)
+        self._design_generation += 1
         self.design = copy.deepcopy(raw)
         self.synced = copy.deepcopy(raw)      # the config the design last followed
         self.dcfg = cfg
@@ -2715,6 +2811,11 @@ class SimulateTab(QtWidgets.QWidget):
         self.mode = None
         self.out_path = None
         self._use = False
+        self._run_path = None
+        self._run_cfg = None
+        self._run_text = None
+        self._run_source = None
+        self._run_choice = None
 
         form = QtWidgets.QFormLayout()
         form.addRow("config", self.lbl_cfg)
@@ -2765,7 +2866,7 @@ class SimulateTab(QtWidgets.QWidget):
 
     def use_dwba(self, path):
         try:
-            rel = os.path.relpath(path, self.setup.path.parent)
+            rel = os.path.relpath(path, (self._run_source or self.setup.path).parent)
         except ValueError:
             rel = str(path)
         self.ed_dwba.setText(rel)
@@ -2822,14 +2923,61 @@ class SimulateTab(QtWidgets.QWidget):
                          'Tick "Run DWBA first" to calculate it again.')
         return chans, f.name, stale
 
+    def _choose_config(self):
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Simulation configuration")
+        box.setText(f"{self.setup.path.name} has unsaved changes.")
+        box.setInformativeText("Choose which configuration to run. Run from memory and Run saved file "
+                               "leave the Setup editor and saved file unchanged.")
+        save = box.addButton("Save and run", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        memory = box.addButton("Run from memory", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+        disk = box.addButton("Run saved file", QtWidgets.QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(save)
+        box.exec()
+        return {save: "save", memory: "memory", disk: "disk"}.get(box.clickedButton())
+
+    def _prepare_config(self):
+        self._release_config()
+        choice = self._choose_config() if unsaved(self.setup.editor, self.setup.path) else "save"
+        if choice is None:
+            return False
+        self.setup.validate()
+        source = self.setup.path
+        try:
+            text = source.read_text(encoding="utf-8") if choice == "disk" else self.setup.editor.toPlainText()
+            cfg = configcheck.load_text(text, str(source))
+        except (OSError, jsonc.Error) as e:
+            QtWidgets.QMessageBox.warning(self, "Simulate", f"Cannot run the selected configuration:\n{e}")
+            return False
+        if choice == "save" and unsaved(self.setup.editor, source) and not self.setup.save():
+            return False
+        self._run_cfg, self._run_text = cfg, text
+        self._run_source, self._run_choice = source, choice
+        return True
+
+    def _release_config(self):
+        if self._run_path is not None:
+            # The CLI's events override belongs to this unique snapshot too (including after Stop).
+            override = self._run_path.with_name(f".{self._run_path.stem}.solaris-sim.jsonc")
+            for path in (override, self._run_path):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as e:
+                    self.proc.append(f"Cannot remove temporary configuration {path}: {e}\n")
+        self._run_path = None
+        self._run_cfg = self._run_text = self._run_source = self._run_choice = None
+
     def run(self):
-        if self.proc.running():
+        if self.proc.running() or not self._prepare_config():
             return
-        if not self.setup.maybe_save():
-            return
-        if self.setup.cfg is None or self.setup.raw is None:
-            QtWidgets.QMessageBox.warning(self, "Simulate", "The config has errors; fix them in the Setup tab first.")
-            return
+        try:
+            self._run_selected()
+        finally:
+            if self.mode is None:
+                self._release_config()
+
+    def _run_selected(self):
         self._dwba_state("")
         self.proc.log.clear()
         use_dwba = self.chk_dwba.isChecked()
@@ -2861,18 +3009,18 @@ class SimulateTab(QtWidgets.QWidget):
             except (ValueError, OSError, KeyError) as e:
                 QtWidgets.QMessageBox.warning(self, "Simulate", str(e))
                 return
-            m = dwbainput.match(self.setup.cfg, chans)
+            m = dwbainput.match(self._run_cfg, chans)
             if not m.usable:
                 self._dwba_state('<span style="color:#ec4647">DWBA not applied: ' + _html(source) +
                                  " has no transfer channel for any enabled reaction. The run uses isotropic θCM and the "
                                  '"weight" numbers.</span>')
                 use_dwba = False
             elif m.needs_decision() or stale:
-                dlg = MatchDialog(m, self.setup.cfg, source, stale, self)
+                dlg = MatchDialog(m, self._run_cfg, source, stale, self)
                 if not dlg.exec() or dlg.action == "cancel":
                     return
                 if dlg.action == "add":
-                    self.dwba_tab.channels.add_rows(dwbainput.missing_channels(m, self.setup.cfg, None))
+                    self.dwba_tab.channels.add_rows(dwbainput.missing_channels(m, self._run_cfg, None))
                     self.request_tab.emit(self.dwba_tab)
                     return
                 if not self._apply(m, dlg.choices, dlg.action == "update"):
@@ -2882,21 +3030,30 @@ class SimulateTab(QtWidgets.QWidget):
     request_tab = QtCore.pyqtSignal(object)        # show this tab (MainWindow)
 
     def _apply(self, m, choices, update):
-        """The dialog's decisions as edits of config.jsonc and the DWBA input (both saved, undoable)."""
-        cfg = self.setup.cfg
+        """Apply DWBA decisions to the selected config, respecting its save/run-only policy."""
+        cfg = self._run_cfg
         ed = self.setup.editor
         try:
-            text, rep = dwbainput.apply_config(ed.toPlainText(), str(self.setup.path), m, cfg, choices, update)
+            text, rep = dwbainput.apply_config(self._run_text, str(self._run_source), m, cfg, choices, update)
+            updated_cfg = configcheck.load_text(text, str(self._run_source))
         except jsonc.Error as e:
             QtWidgets.QMessageBox.warning(self, "Simulate", f"config.jsonc: {e}")
             return False
-        if text != ed.toPlainText():
-            ed.set_text_undoable(text)
-            if not self.setup.save():
+        if text != self._run_text:
+            if self._run_choice == "disk":
+                QtWidgets.QMessageBox.warning(self, "Simulate", "These DWBA decisions require configuration changes. "
+                                              "Choose Run from memory or Save and run to apply them; "
+                                              "Run saved file uses config.jsonc as it is.")
                 return False
-            self.setup.validate()
+            if self._run_choice == "save":
+                ed.set_text_undoable(text)
+                if not self.setup.save():
+                    return False
+                self.setup.validate()
+            self._run_text, self._run_cfg = text, updated_cfg
+            where = "saved; Ctrl+Z in Setup, then Save, undoes" if self._run_choice == "save" else "this run only"
             self.proc.append(f"config.jsonc: {rep['ex']} Ex changed, {rep['levels']} level(s) and "
-                             f"{len(rep['reactions'])} reaction(s) added (saved; Ctrl+Z in Setup, then Save, undoes)\n")
+                             f"{len(rep['reactions'])} reaction(s) added ({where})\n")
         if dwbainput.dwba_edits_needed(m, choices):
             d = self.dwba_tab
             if self.chk_cal.isChecked() and d.in_edited():
@@ -2974,7 +3131,19 @@ class SimulateTab(QtWidgets.QWidget):
         return f"{root.name} is newer than " + " and ".join(s.name for s in srcs)
 
     def _sim(self):
-        cfgp = self.setup.path
+        try:
+            # Keep relative stopping-table paths rooted in the original config folder.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".solsim-run-",
+                                             suffix=".jsonc", dir=self._run_source.parent, delete=False) as f:
+                self._run_path = Path(f.name)
+                f.write(self._run_text)
+        except OSError as e:
+            self._busy(None)
+            self._release_config()
+            QtWidgets.QMessageBox.warning(self, "Simulate", f"Cannot prepare the run configuration:\n{e}")
+            return
+        cfgp = self._run_path
+        self.proc.append(f"Configuration: {self._run_source} ({self._run_choice}; validated snapshot)\n")
         out = Path(self.ed_out.text().strip() or "transfer.root")
         self.out_path = out if out.is_absolute() else cfgp.parent / out
         args = ["sim", cfgp, "--no-plot", "--out", self.out_path, "--events", self.sp_ev.value(), "--seed", self.sp_seed.value()]
@@ -3004,9 +3173,12 @@ class SimulateTab(QtWidgets.QWidget):
                 self._sim()
             else:
                 self.proc.append("The DWBA calculation failed; the simulation does not run.\n")
-        elif code == 0 and self.out_path and self.out_path.is_file():
-            self.prog.setValue(100)
-            self.finished_ok.emit(self.out_path)
+                self._release_config()
+        else:
+            self._release_config()
+            if code == 0 and self.out_path and self.out_path.is_file():
+                self.prog.setValue(100)
+                self.finished_ok.emit(self.out_path)
 
 
 # ================================================================= DWBA tab
@@ -3102,7 +3274,15 @@ class IaeaChannelsDialog(QtWidgets.QDialog):
         if reactions:
             QtCore.QTimer.singleShot(0, self.load)
 
+    def done(self, result):
+        self._closed = True
+        if self._worker is not None:
+            self._worker.cancel()
+        super().done(result)
+
     def load(self):
+        if self._worker is not None or getattr(self, "_closed", False):
+            return
         import nucdata
         rx = self.cmb_rx.currentText().strip()
         m = dwbainput._RX.fullmatch(rx)
@@ -3121,6 +3301,8 @@ class IaeaChannelsDialog(QtWidgets.QDialog):
         def job():
             info = {}
             lv = nucdata.iaea_levels(A, Z, mt, cache=cache, info=info)
+            if QtCore.QThread.currentThread().isInterruptionRequested():
+                return None
             try:                                       # target gs Jpi: for gs-spin and the parity of the guess
                 tl = nucdata.iaea_levels(At, Zt, mt, cache=cache)
                 gs = min(tl, key=lambda L: L.Ex).jp if tl else ""
@@ -3939,6 +4121,10 @@ class GateError(ValueError):
     pass
 
 
+class ResultReadError(RuntimeError):
+    pass
+
+
 def gate_branches(expr):
     """Names a TTree-style cut uses."""
     return set(re.findall(r"[A-Za-z_]\w*", expr)) - {"abs", "sqrt", "TMath", "Abs", "Sqrt", "and", "or", "not"}
@@ -4084,6 +4270,9 @@ class SimResultTab(QtWidgets.QWidget):
         self.checker = checker              # CheckerEditor
         self.chk = None                     # last valid SimCheckerConfig
         self.path = None
+        self._file = None
+        self.tree = None
+        self.branches = set()
         self.data = None
         self.dirty = False
         bar = QtWidgets.QHBoxLayout()
@@ -4136,14 +4325,44 @@ class SimResultTab(QtWidgets.QWidget):
         if f:
             self.load(f)
 
+    def _clear_result(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        self.tree = None
+        self.branches = set()
+        self.data = None
+        self.cfg = None
+        self.reactions, self.hit_meaning, self.levels = {}, {}, {}
+        self.inR = self.sel = None
+        self.pad_errors = []
+        self.dirty = False
+        self.cmb.blockSignals(True)
+        self.cmb.clear()
+        self.cmb.blockSignals(False)
+        self.lbl.clear()
+        self.info.clear()
+        self.plot.fig.clear()
+        self.plot.remember_view()
+        self.plot.toolbar.update()
+        self.plot.canvas.draw_idle()
+
+    def _result_error(self, error):
+        self._clear_result()
+        message = f"Cannot display {self.path}:\n{error}\nRegenerate the simulation output or reload it."
+        self.lbl.setText(f"{self.path} — result unavailable")
+        self.info.setPlainText(message)
+
     def load(self, path):
         import uproot
-        path = Path(path)
+        cur = self.cmb.currentData()
+        self._clear_result()
+        self.path = path = Path(path).resolve()
         try:
-            f = uproot.open(path)
+            self._file = f = uproot.open(path)
             self.tree = f["tree"]
             self.branches = set(self.tree.keys())
-            self.data = self.tree.arrays([b for b in ("hit", "rID", "ExID") if b in self.branches], library="np")
+            self.data = self.tree.arrays(["hit", "rID", "ExID"], library="np")
 
             def lines(name):
                 return [str(x).rstrip("\n") for x in f[name].member("fLines")] if name in f else []
@@ -4170,12 +4389,10 @@ class SimResultTab(QtWidgets.QWidget):
             except Exception:
                 self.cfg = None
         except Exception as e:
-            QtWidgets.QMessageBox.warning(self, "Sim Result", f"Cannot read {path}:\n{e}")
+            self._result_error(e)
             return
-        self.path = path.resolve()
         self.lbl.setText(f"{self.path}   ({len(self.data['hit']):,} events)"
                          + ("" if self.cfg else "   — its config could not be read: no detector geometry"))
-        cur = self.cmb.currentData()
         self.cmb.blockSignals(True)
         self.cmb.clear()
         for k, name in sorted(self.reactions.items()):
@@ -4192,7 +4409,10 @@ class SimResultTab(QtWidgets.QWidget):
         if name not in self.branches:
             return None
         if name not in self.data:
-            self.data.update(self.tree.arrays([name], library="np"))
+            try:
+                self.data.update(self.tree.arrays([name], library="np"))
+            except Exception as e:
+                raise ResultReadError(f'Cannot read branch "{name}": {e}') from e
         return self.data[name]
 
     # ---- drawing
@@ -4209,12 +4429,20 @@ class SimResultTab(QtWidgets.QWidget):
             g = eval_gate(c.gate, self.data)
         except GateError as e:
             self.info.setPlainText(f"gate in simChecker.jsonc: {e}")
+            self.plot.remember_view()
             self.plot.canvas.draw_idle()
             return
-        inR = self.data["rID"] == r
-        self.inR = inR                         # every event of the reaction (pHitID is not gated)
-        self.sel = g & inR
-        ctx = self._context(r)
+        except Exception as e:
+            self._result_error(e)
+            return
+        try:
+            inR = self.data["rID"] == r
+            self.inR = inR                     # every event of the reaction (pHitID is not gated)
+            self.sel = g & inR
+            ctx = self._context(r)
+        except Exception as e:
+            self._result_error(e)
+            return
         rows, cols = len(c.canvas), len(c.canvas[0])
         self.pad_errors = []
         for i in range(rows):
@@ -4223,6 +4451,9 @@ class SimResultTab(QtWidgets.QWidget):
                 name = c.canvas[i][j]
                 try:
                     self._pad(ax, name, ctx)
+                except ResultReadError as e:
+                    self._result_error(e)
+                    return
                 except Exception as e:          # one bad pad must not hide the others
                     self.pad_errors.append(f"{name}: {e!r}")
                     ax.clear()
@@ -4265,7 +4496,7 @@ class SimResultTab(QtWidgets.QWidget):
                 zs = [v for p in kinematics.detector_spans(A) for v in p]
                 for Ex in levels:
                     zz, ee = K.ez_curve(Ex, A.perp, n=100)
-                    m = (zz >= min(zs) - 50) & (zz <= max(zs) + 50)
+                    m = (zz >= min(zs) - 50) & (zz <= max(zs) + 50) & np.isfinite(ee)
                     if m.any():
                         eMax = max(eMax, float(ee[m].max()))
         eMax = math.ceil((eMax if eMax > 0 else 10) * 1.1)
@@ -4273,6 +4504,7 @@ class SimResultTab(QtWidgets.QWidget):
             thMax = self.chk.thetaCMMax_deg
         else:
             th = self.get("thetaCM")[self.sel]
+            th = th[np.isfinite(th)]
             thMax = min(180.0, 10 * math.ceil(float(th.max()) / 10 + 1e-9)) if len(th) else 50.0
         heavy = (R.heavyA, R.heavyZ) if R else None
         return {"name": self.reactions.get(r, f"rID {r}"), "R": R, "arrays": arrays, "levels": levels,
@@ -4379,15 +4611,15 @@ class SimResultTab(QtWidgets.QWidget):
             for k, o in enumerate(("E", "XY", "EXY")):
                 if o not in opts:
                     continue
-                what, need = EXCAL_VARIANTS[o]
+                what, _ = EXCAL_VARIANTS[o]
                 v = G("ExCal_" + o)
                 if v is None:
-                    notes.append(f"ExCal_{o}: not in file (needs {need})")
+                    notes.append(f"ExCal_{o}: not valid")
                     continue
                 draw(v[self.sel], SERIES[k + 1], f"ExCal_{o} ({what})")
             if opts:
-                ax.legend(fontsize=7 if not do_fit else 6, loc="upper right", title="\n".join(notes) or None,
-                          title_fontsize=6)
+                ax.legend(fontsize=9, loc="upper right", title="\n".join(notes) or None,
+                          title_fontsize=9)
                 ax.set_ylim(top=ax.get_ylim()[1] * 1.6)   # headroom for the legend
             ax.set_xlim(lo, hi)
             ax.set_title("calculated Ex [gated]")
@@ -4659,7 +4891,7 @@ class LevelsTab(QtWidgets.QWidget):
 
     # ---- IAEA, one nucleus at a time in a thread
     def _load_next(self):
-        if self._worker is not None:
+        if self._worker is not None or getattr(self.window(), "_closing", False):
             return
         todo = [az for az in self.nuclei() if az not in self.iaea]
         if not todo:
@@ -5403,6 +5635,8 @@ class ElasticTab(QtWidgets.QWidget):
     def write_config(self):
         if self.setup is None or self.cfg is None:
             return
+        if not self.setup.require_valid():
+            return
         ed = self.setup.editor
         text = ed.toPlainText()
         try:
@@ -5629,6 +5863,8 @@ class RecoilTab(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, "Write to config.jsonc", str(e))
             return
         if new != text:
+            if not self.setup.require_valid():
+                return
             ed.set_text_undoable(new)
             self.setup.save()
             self._vals_cfg = None
@@ -5793,6 +6029,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setup.config_changed.connect(self._config_changed)
         self.setup.path_changed.connect(self._path_changed)
         self.setup.editor.document().modificationChanged.connect(lambda _: (self._title(), self.kin._update_status()))
+        self._closing = False
+        self.sim.proc.done.connect(self._finish_close)
+        self.dwba.proc.done.connect(self._finish_close)
         self.sim.finished_ok.connect(self._sim_done)
         self.sim.request_tab.connect(self.tabs.setCurrentWidget)
         self.dwba.use_in_sim.connect(self._use_dwba)
@@ -5829,17 +6068,47 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sim.use_dwba(root)
         self.tabs.setCurrentWidget(self.sim)
 
+    def _finish_close(self, code=0):
+        if self._closing and not (self.sim.proc.running() or self.dwba.proc.running() or background_busy(self)):
+            QtCore.QTimer.singleShot(0, self.close)
+
     def closeEvent(self, ev):
-        if self.sim.proc.running() or self.dwba.proc.running():
+        running = self.sim.proc.running() or self.dwba.proc.running() or background_busy(self)
+        if self._closing:
+            if running:
+                ev.ignore()
+            else:
+                if hasattr(self, "_close_timer"):
+                    self._close_timer.stop()
+                self.res._clear_result()
+                ev.accept()
+            return
+        if running:
             r = QtWidgets.QMessageBox.question(self, "SolSim", "A run is still going. Stop it and quit?")
             if r != QtWidgets.QMessageBox.StandardButton.Yes:
                 ev.ignore()
                 return
-            self.sim.proc.stop()
-            self.dwba.proc.stop()
         if not (self.setup.maybe_save() and self.dwba.maybe_save() and self.sim.checker.maybe_save()):
             ev.ignore()
             return
+        if self.sim.proc.running() or self.dwba.proc.running() or background_busy(self):
+            self._closing = True
+            self.tabs.setEnabled(False)
+            for worker in tuple(Worker.active):
+                if worker.window is self:
+                    worker.cancel()
+            opt = getattr(self, "opt", None)
+            if opt is not None:
+                opt._shutdown = True
+                opt.stop()
+            self.sim.proc.stop()
+            self.dwba.proc.stop()
+            self._close_timer = QtCore.QTimer(self, interval=50)
+            self._close_timer.timeout.connect(self._finish_close)
+            self._close_timer.start()
+            ev.ignore()
+            return
+        self.res._clear_result()
         ev.accept()
 
 
