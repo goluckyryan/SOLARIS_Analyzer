@@ -18,6 +18,7 @@ from pathlib import Path
 
 import configcheck
 import configedit
+import fileio
 import jsonc
 
 _HERE = Path(__file__).resolve().parent
@@ -120,9 +121,7 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", echo
                     text, rep = dwbainput.apply_config(config.read_text(encoding="utf-8"), str(config), m, cfg,
                                                        choices, True)
                     if rep["levels"] or rep["reactions"]:
-                        tmpw = config.with_name(config.name + ".tmp")
-                        tmpw.write_text(text, encoding="utf-8")
-                        tmpw.replace(config)
+                        fileio.replace_text(config, text)
                         echo(f"--sync-config: {rep['levels']} level(s) and {len(rep['reactions'])} reaction(s) "
                              f"added to {config.name}")
                         cfg = configcheck.load_file(config)
@@ -131,16 +130,8 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", echo
                 if why:
                     raise RunError(f"DWBA: {why} (resolve it in SolSim's Simulate dialog or in the DWBA file)")
 
-    run_config, tmp = config, None
-    if events is not None:
-        if events < 1:
-            raise RunError("--events must be >= 1")
-        text = config.read_text(encoding="utf-8")
-        if jsonc.loads(text, str(config))["simulation"]["events"] != events:
-            text = configedit.set_value(text, str(config), ["simulation", "events"], str(events))
-            tmp = workdir / f".{config.stem.lstrip('.')}.solaris-sim.jsonc"
-            tmp.write_text(text, encoding="utf-8")
-            run_config = tmp
+    if events is not None and events < 1:
+        raise RunError("--events must be >= 1")
 
     dwba_path = str(dwba_root) if dwba_root else ""
 
@@ -155,17 +146,47 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", echo
     out = Path(out)
     out = out if out.is_absolute() else workdir / out
 
-    try:
-        build("SimTransfer", echo=echo)
-        cmd = [repo_root() / "cleopatra" / "SimTransfer", run_config.name, dwba_path, out, "0"]
-        if seed is not None:
-            cmd.append(str(seed))
-        _run(cmd, workdir, echo)
-    finally:
-        if tmp is not None and tmp.exists():
-            tmp.unlink()
+    # Every check is done: only now may a temporary config exist, and it is removed on every exit,
+    # including SIGTERM (SolSim's Stop), which _terminate_raises turns into an exception.
+    run_config, tmp = config, None
+    with _terminate_raises():
+        try:
+            if events is not None:
+                text = config.read_text(encoding="utf-8")
+                if jsonc.loads(text, str(config))["simulation"]["events"] != events:
+                    text = configedit.set_value(text, str(config), ["simulation", "events"], str(events))
+                    tmp = fileio.temp_file(workdir, f".{config.stem.lstrip('.')}.solaris-sim-", ".jsonc", text)
+                    run_config = tmp
+            build("SimTransfer", echo=echo)
+            cmd = [repo_root() / "cleopatra" / "SimTransfer", run_config.name, dwba_path, out, "0"]
+            if seed is not None:
+                cmd.append(str(seed))
+            _run(cmd, workdir, echo)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     return out
+
+
+class _terminate_raises:
+    """While active (main thread only), SIGTERM raises KeyboardInterrupt so finally blocks run."""
+
+    def __enter__(self):
+        import signal
+        import threading
+        self._old = None
+        if threading.current_thread() is threading.main_thread():
+            def stop(signum, frame):
+                raise KeyboardInterrupt("terminated")
+            self._old = signal.signal(signal.SIGTERM, stop)
+        return self
+
+    def __exit__(self, *exc):
+        if self._old is not None:
+            import signal
+            signal.signal(signal.SIGTERM, self._old)
+        return False
 
 
 # ------------------------------------------------------------------ DWBA

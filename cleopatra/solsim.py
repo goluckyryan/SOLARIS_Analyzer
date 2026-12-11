@@ -36,7 +36,6 @@ import math
 import os
 import re
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -58,13 +57,13 @@ from matplotlib.figure import Figure                                            
 
 import configcheck   # noqa: E402
 import configedit    # noqa: E402
+import fileio        # noqa: E402
 import jsonc         # noqa: E402
 import elum          # noqa: E402
 import recoil        # noqa: E402
 import optimize      # noqa: E402
 import kinematics    # noqa: E402
 
-np.seterr(all="ignore")
 SOLARIS_CLI = REPO / "armory" / "Solaris"
 
 # ---------------------------------------------------------------- plot style
@@ -476,7 +475,7 @@ class Worker(QtCore.QThread):
 def background_busy(window):
     opt = getattr(window, "opt", None)
     return (any(w.window is window for w in Worker.active)
-            or (opt is not None and opt._job is not None))
+            or (opt is not None and (opt._job is not None or opt._el_job is not None)))
 
 
 class ProcessLog(QtWidgets.QWidget):
@@ -680,9 +679,7 @@ class SetupTab(QtWidgets.QWidget):
 
     def _write(self, path):
         try:
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(self.editor.toPlainText(), encoding="utf-8")
-            tmp.replace(path)
+            fileio.replace_text(path, self.editor.toPlainText())
         except OSError as e:
             QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {path}:\n{e.strerror}")
             return False
@@ -787,6 +784,34 @@ def _html(s):
 TH_RZ = 10.0     # default thetaCM [deg] of a level's orbits on the Kinematics r-z plot
 
 
+class _ElumCancelled(Exception):
+    pass
+
+
+def _elum_positions(P, s, ev, g, zs, theta_max, step):
+    """OptimizeTab's elum search, GUI-free (runs on a thread): (rows of P.elum_scan, [(z, elum.seen)] of
+    the beam's elastic scattering on the target isotope at the allowed positions with sigma > 0)."""
+    rows = P.elum_scan(s, g, zs, ev, progress=lambda k, n: step(k, n, "positions checked"))
+    c = P.config_for(s)
+    chans = [R for R in configcheck.elastic_channels(c) if (R.targetA, R.targetZ) == (c.targetA, c.targetZ) and R.bi == 0]
+    show = []
+    if chans:
+        R = chans[0]
+        K = kinematics.Kinematics(c, R)
+        sign = 1 if c.B_T > 0 else -1
+        ok = [row for row in rows if row["allowed"]]
+        for k, row in enumerate(ok):
+            step(k, len(ok), "elastic scattering at the allowed positions")
+            g2 = copy.copy(g)
+            g2.pos = row["z"]
+            sc = elum.scan(K, g2, c.bore_mm, sign)
+            sc["frac"] = np.where(sc["th"] < theta_max, sc["frac"], 0.0)
+            rr = elum.seen(K, sc, R.beamZ, R.targetZ)
+            if rr["sigma"] > 0:
+                show.append((row["z"], rr))
+    return rows, show
+
+
 class OptimizeTab(QtWidgets.QWidget):
     """Setup optimization (greatPlan.md S11): the field, beam energy, array positions and recoil-detector
     position that maximize the forward-weighted thetaCM coverage of the picked levels (light on an array and
@@ -812,6 +837,9 @@ class OptimizeTab(QtWidgets.QWidget):
         self._job = None                # running thread state
         self.poll = QtCore.QTimer(self, interval=100)
         self.poll.timeout.connect(self._poll)
+        self._el_job = None             # the elum position search (find_elum), like _job
+        self.el_poll = QtCore.QTimer(self, interval=100)
+        self.el_poll.timeout.connect(self._poll_elum)
 
         def dspin(lo, hi, step, dec, suffix, value, tip=""):
             w = QtWidgets.QDoubleSpinBox()
@@ -949,7 +977,7 @@ class OptimizeTab(QtWidgets.QWidget):
         self.cmb_el.currentTextChanged.connect(self._el_type)
         self.b_el = QtWidgets.QPushButton("Find elum positions")
         self.b_el.setEnabled(False)
-        self.b_el.clicked.connect(self.find_elum)
+        self.b_el.clicked.connect(lambda: self.find_elum())
         self.lbl_el = QtWidgets.QLabel()
         self.lbl_el.setWordWrap(True)
         self.bar_el = QtWidgets.QProgressBar()
@@ -1194,6 +1222,7 @@ class OptimizeTab(QtWidgets.QWidget):
     def stop(self):
         if self._job is not None:
             self._job["cancel"] = True
+        self._cancel_elum()
 
     def _poll(self):
         job = self._job
@@ -1566,6 +1595,7 @@ class OptimizeTab(QtWidgets.QWidget):
         return g
 
     def _clear_elum(self, *_):
+        self._cancel_elum()                 # its result would belong to the old setup
         self._elum_track_cache = None
         self.elum_rows = []
         self._el_show = []
@@ -1612,8 +1642,10 @@ class OptimizeTab(QtWidgets.QWidget):
                               "Elastic paths ignore interception by the arrays and recoil detector.")
         self._clear_elum()
 
-    def find_elum(self):
-        if self.selected is None:
+    def find_elum(self, wait=False):
+        """Search elum positions on a thread (audit P2: no event pumping); _poll_elum shows the result.
+        wait: block until done (tests)."""
+        if self.selected is None or self._el_job is not None or getattr(self.window(), "_closing", False):
             return
         P = self.problem
         _, s, ev = self.selected
@@ -1622,41 +1654,61 @@ class OptimizeTab(QtWidgets.QWidget):
         dz = self.sp_elz.value()
         z0 = max(g.blockerGap + 1, 10.0) if g.type != "stub" else 10.0
         zs = np.arange(dz * math.ceil(max(z0, m1) / dz), m2 + 1e-9, dz)        # on multiples of the step
-        self.b_el.setEnabled(False)
-        self.bar_el.setVisible(True)
+        theta_max = self.ELUM_THETA_CM_MAX
+        job = {"k": 0, "n": 1, "what": "positions checked", "cancel": False, "stale": False,
+               "result": None, "error": None}
 
         def step(k, n, what):
-            self.bar_el.setMaximum(max(n, 1))
-            self.bar_el.setValue(k)
-            self.bar_el.setFormat(f"{what}: %v / %m")
-            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-        try:
-            self._find_elum(P, s, ev, g, zs, step)
-        finally:
-            self.bar_el.setVisible(False)
-            self.b_el.setEnabled(self.selected is not None)
+            if job["cancel"]:
+                raise _ElumCancelled()
+            job.update(k=k, n=n, what=what)
 
-    def _find_elum(self, P, s, ev, g, zs, step):
-        rows = P.elum_scan(s, g, zs, ev, progress=lambda k, n: step(k, n, "positions checked"))
+        def work():
+            try:
+                job["result"] = _elum_positions(P, s, ev, g, zs, theta_max, step)
+            except _ElumCancelled:
+                job["stale"] = True
+            except Exception as e:          # shown in the elum label
+                job["error"] = repr(e)
+        self._el_job = job
+        self.b_el.setEnabled(False)
+        self.bar_el.setVisible(True)
+        th = threading.Thread(target=work, daemon=True)
+        job["thread"] = th
+        th.start()
+        if wait:
+            th.join()
+            self._poll_elum()
+        else:
+            self.el_poll.start()
+
+    def _poll_elum(self):
+        job = self._el_job
+        if job is None:
+            self.el_poll.stop()
+            return
+        self.bar_el.setMaximum(max(job["n"], 1))
+        self.bar_el.setValue(job["k"])
+        self.bar_el.setFormat(f"{job['what']}: %v / %m")
+        if job["thread"].is_alive():
+            return
+        self.el_poll.stop()
+        self._el_job = None
+        self.bar_el.setVisible(False)
+        self.b_el.setEnabled(self.selected is not None)
+        if getattr(self, "_shutdown", False) or job["stale"]:
+            return
+        if job["error"]:
+            self.lbl_el.setText(f'<span style="color:#ec4647">elum search failed: {job["error"]}</span>')
+            return
+        self._show_elum(*job["result"])
+
+    def _cancel_elum(self):
+        if self._el_job is not None:
+            self._el_job.update(cancel=True, stale=True)
+
+    def _show_elum(self, rows, show):
         self.elum_rows = rows
-        # the beam's elastic scattering on the target isotope, at the allowed positions
-        c = P.config_for(s)
-        chans = [R for R in configcheck.elastic_channels(c) if (R.targetA, R.targetZ) == (c.targetA, c.targetZ) and R.bi == 0]
-        show = []
-        if chans:
-            R = chans[0]
-            K = kinematics.Kinematics(c, R)
-            sign = 1 if c.B_T > 0 else -1
-            ok = [row for row in rows if row["allowed"]]
-            for k, row in enumerate(ok):
-                step(k, len(ok), "elastic scattering at the allowed positions")
-                g2 = copy.copy(g)
-                g2.pos = row["z"]
-                sc = elum.scan(K, g2, c.bore_mm, sign)
-                sc["frac"] = np.where(sc["th"] < self.ELUM_THETA_CM_MAX, sc["frac"], 0.0)
-                rr = elum.seen(K, sc, R.beamZ, R.targetZ)
-                if rr["sigma"] > 0:
-                    show.append((row["z"], rr))
         accepted_z = {z for z, _ in show}
         iv = optimize.intervals([dict(row, allowed=row["z"] in accepted_z) for row in rows])
         gate = f"θCM < {self.ELUM_THETA_CM_MAX:g}°"
@@ -1755,11 +1807,14 @@ class OptimizeTab(QtWidgets.QWidget):
         except (jsonc.Error, KeyError, IndexError) as e:
             QtWidgets.QMessageBox.warning(self, "Write to config.jsonc", str(e))
             return
+        saved = True
         if new != text:
             ed.set_text_undoable(new)
-            self.setup.save()
+            saved = self.setup.save()
             self.setup.validate()
-        self.status.setText(self.status.text().split(" — written")[0] + " — written to config.jsonc (saved)")
+        self.status.setText(self.status.text().split(" — written")[0]
+                            + (" — written to config.jsonc (saved)" if saved else
+                               " — written to the Setup editor, but saving config.jsonc FAILED"))
 
 
 class KinematicsTab(QtWidgets.QWidget):
@@ -2934,9 +2989,7 @@ class CheckerEditor(QtWidgets.QWidget):
 
     def save(self):
         try:
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(self.editor.toPlainText(), encoding="utf-8")
-            tmp.replace(self.path)
+            fileio.replace_text(self.path, self.editor.toPlainText())
         except OSError as e:
             QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {self.path}:\n{e.strerror}")
             return False
@@ -3364,13 +3417,10 @@ class SimulateTab(QtWidgets.QWidget):
 
     def _release_config(self):
         if self._run_path is not None:
-            # The CLI's events override belongs to this unique snapshot too (including after Stop).
-            override = self._run_path.with_name(f".{self._run_path.stem.lstrip('.')}.solaris-sim.jsonc")
-            for path in (override, self._run_path):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError as e:
-                    self.proc.append(f"Cannot remove temporary configuration {path}: {e}\n")
+            try:
+                self._run_path.unlink(missing_ok=True)
+            except OSError as e:
+                self.proc.append(f"Cannot remove temporary configuration {self._run_path}: {e}\n")
         self._run_path = None
         self._run_cfg = self._run_text = self._run_source = self._run_choice = None
 
@@ -3539,14 +3589,16 @@ class SimulateTab(QtWidgets.QWidget):
     def _sim(self):
         try:
             cfgp = self._run_source
-            if cfgp.read_text(encoding="utf-8") != self._run_text:
-                # Only run-only edits or disk changes during DWBA need a snapshot.
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".solsim-run-",
-                                                 suffix=".jsonc", dir=cfgp.parent, delete=False) as f:
-                    self._run_path = Path(f.name)
-                    f.write(self._run_text)
+            text = self._run_text
+            events = self._run_options["events"]
+            if jsonc.loads(text, str(cfgp)).get("simulation", {}).get("events") != events:
+                # The events override goes into this run's own snapshot: no CLI temporary file (audit A6).
+                text = configedit.set_value(text, str(cfgp), ["simulation", "events"], str(events), add=True)
+            if cfgp.read_text(encoding="utf-8") != text:
+                # Only run-only edits, an events override or disk changes during DWBA need a snapshot.
+                self._run_path = fileio.temp_file(cfgp.parent, ".solsim-run-", ".jsonc", text)
                 cfgp = self._run_path
-        except OSError as e:
+        except (OSError, jsonc.Error) as e:
             self._busy(None)
             self._release_config()
             QtWidgets.QMessageBox.warning(self, "Simulate", f"Cannot prepare the run configuration:\n{e}")
@@ -3555,8 +3607,7 @@ class SimulateTab(QtWidgets.QWidget):
         self.proc.append(f"Configuration: {self._run_source} ({self._run_choice}; {kind})\n")
         out = Path(self.ed_out.text().strip() or "transfer.root")
         self.out_path = out if out.is_absolute() else cfgp.parent / out
-        args = ["sim", cfgp, "--out", self.out_path,
-                "--events", self._run_options["events"], "--seed", self._run_options["seed"]]
+        args = ["sim", cfgp, "--out", self.out_path, "--seed", self._run_options["seed"]]
         if self._use:
             args += ["--dwba", self.ed_dwba.text().strip() or "DWBA.root"]
         self._busy("sim")
@@ -4027,7 +4078,8 @@ class ChannelTable(QtWidgets.QWidget):
         self.synced = [dict(c) for c in self.rows]          # what the text is about to hold
         if new != ed.toPlainText():
             ed.set_text_undoable(new)
-        self.tab.save()
+        if not self.tab.save():
+            return
         self.follow(ed.toPlainText())
         self.written.emit()
 
@@ -4303,7 +4355,7 @@ class DwbaTab(QtWidgets.QWidget):
             return False
         f = self._output(".in")
         try:
-            f.write_text(self.in_editor.toPlainText())
+            fileio.replace_text(f, self.in_editor.toPlainText())
         except OSError as e:
             QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {f}:\n{e.strerror}")
             return False
@@ -4449,7 +4501,7 @@ class DwbaTab(QtWidgets.QWidget):
 
     def save(self):
         try:
-            self.path.write_text(self.editor.toPlainText())
+            fileio.replace_text(self.path, self.editor.toPlainText())
         except OSError as e:
             QtWidgets.QMessageBox.warning(self, "SolSim", f"Cannot write {self.path}:\n{e.strerror}")
             return False
@@ -4463,8 +4515,10 @@ class DwbaTab(QtWidgets.QWidget):
             return
         f, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save DWBA input as", str(self.path))
         if f:
-            self.path = Path(f).resolve()
-            self.save()
+            old, self.path = self.path, Path(f).resolve()
+            if not self.save():
+                self.path = old
+                return
             self.load_in(force=True)
             self._files_state()
             self.plot_xsec()
@@ -5687,6 +5741,7 @@ class ElasticTab(QtWidgets.QWidget):
         self.result = None
         self._cur_type, self._by_type = "disk", {}     # type -> {"pos": mm, "thk": um} last set for it
         self._si = {}                                   # (A, Z) -> elum.RangeTable in Si (pycatima), or None
+        self._scan_cache = None               # (cfg, {key: (channel, compute() result)}): see _cached_scan
         self.dirty = True                     # computed when shown (the scans take a moment)
         self.timer = QtCore.QTimer(self, singleShot=True, interval=150)
         self.timer.timeout.connect(self.redraw)
@@ -5922,6 +5977,25 @@ class ElasticTab(QtWidgets.QWidget):
         s = elum.scan(K, g, self.cfg.bore_mm, self._sign(), step=step, nphi=nphi)
         return K, s, elum.seen(K, s, R.beamZ, R.targetZ)
 
+    SCAN_CACHE = 64     # scans kept: the drawn one and the position table's, for a few settings
+
+    def _cached_scan(self, R, g, nphi=None):
+        """compute(R, g, nphi), reused while config, channel and geometry are unchanged. The Si thickness
+        and "deposited energy" only change the deposits, not which thetaCM reach the elum (audit P2).
+        A new config object (every Setup change) empties the cache."""
+        if self._scan_cache is None or self._scan_cache[0] is not self.cfg:
+            self._scan_cache = (self.cfg, {})
+        cache = self._scan_cache[1]
+        key = (id(R), nphi, tuple(sorted((k, repr(v)) for k, v in vars(g).items() if k != "thickness")))
+        hit = cache.get(key)
+        if hit is not None and hit[0] is R:
+            return hit[1]
+        out = self.compute(R, g, nphi=nphi)
+        if len(cache) >= self.SCAN_CACHE:
+            cache.pop(next(iter(cache)))
+        cache[key] = (R, out)
+        return out
+
     # ---- drawing
     def redraw(self):
         self.dirty = False
@@ -5936,7 +6010,7 @@ class ElasticTab(QtWidgets.QWidget):
         self.note.setText(f"config.jsonc: elum {state}." + (" The elum below differs from it." if self._edited() else ""))
         R = self.channels[max(self.cmb.currentIndex(), 0)]
         g = self.geometry()
-        K, s, r = self.compute(R, g)
+        K, s, r = self._cached_scan(R, g)
         self.result = (R, g, K, s, r)
         H = K.heavy(0.0, s["th"])
         hit = s["frac"] > 0
@@ -6129,7 +6203,7 @@ class ElasticTab(QtWidgets.QWidget):
             g = self.geometry(pos=z)
             if z <= 0 or (g.type != "stub" and g.blockerGap >= z):
                 continue
-            K, s, r = self.compute(R, g, nphi=120 if g.type == "stub" else None)
+            K, s, r = self._cached_scan(R, g, nphi=120 if g.type == "stub" else None)
             hit = s["frac"] > 0
             turns = float(np.nanmean(s["turns"][hit])) if hit.any() else float("nan")
             rows.append((z, r["th"][0], r["th"][1], r["sigma"], r["e"][0], r["e"][1], turns, r["sigma"] * 1e-27 * pps * nt,
@@ -6182,6 +6256,7 @@ class RecoilTab(QtWidgets.QWidget):
         self.setup = None
         self.tables = None
         self.bands = []                       # [(reaction index, R, Ex, band dict)]
+        self._band_cache = None               # (cfg, tables, control values, bands): see _cached_bands
         self.dirty = True
         self.timer = QtCore.QTimer(self, singleShot=True, interval=150)
         self.timer.timeout.connect(self.redraw)
@@ -6333,6 +6408,17 @@ class RecoilTab(QtWidgets.QWidget):
                 out.append((f"el{k}", R, 0.0, recoil.band(self.cfg, R, 0.0, *args)))
         return out
 
+    def _cached_bands(self):
+        """compute(), reused while its physical inputs are unchanged: the x-axis choice is display only
+        (audit P2). A new config object (every Setup change) or new stopping tables always recompute."""
+        key = (self.sp_dE.value(), self.sp_E.value(), self.chk_tgt.isChecked(), self.chk_el.isChecked())
+        hit = self._band_cache
+        if hit is not None and hit[0] is self.cfg and hit[1] is self.tables and hit[2] == key:
+            return hit[3]
+        bands = self.compute()
+        self._band_cache = (self.cfg, self.tables, key, bands)
+        return bands
+
     @staticmethod
     def label(key, R):
         return f"{R.name} elastic: scattered beam" if isinstance(key, str) else f"{R.name} → {R.name.split(')')[-1]}"
@@ -6350,7 +6436,7 @@ class RecoilTab(QtWidgets.QWidget):
         self.gb.setTitle(f"Si ΔE–E telescope (recoil detector @ z = {c.recoil_pos:g} mm, "
                          f"r = {c.recoil_innerR:g}–{c.recoil_outerR:g} mm)")
         try:
-            self.bands = self.compute()
+            self.bands = self._cached_bands()
         except ImportError:
             self.note.setText('<span style="color:#ec4647">needs pycatima</span> (pip install pycatima)')
             self.plot.canvas.draw_idle()

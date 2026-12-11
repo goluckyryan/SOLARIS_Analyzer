@@ -294,9 +294,8 @@ def iaea_levels(A, Z, mt, refresh=False, offline=False, timeout=TIMEOUT_S, cache
         if not text.strip() or not text.lstrip().startswith("z,"):
             raise IAEAError(f"{nuclide}: unexpected answer from IAEA LiveChart: {text[:120]!r}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        import fileio
+        fileio.replace_text(path, text)
         if info is not None:
             info["fetched"] = True
 

@@ -24,6 +24,7 @@ import math
 from pathlib import Path
 
 import configcheck
+import fileio
 import nucdata
 
 E_MIN_U = 0.01          # MeV/u: CATIMA's range is measured from ~0.001 MeV/u; below 10 keV/u ions stop in nm
@@ -123,9 +124,7 @@ def make_tables(config, force=False, echo=print):
             "# columns: E[MeV]  dE/dx[MeV/(mg/cm2)]  range[mg/cm2]  ang_power[rad^2/(mg/cm2)]  E_strag[MeV^2/(mg/cm2)]",
         ]
         lines += [f"{e:.6e} {s:.6e} {r:.6e} {a:.6e} {v:.6e}" for e, s, r, a, v in rows]
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        fileio.replace_text(path, "\n".join(lines) + "\n")
         echo(f"  written {rel}   ({len(rows)} energies, {rows[0][0]:.3g} - {rows[-1][0]:.4g} MeV)")
         written.append(path)
     return written

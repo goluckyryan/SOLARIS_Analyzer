@@ -62,6 +62,10 @@ usage: {C}Solaris <command> [options]{N}        {C}Solaris help <command>{N}   f
   {C}solsim{N} [config.jsonc]                     the simulation GUI: edit + validate the config, kinematics
                                             plots, run sim / dwba, look at the results
 
+{H}Test data{N}
+  {C}gen{N} [transfer.root] [--toy N]              synthetic run as the DAQ's .sol files (one per board of Mapping.h)
+       [--out-dir D] [--run R] [--format F]       + a truth file; for testing the event builders and Monitor
+
 {H}Coming with the data-analysis track{N} {D}(greatPlan.md, not available yet){N}
 {D}  run RUN... [--trace fit] [--monitor]      build + sort runs (replaces Process_Run / Process_MultiRuns)
   download RUN                              copy runs from the DAQ (replaces Process_Download)
@@ -102,6 +106,9 @@ def cmd_sim(args):
     except (jsonc.Error, simrun.RunError) as e:
         print(f"{RED}ERR{NC} {e}")
         return 1
+    except KeyboardInterrupt:
+        print(f"{RED}stopped{NC}")
+        return 130
     print(f"{GREEN}done{NC} {out}   (view: Solaris solsim, Sim Result tab)")
     return 0
 
@@ -143,12 +150,30 @@ def cmd_dwba(args):
     return 0
 
 
+def cmd_gen(args):
+    import solgen
+    try:
+        opt = solgen.resolve(args)
+        print(f"Solaris gen: {'toy ' + str(opt.toy) if opt.toy else opt.source} -> {opt.out_dir}/  "
+              f"(mapping {opt.mapping}, format {opt.format})")
+        files = solgen.generate(opt)
+    except (solgen.GenError, jsonc.Error) as e:
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    for f in files:
+        print(f"  {f}")
+    print(f"{GREEN}done{NC} truth: {opt.out_dir}/{opt.exp}_{opt.run:03d}_truth.npz, record: _solgen.json")
+    return 0
+
+
 def cmd_solsim(args):
     try:
         import solsim
     except ImportError as e:
-        print(f"{RED}ERR{NC} SolSim needs PyQt6 and matplotlib ({e}); run ./initialSetup, or: "
-              f".venv/bin/pip install -r requirements.txt")
+        # Name the module that is really missing (it may be numpy, uproot, ... not only the GUI ones).
+        missing = getattr(e, "name", None) or str(e)
+        print(f"{RED}ERR{NC} SolSim cannot start: Python module '{missing}' is missing or broken ({e}); "
+              f"run ./initialSetup, or: .venv/bin/pip install -r requirements.txt")
         return 1
     return solsim.main([str(default_file(args.file))])
 
@@ -279,6 +304,17 @@ def build_parser():
     p.set_defaults(func=cmd_stopping)
     parsers["stopping"] = p
 
+    p = sub.add_parser("gen", help="synthetic run as .sol files, from Mapping.h",
+                       description="Write a synthetic run in the DAQ's .sol format: one file per board of Mapping.h, "
+                                   "named <exp>_<run>_<bd>_<sn>_<idx>.sol, plus <exp>_<run>_truth.npz (every hit and "
+                                   "event) and _solgen.json (options, seed, gains). From a SimTransfer transfer.root "
+                                   "(array e/xf/xn made as the inverse of Monitor.C, recoil dE/E from pycatima), or "
+                                   "--toy N random events. For testing the event builders and Monitor without beam.")
+    import solgen
+    solgen.add_arguments(p, default_file)
+    p.set_defaults(func=cmd_gen)
+    parsers["gen"] = p
+
     p = sub.add_parser("solsim", help="the simulation GUI (PyQt6)",
                        description="SolSim: config editor with live validation, kinematics plots (e-z, thetaCM-z, r-z), "
                                    "runs `Solaris sim` and `Solaris dwba`, shows transfer.root. Needs PyQt6 and matplotlib "
@@ -297,8 +333,8 @@ def build_parser():
 # command or option completes without touching SOLARIS.sh.
 
 _FILE_GLOBS = {"file": None, "--config": "*.jsonc", "--checker": "*.jsonc", "--out": "*.root",
-               "--dwba": "*.@(root|txt)"}
-_CMD_FILE_GLOBS = {"sim": "*.jsonc", "stopping": "*.jsonc", "solsim": "*.jsonc", "config check": "*.jsonc",
+               "--dwba": "*.@(root|txt)", "--mapping": "*.h"}
+_CMD_FILE_GLOBS = {"gen": "*.root", "sim": "*.jsonc", "stopping": "*.jsonc", "solsim": "*.jsonc", "config check": "*.jsonc",
                    "dwba": "*"}
 
 
