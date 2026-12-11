@@ -96,7 +96,8 @@ def pareto(a, b):
 
 class Problem:
     def __init__(self, cfg, picks, weight_kind="forward", length=2300.0, gap=50.0, tube=True, only=None):
-        """picks: {reaction index: [Ex of the picked levels]} (enabled reactions only count). only = "up" /
+        """picks: {channel index (cfg.channels: reaction x beam; = the reaction index with one beam): [Ex of the picked
+        levels]} (enabled reactions only count). only = "up" /
         "down": optimize that array alone, as if the other one were disabled (not in the layout, not scored, not
         written)."""
         self.cfg, self.weight_kind, self.length, self.gap, self.tube = cfg, weight_kind, float(length), float(gap), tube
@@ -108,13 +109,13 @@ class Problem:
             raise ValueError("the optimizer handles one upstream and one downstream array (enabled)")
         self.A_up = ups[0] if ups and only != "down" else None
         self.A_down = downs[0] if downs and only != "up" else None
-        self.picks = {i: list(v) for i, v in picks.items() if v and cfg.reactions[i].enabled}
+        self.picks = {i: list(v) for i, v in picks.items() if v and cfg.channels[i].enabled}
         self.groups = {}          # "up" / "down" -> [(reaction index, R, [Ex])]
         for side, A in (("up", self.A_up), ("down", self.A_down)):
             if A is None:
                 continue
-            g = [(i, cfg.reactions[i], ex) for i, ex in sorted(self.picks.items())
-                 if A in kinematics.reaching_arrays(cfg, cfg.reactions[i])]
+            g = [(i, cfg.channels[i], ex) for i, ex in sorted(self.picks.items())
+                 if A in kinematics.reaching_arrays(cfg, cfg.channels[i])]
             if g:
                 self.groups[side] = g
         if only in ("up", "down") and only not in self.groups:
@@ -195,7 +196,7 @@ class Problem:
         c = self.config_for(s)
         out = []
         for i in sorted({k[0] for k in ev["per"]}):
-            R = self.cfg.reactions[i]
+            R = self.cfg.channels[i]
             mine = sorted(ex for (j, ex) in ev["per"] if j == i)
             ex = float(R.levels[0][0]) if float(R.levels[0][0]) in mine else mine[0]
             d = ev["per"][(i, ex)]
@@ -498,7 +499,7 @@ class Problem:
                 for (i, ex), d in ev["per"].items():
                     if not d["covered"].any():
                         continue
-                    R = self.cfg.reactions[i]
+                    R = self.cfg.channels[i]
                     b = recoil.band(c, R, ex, tables, dE, E, True, step=d["th"][1] - d["th"][0])
                     m = d["covered"] & b["hit"]
                     codes = b["code"][m]
@@ -535,7 +536,7 @@ class Problem:
             cov = d["covered"]
             if not cov.any():
                 continue
-            K = kinematics.Kinematics(c, self.cfg.reactions[i], self.mt)
+            K = kinematics.Kinematics(c, self.cfg.channels[i], self.mt)
             L, H = K.light(ex, th[cov]), K.heavy(ex, th[cov])
             w = weight(th[cov], self.weight_kind)
             P = {"rL": np.asarray(L["rho"], float), "z0L": np.asarray(L["z0"], float)}

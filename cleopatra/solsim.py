@@ -17,14 +17,14 @@ Tabs:
               InFileCreator reads them, spin-pi against gs-spin x orbital; Add Channel; "Write to DWBA
               file" rewrites the channel lines and saves) above the DWBA input editor; runs `Solaris dwba`;
               plots the angular distributions (.Xsec.txt); "Use in simulation".
-  Simulate    runs `Solaris sim ... --no-plot` (SimTransfer) with live log and progress; Stop. thetaCM
+  Simulate    runs `Solaris sim ...` (SimTransfer) with live log and progress; Stop. thetaCM
               weights: isotropic, a DWBA.root or a .txt table, and "Run DWBA first" (`Solaris dwba` on
               the DWBA tab's input, then the simulation with its .root). Before a DWBA run the config
               levels are matched with the DWBA channels (dwbainput.match); anything to decide opens a
               dialog (greatPlan.md S6b). Editor for simChecker.jsonc.
-  Sim Result  reads transfer.root with uproot and draws the pads simChecker.jsonc lists (the pads of
-              ClassSimPlotter.h: pEZ, pExCal, pThetaCM, ...), gated and ranged as SimChecker.C does,
-              one reaction at a time; "Open SimChecker in ROOT".
+  Sim Result  reads transfer.root with uproot and draws the pads simChecker.jsonc lists (pEZ, pExCal,
+              pQCal, pThetaCM, ...), gated and ranged as it says: one channel at a time, or with
+              "allChannels" every channel in the same pads (pExCal then drawn as pQCal = Q0 - ExCal).
 
 The GUI never does physics of its own: it calls configcheck / kinematics in-process and runs the
 Solaris CLI (hence SimTransfer, InFileCreator, ptolemy, ExtractXSec) as a subprocess, so what it does
@@ -1048,7 +1048,9 @@ class OptimizeTab(QtWidgets.QWidget):
     def set_config(self, cfg):
         if self._job is not None:
             self._job.update(cancel=True, stale=True)
-        off = self._unpicked_keys()           # levels unchecked by hand stay unchecked; new ones come checked
+        # levels unchecked by hand stay unchecked; new ones come checked, except with another beam than the first
+        # (a contaminant / isomeric beam's channel), which come unchecked; checked by hand they stay checked
+        off, on_extra = self._unpicked_keys(), self._picked_keys()
         first = self.cfg is None
         self.cfg = cfg
         if cfg is None:
@@ -1067,7 +1069,7 @@ class OptimizeTab(QtWidgets.QWidget):
         self._clear_elum()
         self.tree.blockSignals(True)
         self.tree.clear()
-        for i, R in enumerate(cfg.reactions):
+        for i, R in enumerate(cfg.channels):  # every (reaction, beam); key = channel index
             if not R.enabled:
                 continue
             arrs = ", ".join(A.name for A in kinematics.reaching_arrays(cfg, R))
@@ -1076,7 +1078,8 @@ class OptimizeTab(QtWidgets.QWidget):
             for L in R.levels:
                 it = QtWidgets.QTreeWidgetItem([f"Ex {L[0]:g} MeV", ""])
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                on = (R.name, float(L[0])) not in off
+                key = (R.name, float(L[0]))
+                on = key not in off if R.bi == 0 else key in on_extra
                 it.setCheckState(0, Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
                 it.setData(0, Qt.ItemDataRole.UserRole, (i, float(L[0])))
                 top.addChild(it)
@@ -1090,7 +1093,8 @@ class OptimizeTab(QtWidgets.QWidget):
             self.cmb_goal.setCurrentIndex(0)
         self._fill_table()
 
-    def _unpicked_keys(self):
+    def _keys(self, checked):
+        """(channel name, Ex) of the levels in the tree that are (checked=True) / are not checked."""
         out = set()
         if self.cfg is None:
             return out
@@ -1098,11 +1102,17 @@ class OptimizeTab(QtWidgets.QWidget):
             top = self.tree.topLevelItem(t)
             for c in range(top.childCount()):
                 it = top.child(c)
-                if it.checkState(0) != Qt.CheckState.Checked:
+                if (it.checkState(0) == Qt.CheckState.Checked) == checked:
                     i, ex = it.data(0, Qt.ItemDataRole.UserRole)
-                    if i < len(self.cfg.reactions):
-                        out.add((self.cfg.reactions[i].name, ex))
+                    if i < len(self.cfg.channels):
+                        out.add((self.cfg.channels[i].name, ex))
         return out
+
+    def _unpicked_keys(self):
+        return self._keys(False)
+
+    def _picked_keys(self):
+        return self._keys(True)
 
     def picks(self):
         p = {}
@@ -1344,7 +1354,7 @@ class OptimizeTab(QtWidgets.QWidget):
             for side in P.sides():
                 extra.append((f"score: {P.array(side).name}", "", f"{ev[side]:.2f}"))
             for (i, ex), d in sorted(ev["per"].items()):
-                extra.append((f"{c.reactions[i].name} Ex {ex:g}", "", f"{d['degrees']:.1f}° covered"))
+                extra.append((f"{c.channels[i].name} Ex {ex:g}", "", f"{d['degrees']:.1f}° covered"))
         self.tbl.setRowCount(n + len(extra))
         for k, (name, cv) in enumerate(rows):
             for j, v in enumerate((name, cv, sel[k] if k < len(sel) else "")):
@@ -1412,7 +1422,7 @@ class OptimizeTab(QtWidgets.QWidget):
         rmax = 0.0
         for t in P.tracks(s, ev):                        # first state, smallest covered thetaCM (as the bars below)
             col = SERIES[rids.index(t["rid"]) % len(SERIES)]
-            name = self.cfg.reactions[t["rid"]].name
+            name = self.cfg.channels[t["rid"]].name
             ax.plot(*t["light"], color=col, lw=1.3, label=f"{name} Ex {t['ex']:g}, θCM {t['th']:.1f}°: light")
             ax.plot(*t["heavy"], color=col, lw=1.3, ls="--", label="heavy")
             rmax = max(rmax, float(np.nanmax(t["light"][1])), float(np.nanmax(t["heavy"][1])))
@@ -1463,7 +1473,7 @@ class OptimizeTab(QtWidgets.QWidget):
         g.pos = z
         c = self.problem.config_for(s)
         key = (s.key(), tuple(sorted(vars(g).items())), c.bore_mm,
-               tuple((a, b, d, n) for a, b, d, n in c.material), c.beamA, c.beamZ, c.beam_Ex_MeV, c.B_T)
+               tuple((a, b, d, n) for a, b, d, n in c.material), tuple((b.A, b.Z, b.Ex_MeV) for b in c.beams), c.B_T)
         cached = getattr(self, '_elum_track_cache', None)
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -1471,6 +1481,8 @@ class OptimizeTab(QtWidgets.QWidget):
         sign = 1 if c.B_T > 0 else -1
         detector = elum.Elum(g, c.bore_mm)
         for R in configcheck.elastic_channels(c):
+            if R.bi != 0:                      # the Optimize tab works with the main (first) beam
+                continue
             isotope = {(2, 1): 'd', (12, 6): '¹²C'}.get((R.targetA, R.targetZ))
             if isotope is None:
                 continue
@@ -1529,7 +1541,7 @@ class OptimizeTab(QtWidgets.QWidget):
                 lab = "not covered"
             ax.text(181, k, lab, va="center", fontsize=7, color=TEXT2)
         ax.set_yticks(range(len(items)))
-        ax.set_yticklabels([f"{self.cfg.reactions[i].name} Ex {ex:g}" for (i, ex), _ in items], fontsize=8)
+        ax.set_yticklabels([f"{self.cfg.channels[i].name} Ex {ex:g}" for (i, ex), _ in items], fontsize=8)
         ax.set_xlim(0, 215)
         ax.set_xticks(range(0, 181, 15))
         ax.set_ylim(-0.6, len(items) - 0.4)
@@ -1629,7 +1641,7 @@ class OptimizeTab(QtWidgets.QWidget):
         self.elum_rows = rows
         # the beam's elastic scattering on the target isotope, at the allowed positions
         c = P.config_for(s)
-        chans = [R for R in configcheck.elastic_channels(c) if (R.targetA, R.targetZ) == (c.targetA, c.targetZ)]
+        chans = [R for R in configcheck.elastic_channels(c) if (R.targetA, R.targetZ) == (c.targetA, c.targetZ) and R.bi == 0]
         show = []
         if chans:
             R = chans[0]
@@ -1642,7 +1654,7 @@ class OptimizeTab(QtWidgets.QWidget):
                 g2.pos = row["z"]
                 sc = elum.scan(K, g2, c.bore_mm, sign)
                 sc["frac"] = np.where(sc["th"] < self.ELUM_THETA_CM_MAX, sc["frac"], 0.0)
-                rr = elum.seen(K, sc, c.beamZ, R.targetZ)
+                rr = elum.seen(K, sc, R.beamZ, R.targetZ)
                 if rr["sigma"] > 0:
                     show.append((row["z"], rr))
         accepted_z = {z for z, _ in show}
@@ -1706,8 +1718,11 @@ class OptimizeTab(QtWidgets.QWidget):
             return
         if not self.kin.apply_design([(tuple(k), v) for k, v in self.changes()]):
             return
-        for (i, ex), coverage in self.selected[2]["per"].items():
+        # the r-z thetaCM of a level (per config reaction) = its covered minimum; the first beam's channel wins
+        per = sorted(self.selected[2]["per"].items(), key=lambda kv: -self.cfg.channels[kv[0][0]].bi)
+        for (ci, ex), coverage in per:
             covered = coverage["th"][coverage["covered"]]
+            i = self.cfg.channels[ci].ri
             if not covered.size or self.kin.dcfg is None or not 0 <= i < len(self.kin.dcfg.reactions):
                 continue
             if i not in self.kin.levels:
@@ -1876,7 +1891,7 @@ class KinematicsTab(QtWidgets.QWidget):
         hsplit = QtWidgets.QSplitter()
         hsplit.addWidget(left)
         hsplit.addWidget(vsplit)
-        hsplit.setStretchFactor(0, 0)
+        hsplit.setStretchFactor(0, 1)
         hsplit.setStretchFactor(1, 1)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(hsplit, 1)
@@ -1899,10 +1914,23 @@ class KinematicsTab(QtWidgets.QWidget):
         self.cmb_side = QtWidgets.QComboBox()
         self.cmb_side.addItems(self.SIDES)
         self.chk_ren = QtWidgets.QCheckBox("enabled")
+        # several beams: every reaction runs with every beam; the plots and the table show one beam's channel
+        self.cmb_beam = QtWidgets.QComboBox()
+        self.cmb_beam.setToolTip("the beam whose channel of this reaction is drawn (plots, levels table, θCM per detector);\n"
+                                 "the levels are the reaction's, the same rows for every beam")
+        self.cmb_beam.currentIndexChanged.connect(lambda _: self.redraw())
+        self.chk_others = QtWidgets.QCheckBox("other beams on e–z (grey)", checked=True)
+        self.chk_others.setToolTip("the e–z curves of this reaction's levels with the other beams, to see where they overlap")
+        self.chk_others.toggled.connect(lambda _: self.redraw())
+        self.lbl_beam = QtWidgets.QLabel("drawn with beam")
         f.addRow(self.cmb)
         f.addRow("light", self.ed_light)
         f.addRow("side", self.cmb_side)
         f.addRow("", self.chk_ren)
+        f.addRow(self.lbl_beam, self.cmb_beam)
+        f.addRow("", self.chk_others)
+        for wb in (self.lbl_beam, self.cmb_beam, self.chk_others):
+            wb.setVisible(False)
         rb = QtWidgets.QHBoxLayout()
         b_new = QtWidgets.QPushButton("+ reaction")
         b_new.setToolTip("add a reaction (beam + target → light + heavy) to the design")
@@ -1923,13 +1951,22 @@ class KinematicsTab(QtWidgets.QWidget):
         f = QtWidgets.QFormLayout(g)
         self.sp_B = self._spin(-10, 10, 3, 0.1, " T")
         self.ed_beam = QtWidgets.QLineEdit()
+        self.ed_beam.setToolTip("beam isotopes, separated by commas (a cocktail / contaminated or isomeric beam): "
+                                "every reaction runs with every beam")
+        self.ed_beamEx = QtWidgets.QLineEdit()
+        self.ed_beamEx.setToolTip("excitation energy of each beam [MeV], one per isotope (empty = all 0)")
+        self.ed_frac = QtWidgets.QLineEdit()
+        self.ed_frac.setToolTip("relative intensity of each beam, one per isotope (empty = all 1)")
         self.sp_E = self._spin(0.01, 500, 3, 0.5, " MeV/u")
         self.ed_target = QtWidgets.QLineEdit()
         f.addRow("B", self.sp_B)
-        f.addRow("beam", self.ed_beam)
+        f.addRow("beams", self.ed_beam)
+        f.addRow("beam Ex [MeV]", self.ed_beamEx)
+        f.addRow("fractions", self.ed_frac)
         f.addRow("energy", self.sp_E)
         f.addRow("target", self.ed_target)
-        self.bind += [(self.sp_B, ("field", "B_T"), "num"), (self.ed_beam, ("beam", "isotope"), "str"),
+        self.bind += [(self.sp_B, ("field", "B_T"), "num"), (self.ed_beam, ("beam", "isotopes"), "beams"),
+                      (self.ed_beamEx, ("beam", "Ex_MeV"), "list"), (self.ed_frac, ("beam", "fractions"), "list"),
                       (self.sp_E, ("beam", "E_MeVu"), "num"), (self.ed_target, ("target", "isotope"), "str")]
         v.addWidget(g)
 
@@ -1988,6 +2025,8 @@ class KinematicsTab(QtWidgets.QWidget):
             wdg.editingFinished.connect(lambda w=wdg, p=path: self._set(p, w.text().strip()))
         elif kind == "list":
             wdg.editingFinished.connect(lambda w=wdg, p=path: self._set_list(p, w))
+        elif kind == "beams":
+            wdg.editingFinished.connect(lambda w=wdg, p=path: self._set_beams(p, w))
 
     def _build_arrays(self):
         """One group per array of the design (rebuilt when the number of arrays changes)."""
@@ -2041,7 +2080,7 @@ class KinematicsTab(QtWidgets.QWidget):
                 wdg.setChecked(bool(v))
             elif kind == "str":
                 wdg.setText(str(v))
-            elif kind == "list" and isinstance(v, list):
+            elif kind in ("list", "beams") and isinstance(v, list):
                 wdg.setText(", ".join(f"{x:g}" if isinstance(x, (int, float)) else str(x) for x in v))
             wdg.blockSignals(False)
         self._fill_reaction()
@@ -2088,9 +2127,26 @@ class KinematicsTab(QtWidgets.QWidget):
         try:
             vals = [float(x) for x in re.split(r"[,\s]+", wdg.text().strip()) if x]
         except ValueError:
-            self.lbl_design.setText('<span style="color:#ec4647">relative positions: numbers separated by commas</span>')
+            self.lbl_design.setText(f'<span style="color:#ec4647">{path[-1]}: numbers separated by commas</span>')
             return
+        if not vals and path in (("beam", "Ex_MeV"), ("beam", "fractions")):
+            vals = [0.0 if path[-1] == "Ex_MeV" else 1.0] * len(self._get(("beam", "isotopes")) or [])
         self._set(path, vals)
+
+    def _set_beams(self, path, wdg):
+        """beam.isotopes from "32Si, 32S"; Ex_MeV / fractions (when present) follow its length (new: 0 / 1)."""
+        if self.design is None:
+            return
+        names = [x for x in re.split(r"[,\s]+", wdg.text().strip()) if x]
+        if not names:
+            self.lbl_design.setText('<span style="color:#ec4647">beams: at least one isotope</span>')
+            return
+        beam = self.design.setdefault("beam", {})
+        for key, new in (("Ex_MeV", 0.0), ("fractions", 1.0)):
+            if isinstance(beam.get(key), list):
+                beam[key] = (beam[key] + [new] * len(names))[:len(names)]
+        self._set(path, names)
+        self._fill_widgets()
 
     def _set_reaction(self, key, value):
         i = self.cmb.currentIndex()
@@ -2141,6 +2197,16 @@ class KinematicsTab(QtWidgets.QWidget):
             return
         n_cfg = self._n_config_reactions()
         names = [R.name + ("  (new)" if R.index >= n_cfg else "") + ("" if R.enabled else "  (off)") for R in c.reactions]
+        labels = [b.label for b in c.beams]
+        bcur = self.cmb_beam.currentIndex()
+        self.cmb_beam.blockSignals(True)
+        if [self.cmb_beam.itemText(k) for k in range(self.cmb_beam.count())] != labels:
+            self.cmb_beam.clear()
+            self.cmb_beam.addItems(labels)
+            self.cmb_beam.setCurrentIndex(bcur if 0 <= bcur < len(labels) else 0)
+        self.cmb_beam.blockSignals(False)
+        for wb in (self.lbl_beam, self.cmb_beam, self.chk_others):
+            wb.setVisible(len(labels) > 1)
         cur = self.cmb.currentIndex() if select is None else select
         self.cmb.blockSignals(True)
         self.cmb.clear()
@@ -2294,6 +2360,14 @@ class KinematicsTab(QtWidgets.QWidget):
         i = self.cmb.currentIndex()
         c = self.dcfg
         return (i, c.reactions[i]) if c and 0 <= i < len(c.reactions) else (None, None)
+
+    def _drawn(self):
+        """The channel drawn: the current reaction with the beam picked in "drawn with beam" (first beam by default)."""
+        i, R = self._R()
+        if R is None:
+            return None
+        k = self.cmb_beam.currentIndex()
+        return configcheck.channel(self.dcfg, i, k if 0 <= k < len(self.dcfg.beams) else 0)
 
     def _cur_levels(self):
         i, R = self._R()
@@ -2520,7 +2594,7 @@ class KinematicsTab(QtWidgets.QWidget):
         if cfg is None or not cfg.reactions or self.cmb.currentIndex() < 0:
             return
         self.dirty = False
-        R = cfg.reactions[self.cmb.currentIndex()]
+        R = self._drawn()                      # the channel (reaction x beam) drawn
         try:
             K = kinematics.Kinematics(cfg, R)
         except Exception as e:
@@ -2589,6 +2663,29 @@ class KinematicsTab(QtWidgets.QWidget):
                 if nL > len(SERIES):
                     k = int(np.nanargmax(np.where(v, ee, -np.inf)))   # high-e end in view: the curves are apart there
                     axE.annotate(f"{Ex:g}", (zz[k], ee[k]), fontsize=7, color=TEXT2, xytext=(2, 0), textcoords="offset points")
+        if len(cfg.beams) > 1 and self.chk_others.isChecked():
+            styles = ["--", ":", "-."]
+            others = [C for C in configcheck.channels_of(cfg, self.cmb.currentIndex()) if C is not R]
+            for n, C in enumerate(others):
+                try:
+                    KC = kinematics.Kinematics(cfg, C)
+                except Exception:
+                    continue
+                first = True
+                for Ex in levels:
+                    if Ex > KC.max_Ex():
+                        continue
+                    for A in arrays or [None]:
+                        zz, ee = KC.ez_curve(Ex, A.perp if A else 0.0, n=600)
+                        if A is not None:
+                            keep = zz < 0 if A.firstPos < 0 else zz > 0
+                            zz, ee = zz[keep], ee[keep]
+                        m = (zz >= lo) & (zz <= hi)
+                        if not m.any():
+                            continue
+                        axE.plot(zz[m], ee[m], color=NEUTRAL, lw=0.9, ls=styles[n % len(styles)], zorder=1,
+                                 label=C.name if first else None)
+                        first = False
         ytop = (emax or 10) * 1.1
         for deg in self._thetas():
             e = K.thetacm_line(deg, z)
@@ -2786,7 +2883,7 @@ class KinematicsTab(QtWidgets.QWidget):
 
 # ================================================================= Simulate tab
 class CheckerEditor(QtWidgets.QWidget):
-    """simChecker.jsonc editor (next to the config): validated as you type with SimChecker.C's rules."""
+    """simChecker.jsonc editor (next to the config): validated as you type (configcheck.load_simchecker_text)."""
     changed = QtCore.pyqtSignal(object)        # configcheck.SimCheckerConfig or None
 
     def __init__(self, parent=None):
@@ -2807,8 +2904,7 @@ class CheckerEditor(QtWidgets.QWidget):
         self.status.setWordWrap(True)
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        title = QtWidgets.QLabel("<b>Plot settings</b>: simChecker.jsonc — pads, gate, ranges of the Sim Result tab "
-                                 "(and of SimChecker in ROOT)")
+        title = QtWidgets.QLabel("<b>Plot settings</b>: simChecker.jsonc — pads, gate, ranges of the Sim Result tab")
         title.setWordWrap(True)
         lay.addWidget(title)
         lay.addLayout(bar)
@@ -2955,7 +3051,7 @@ class MatchDialog(QtWidgets.QDialog):
         self.btn_asis.clicked.connect(lambda: self._done("asis"))
         self.btn_add.clicked.connect(lambda: self._done("add"))
         b_cancel.clicked.connect(self.reject)
-        self.btn_add.setEnabled(any(r.kind in ("iso", "nochannel") for r in m.rows))
+        self.btn_add.setEnabled(any(r.kind in ("iso", "nochannel", "beam") for r in m.rows))
         has_new = any(r.kind in ("extra", "near", "new") for r in m.rows)
         self.btn_update.setEnabled(has_new)
         bar = QtWidgets.QHBoxLayout()
@@ -3459,7 +3555,7 @@ class SimulateTab(QtWidgets.QWidget):
         self.proc.append(f"Configuration: {self._run_source} ({self._run_choice}; {kind})\n")
         out = Path(self.ed_out.text().strip() or "transfer.root")
         self.out_path = out if out.is_absolute() else cfgp.parent / out
-        args = ["sim", cfgp, "--no-plot", "--out", self.out_path,
+        args = ["sim", cfgp, "--out", self.out_path,
                 "--events", self._run_options["events"], "--seed", self._run_options["seed"]]
         if self._use:
             args += ["--dwba", self.ed_dwba.text().strip() or "DWBA.root"]
@@ -3858,7 +3954,7 @@ class ChannelTable(QtWidgets.QWidget):
         reaction of that name, else the last channel; spin, orbital and Ex left for the caller."""
         same = [c for c in self.rows if c["reaction"] == reaction]
         cfg = self._cfg()
-        R = next((R for R in cfg.reactions if R.name == reaction), None) if cfg else None
+        R = next((R for R in cfg.channels if R.name == reaction), None) if cfg else None
         if same:
             t = dict(same[-1])
         elif R is not None:
@@ -3878,8 +3974,10 @@ class ChannelTable(QtWidgets.QWidget):
             if c["reaction"] and c["reaction"] not in names:
                 names.append(c["reaction"])
         cfg = self._cfg()
-        for R in (cfg.reactions if cfg else []):
-            if R.name not in names:
+        # every (reaction, beam) of the config; an isomeric beam's channel ("32Si[1.5](d,p)...") is not a
+        # Ptolemy reaction: its levels take the ground-state beam's DWBA in the simulation
+        for R in (cfg.channels if cfg else []):
+            if R.name not in names and R.beam_label == R.beam_name:
                 names.append(R.name)
         sel = sorted({ix.row() for ix in self.table.selectedIndexes()})
         if sel and self.rows[sel[-1]]["reaction"] in names:                  # the selected row's reaction first
@@ -4437,8 +4535,8 @@ from resultdata import (GateError, ResultReadError, gate_branches, eval_gate, PA
 
 
 class SimResultTab(QtWidgets.QWidget):
-    """transfer.root drawn pad by pad as simChecker.jsonc says (the pads of cleopatra/ClassSimPlotter.h),
-    one reaction at a time."""
+    """transfer.root drawn pad by pad as simChecker.jsonc says: one channel at a time (the combo box), or
+    every channel together when "allChannels" is true (then pExCal is drawn as pQCal)."""
 
     def __init__(self, setup, checker, parent=None):
         super().__init__(parent)
@@ -4469,15 +4567,13 @@ class SimResultTab(QtWidgets.QWidget):
         b_reload.clicked.connect(lambda: self.path and self.load(self.path))
         self.cmb = QtWidgets.QComboBox()
         self.cmb.currentIndexChanged.connect(self.redraw)
-        b_chk = QtWidgets.QPushButton("Open SimChecker in ROOT")
-        b_chk.clicked.connect(self.simchecker)
+        self.lbl_cmb = QtWidgets.QLabel("  reaction")
         self.lbl = QtWidgets.QLabel()
         self.lbl_gate = QtWidgets.QLabel()
         self.lbl_gate.setToolTip("edit the pads, the gate and the ranges in simChecker.jsonc (Simulate tab)")
-        for w in [b_open, b_reload, QtWidgets.QLabel("  reaction"), self.cmb]:
+        for w in [b_open, b_reload, self.lbl_cmb, self.cmb]:
             bar.addWidget(w)
         bar.addWidget(self.lbl_gate, 1)
-        bar.addWidget(b_chk)
         self.plot = PlotPanel(figsize=(12, 7))
         self.info = QtWidgets.QPlainTextEdit(readOnly=True)
         self.info.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
@@ -4498,7 +4594,11 @@ class SimResultTab(QtWidgets.QWidget):
             return
         self._invalidate_work()
         self.chk = c
-        self.lbl_gate.setText(f"  gate: <code>{_html(c.gate)}</code>   (simChecker.jsonc, Simulate tab)")
+        every = getattr(c, "allChannels", False)
+        self.lbl_cmb.setVisible(not every)
+        self.cmb.setVisible(not every)
+        self.lbl_gate.setText(("  all channels, " if every else "  ")
+                              + f"gate: <code>{_html(c.gate)}</code>   (simChecker.jsonc, Simulate tab)")
         self.dirty = True
         if self.isVisible():
             self.redraw()
@@ -4588,7 +4688,7 @@ class SimResultTab(QtWidgets.QWidget):
                 except (IndexError, ValueError):
                     continue
                 self.levels.setdefault(r, []).append(ex)
-            try:   # the config that made the file (SimChecker uses the same)
+            try:   # the config that made the file
                 self.cfg = configcheck.load_text("\n".join(lines("config")), f"{path.name}:config")
             except Exception:
                 self.cfg = None
@@ -4628,7 +4728,7 @@ class SimResultTab(QtWidgets.QWidget):
             return
         self.dirty = False
         self.plot.fig.clear()
-        r = self.cmb.currentData()
+        r = self._reaction()
         c = copy.deepcopy(self.chk)
         metadata = dict(config=copy.deepcopy(self.cfg), levels=copy.deepcopy(self.levels),
                         reactions=dict(self.reactions))
@@ -4645,7 +4745,7 @@ class SimResultTab(QtWidgets.QWidget):
                 return
             if not self._large:
                 self.data = resultdata.read_union(self.tree, c)
-                inR = self.data["rID"] == r
+                inR = (self.data["rID"] == r) if r != resultdata.ALL else np.ones(len(self.data["rID"]), dtype=bool)
                 self.inR = inR
                 self.sel = np.zeros(len(inR), dtype=bool)
                 self.sel[inR] = eval_gate(c.gate, {k: v[inR] for k, v in self.data.items()})
@@ -4661,6 +4761,10 @@ class SimResultTab(QtWidgets.QWidget):
         self.info.setPlainText("Reading result in bounded chunks…")
         self.plot.canvas.draw_idle()
         self._start_reduction()
+
+    def _reaction(self):
+        """The channel (rID) the combo box shows, or resultdata.ALL with "allChannels"."""
+        return resultdata.ALL if getattr(self.chk, "allChannels", False) else self.cmb.currentData()
 
     def _start_reduction(self):
         if self._pending_reduction is None:
@@ -4687,7 +4791,7 @@ class SimResultTab(QtWidgets.QWidget):
         if worker is not self._worker or worker.generation != self._generation:
             return
         try:
-            key = resultdata.result_key(self.path, self.cmb.currentData(), self.chk,
+            key = resultdata.result_key(self.path, self._reaction(), self.chk,
                                         config=self.cfg, levels=self.levels, reactions=self.reactions)
             if key != worker.request_key:
                 return
@@ -4711,12 +4815,13 @@ class SimResultTab(QtWidgets.QWidget):
         self._aggregate = result
         ctx, c, fig = result.context, self.chk, self.plot.fig
         fig.clear()
-        rows, cols = len(c.canvas), len(c.canvas[0])
+        canvas = resultdata.pad_names(c)
+        rows, cols = len(canvas), len(canvas[0])
         self.pad_errors = []
         for i in range(rows):
             for j in range(cols):
                 ax = fig.add_subplot(rows, cols, i * cols + j + 1)
-                name = c.canvas[i][j]
+                name = canvas[i][j]
                 self._drawing_pad = name
                 try:
                     if name in result.errors:
@@ -4778,13 +4883,21 @@ class SimResultTab(QtWidgets.QWidget):
         if name == "pEZ":
             names = ", ".join(f"{A.name} @ {A.firstPos:g} mm" for A in ctx["arrays"])
             self._h2(ax, f"e–z [gated] {names}", "z [mm]", "e [MeV]")
-            if self.chk.kinematicLines and ctx["R"] is not None:
-                # the levels' e-z curves, as the EZCurve graphs SimTransfer saves (one per array reached)
-                K = kinematics.Kinematics(self.cfg, ctx["R"])
-                for A in ctx["arrays"]:
-                    for Ex in ctx["levels"]:
-                        zz, ee = K.ez_curve(Ex, A.perp, n=100)
-                        ax.plot(zz, ee, color=SERIES[7], lw=0.9)
+            chans = [ch for ch in ctx["channels"] if ch["R"] is not None]
+            if self.chk.kinematicLines and chans:
+                # the levels' e-z curves, as the EZCurve graphs SimTransfer saves (one per array reached);
+                # with every channel drawn, one colour per channel
+                for k, ch in enumerate(chans):
+                    K = kinematics.Kinematics(self.cfg, ch["R"])
+                    color = series_color(k, len(chans)) if ctx["all"] else SERIES[7]
+                    label = ch["name"] if ctx["all"] else None
+                    for A in ch["arrays"]:
+                        for Ex in ch["levels"]:
+                            zz, ee = K.ez_curve(Ex, A.perp, n=100)
+                            ax.plot(zz, ee, color=color, lw=0.9, label=label)
+                            label = None
+                if ctx["all"]:
+                    ax.legend(fontsize=7, loc="upper right")
                 ax.set_xlim(z)
                 ax.set_ylim(0, eMax)
         elif name in ("pRecoilXY", "pRecoilXY1", "pRecoilXY2"):
@@ -4800,39 +4913,45 @@ class SimResultTab(QtWidgets.QWidget):
                     ax.add_patch(matplotlib.patches.Circle((0, 0), rad, fill=False, ec=NEUTRAL, lw=1))
             ax.set_aspect("equal", adjustable="box")
         elif name == "pThetaCM":
-            lv = ctx["levels"]
-            for h, Ex in enumerate(lv):
-                ax.stairs(hist[h].counts, hist[h].edges[0], color=series_color(h, len(lv)), lw=1.3,
-                          label=f"Ex = {Ex:g} MeV")
+            if ctx["all"]:      # one curve per channel, all its levels
+                series = [(("ch", ch["index"]), ch["name"]) for ch in ctx["channels"]]
+            else:
+                series = [(h, f"Ex = {Ex:g} MeV") for h, Ex in enumerate(ctx["levels"])]
+            for k, (h, label) in enumerate(series):
+                ax.stairs(hist[h].counts, hist[h].edges[0], color=series_color(k, len(series)), lw=1.3,
+                          label=label)
             ax.set_xlim(0, thMax)
             ax.set_title("θCM [gated]")
             ax.set_xlabel("θCM [deg]")
             ax.set_ylabel("count")
-            if 1 < len(lv) <= len(SERIES):
+            if 1 < len(series) <= len(SERIES):
                 ax.legend(fontsize=7)
-        elif name == "pExCal":
-            lv = ctx["levels"] or [0.0]
-            lo, hi = min(lv), max(lv)
-            pad = 1 if hi - lo < 1 else (hi - lo) * 0.3
-            lo, hi = lo - pad, hi + pad
-            if self.chk.exRange_MeV:
-                lo, hi = self.chk.exRange_MeV
+        elif name in ("pExCal", "pQCal"):
+            qcal = name == "pQCal"      # Q = Q0(channel) - ExCal: one axis for every channel
+            if qcal:
+                lo, hi = resultdata.q_range(self.chk, ctx)
+                fit_lv = ctx["qLevels"]
+            else:
+                lo, hi = resultdata.ex_range(self.chk, ctx)
+                fit_lv = ctx["levels"] or []
             opts = self.chk.pExCal_option
             do_fit = "fit" in opts
-            fit_lv = ctx["levels"] or []
+            base = "QCal" if qcal else "ExCal"
 
             def draw(branch, color, label):
                 h = hist[branch]
                 if do_fit and fit_lv:
                     fits = h.fits
-                    label += fwhm_text(fits)
+                    # a legend line per peak list stays readable up to ~8 peaks (all channels can have dozens)
+                    label += (fwhm_text(fits) if len(fits) <= 8 else
+                              f", {sum(f is not None for f in fits)} of {len(fits)} peaks fitted")
                     for f in fits:
                         if f is not None:
                             xx = np.linspace(f[0] - 3 * f[1], f[0] + 3 * f[1], 120)
                             ax.plot(xx, f[2] * np.exp(-0.5 * ((xx - f[0]) / f[1]) ** 2), color=color, lw=0.9, ls="--")
                 ax.stairs(h.counts, h.edges[0], color=color, lw=1.2, label=label)
 
-            draw("ExCal", SERIES[0], "ExCal (nominal, analysis)")
+            draw("ExCal", SERIES[0], f"{base} (nominal, analysis)")
             notes = []
             for k, o in enumerate(("E", "XY", "EXY")):
                 if o not in opts:
@@ -4841,16 +4960,23 @@ class SimResultTab(QtWidgets.QWidget):
                 if "ExCal_" + o not in self.branches:
                     notes.append(f"ExCal_{o}: not valid")
                     continue
-                draw("ExCal_" + o, SERIES[k + 1], f"ExCal_{o} ({what})")
+                draw("ExCal_" + o, SERIES[k + 1], f"{base}_{o} ({what})")
             if opts:
                 ax.legend(fontsize=9, loc="upper right", title="\n".join(notes) or None,
                           title_fontsize=9)
                 ax.set_ylim(top=ax.get_ylim()[1] * 1.6)   # headroom for the legend
             ax.set_xlim(lo, hi)
-            ax.set_title("calculated Ex [gated]")
-            ax.set_xlabel("Ex [MeV]")
+            ax.set_title("calculated Q value, Q0 − ExCal [gated]" if qcal else "calculated Ex [gated]")
+            ax.set_xlabel("Q [MeV]" if qcal else "Ex [MeV]")
             ax.set_ylabel(f"count / {(hi - lo) / 400 * 1000:.1f} keV")
-            for label, S in separation_energies(ctx["heavy"]):
+            if qcal:    # each channel's ground state, Q0
+                for ch in ctx["channels"]:
+                    q0 = ctx["Q0"].get(ch["index"])
+                    if q0 is not None and lo < q0 < hi:
+                        ax.axvline(q0, color=NEUTRAL, lw=0.8, ls=":")
+                        ax.text(q0, 0.97, f" {ch['name']}", transform=ax.get_xaxis_transform(), va="top",
+                                rotation=90, fontsize=7, color=TEXT2)
+            for label, S in ([] if qcal else separation_energies(ctx["heavy"])):
                 if lo < S < hi:
                     ax.axvline(S, color=NEUTRAL, lw=1, ls="--")
                     ax.text(S, 0.95, f" {label}", transform=ax.get_xaxis_transform(), va="top", fontsize=8, color=TEXT2)
@@ -4863,7 +4989,13 @@ class SimResultTab(QtWidgets.QWidget):
             parts = [p.strip() for p in gate.split("&&")] if len(gate) > 30 else [gate]
             text = [ctx["name"], "B field " + ("out of plane" if ctx["B"] > 0 else "into plane") + f" ({ctx['B']:g} T)",
                     "", "gate:"] + ["   " + p + (" &&" if k < len(parts) - 1 else "") for k, p in enumerate(parts)]
-            ax.text(0.02, 0.95, "\n".join(text), va="top", family="monospace", fontsize=9, transform=ax.transAxes)
+            if ctx["all"]:
+                per = self._aggregate.channel_counts
+                text += ["", "channel: events, gated"] + [
+                    f"{ch['index']:2d} {ch['name']}: {per.get(ch['index'], [0, 0])[0]:,}, "
+                    f"{per.get(ch['index'], [0, 0])[1]:,}" for ch in ctx["channels"]]
+            ax.text(0.02, 0.95, "\n".join(text), va="top", family="monospace",
+                    fontsize=9 if len(text) < 14 else 7, transform=ax.transAxes)
         elif name == "pTDiffZ":
             self._h2(ax, "t(array) − t(recoil) vs z [gated]", "z [mm]", "Δt [ns]")
         elif name == "pRecoilRThetaCM":
@@ -4917,20 +5049,6 @@ class SimResultTab(QtWidgets.QWidget):
                     color=TEXT2)
         else:   # pEmpty
             ax.set_axis_off()
-
-    def simchecker(self):
-        if not self.path:
-            return
-        ce = self.checker
-        if ce.path is not None and not ce.path.is_file() and ce.cfg is not None:
-            ce.save()                          # the template, so that ROOT has a file to read
-        if ce.path is None or not ce.maybe_save() or not ce.path.is_file():
-            QtWidgets.QMessageBox.warning(self, "SimChecker", "save simChecker.jsonc first (Simulate tab)")
-            return
-        macro = REPO / "cleopatra" / "SimChecker.C"
-        ok = QtCore.QProcess.startDetached("root", ["-l", f'{macro}+("{self.path}", "{ce.path}")'], str(self.path.parent))
-        if not (ok[0] if isinstance(ok, tuple) else ok):
-            QtWidgets.QMessageBox.warning(self, "SimChecker", "could not start root (is ROOT on PATH?)")
 
 
 def separation_energies(heavy):
@@ -4990,7 +5108,7 @@ class LevelsTab(QtWidgets.QWidget):
         b_del = QtWidgets.QPushButton("Remove")
         b_del.clicked.connect(self.remove)
         b_cfg = QtWidgets.QPushButton("Heavy recoils of config.jsonc")
-        b_cfg.setToolTip("the list = the heavy recoil of every enabled reaction")
+        b_cfg.setToolTip("the list = the heavy recoil of every enabled reaction, with every beam")
         b_cfg.clicked.connect(self.from_config)
         self.sp_max = QtWidgets.QDoubleSpinBox(minimum=0.5, maximum=40, value=6.0, singleStep=0.5, suffix=" MeV")
         self.cmb_flt = QtWidgets.QComboBox()
@@ -5087,7 +5205,7 @@ class LevelsTab(QtWidgets.QWidget):
     def from_config(self):
         self.auto = True
         self.lst.clear()
-        for R in (self.cfg.reactions if self.cfg else []):
+        for R in (self.cfg.channels if self.cfg else []):          # every beam's heavy recoils
             if R.enabled:
                 self._put((R.heavyA, R.heavyZ))
         mx = max([lv[0] for R in (self.cfg.reactions if self.cfg else []) if R.enabled for lv in R.levels] + [0.0])
@@ -5642,7 +5760,7 @@ class ElasticTab(QtWidgets.QWidget):
             e.editingFinished.connect(self._lumi)
             e.setMaximumWidth(120)
             return e
-        self.ed_pps = num(1e5, "beam intensity on target [pps] (Beam & Yield tab converts from enA / pnA)")
+        self.ed_pps = num(1e5, "beam intensity on target [pps], all beams together; a channel uses its beam's share, fraction / sum of fractions (Beam & Yield tab converts from enA / pnA)")
         self.ed_meas = num(0, "elum count rate measured [1/s]: gives the beam intensity and the luminosity")
         self.lbl_nt, self.lbl_sig, self.lbl_L, self.lbl_rate, self.lbl_inf = (QtWidgets.QLabel() for _ in range(5))
         gl = QtWidgets.QGroupBox("Luminosity")
@@ -5802,7 +5920,7 @@ class ElasticTab(QtWidgets.QWidget):
     def compute(self, R, g, nphi=None, step=None):
         K = kinematics.Kinematics(self.cfg, R)
         s = elum.scan(K, g, self.cfg.bore_mm, self._sign(), step=step, nphi=nphi)
-        return K, s, elum.seen(K, s, self.cfg.beamZ, R.targetZ)
+        return K, s, elum.seen(K, s, R.beamZ, R.targetZ)
 
     # ---- drawing
     def redraw(self):
@@ -5822,7 +5940,7 @@ class ElasticTab(QtWidgets.QWidget):
         self.result = (R, g, K, s, r)
         H = K.heavy(0.0, s["th"])
         hit = s["frac"] > 0
-        a, A = R.light_name, self.cfg.beam_name
+        a, A = R.light_name, R.beam_label
         axs = fig.subplots(2, 2)
         ax1, ax2, ax3, ax4 = axs[0, 0], axs[0, 1], axs[1, 0], axs[1, 1]
         fwd = s["thLab"] < 90
@@ -5871,7 +5989,7 @@ class ElasticTab(QtWidgets.QWidget):
         th = s["th"]
         rr = np.radians(th)
         Ecm = K.Etot - K.mA - K.ma
-        Aruth = elum.rutherford_a(self.cfg.beamZ, R.targetZ, Ecm)
+        Aruth = elum.rutherford_a(R.beamZ, R.targetZ, Ecm)
         dsig = Aruth / np.sin(rr / 2) ** 4
         top = min(180.0, max(60.0, 1.5 * r["th"][1])) if hit.any() else 90.0
         m = th <= top
@@ -5967,6 +6085,11 @@ class ElasticTab(QtWidgets.QWidget):
         R = self.channels[max(self.cmb.currentIndex(), 0)]
         return target_nuclei(self.cfg, R.per_molecule)
 
+    def _share(self):
+        """The selected channel's beam share of the total beam (pps typed = all beams together)."""
+        R = self.channels[max(self.cmb.currentIndex(), 0)]
+        return R.beam_fraction / sum(b.fraction for b in self.cfg.beams)
+
     @staticmethod
     def _v(e):
         try:
@@ -5978,14 +6101,16 @@ class ElasticTab(QtWidgets.QWidget):
         if self.result is None or self.cfg is None:
             return
         sig = self.result[4]["sigma"]
-        nt, pps, meas = self._nt(), self._v(self.ed_pps), self._v(self.ed_meas)
+        share = self._share()
+        nt, pps, meas = self._nt(), self._v(self.ed_pps) * share, self._v(self.ed_meas)
         self.lbl_nt.setText(f"{nt:.4e}")
         self.lbl_sig.setText(f"<b>{sig:.4g}</b>")
         self.lbl_L.setText(f"{pps * nt:.4e}")
         self.lbl_rate.setText(f"<b>{sig * 1e-27 * pps * nt:.4g}</b>")
         if meas > 0 and sig > 0:
-            p = meas / (sig * 1e-27 * nt)
-            self.lbl_inf.setText(f"<b>{p:.4e}</b> pps, {p * nt:.4e} /(cm² s)")
+            p = meas / (sig * 1e-27 * nt)                 # pps of this channel's beam
+            self.lbl_inf.setText(f"<b>{p / share:.4e}</b> pps, {p * nt:.4e} /(cm² s)"
+                                 + (f" (this beam: {p:.4e} pps)" if share < 1 else ""))
         else:
             self.lbl_inf.setText("—")
         if self.sender() is self.ed_pps:
@@ -5995,7 +6120,7 @@ class ElasticTab(QtWidgets.QWidget):
         """[(z, thetaCM min, max, integrated sigma, E min, E max, mean turns, rate, number of thetaCM bands)] for the z list."""
         R = self.channels[max(self.cmb.currentIndex(), 0)]
         rows = []
-        nt, pps = self._nt(), self._v(self.ed_pps)
+        nt, pps = self._nt(), self._v(self.ed_pps) * self._share()
         for tok in re.split(r"[,\s]+", self.ed_z.text().strip()):
             try:
                 z = float(tok)
@@ -6198,7 +6323,7 @@ class RecoilTab(QtWidgets.QWidget):
         k-th elastic channel (configcheck.elastic_channels: heavy = the beam)."""
         out = []
         args = (self.tables, self.sp_dE.value(), self.sp_E.value(), self.chk_tgt.isChecked())
-        for i, R in enumerate(self.cfg.reactions):
+        for i, R in enumerate(self.cfg.channels):        # every (reaction, beam): the contaminant recoils too
             if not R.enabled:
                 continue
             for L in R.levels:

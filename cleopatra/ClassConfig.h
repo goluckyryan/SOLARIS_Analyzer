@@ -6,7 +6,8 @@
 ///
 ///   Config cfg = Config::LoadFile("config.jsonc");   // throws jsonc::Error with file and key path
 ///   cfg.detGeo    -> DetGeo         (field, detectors)
-///   cfg.reaction  -> ReactionConfig (beam, target, reactions, simulation)
+///   cfg.reaction  -> ReactionConfig (beams, target, simulation; recoil[] = the channels, one per
+///                    reaction x beam, each with its config reaction index and beam index)
 ///   cfg.text      -> the file as written, to store in output files
 ///
 /// Validation is strict, because the file is edited by hand: an unknown key is an error (with a
@@ -229,7 +230,7 @@ public:
   /// (written by `Solaris stopping`): "stopping/<ion>_in_<material>.txt"
   std::string StoppingTable(const std::string & ion) const { return "stopping/" + ion + "_in_" + materialName + ".txt"; }
 
-  /// the reactions' names, e.g. "32Si(d,p)33Si", indexed like reaction.recoil
+  /// the channels' names, e.g. "32Si(d,p)33Si", indexed like reaction.recoil (one per reaction x beam)
   std::vector<std::string> ReactionNames() const {
     std::vector<std::string> n; for( const auto & r : reaction.recoil ) n.push_back(r.name); return n;
   }
@@ -259,12 +260,48 @@ inline void Config::Fill(const jsonc::json & root){
   }
 
   //================================================ beam
+  /// "isotopes" (a list), with "Ex_MeV" and "fractions" lists of the same length; the rest is shared
   ReactionConfig & R = reaction;
   {
     Obj b = top.Sub("beam");
-    R.beam = LookUp(b.Str("isotope"), b, "isotope");
-    R.beamA = R.beam.A; R.beamZ = R.beam.Z;
-    R.beamEx          = b.Num("Ex_MeV", 0);
+    const jsonc::json & isos = b.Array("isotopes");
+    if( isos.empty() ) b.FailKey("isotopes", "needs at least one isotope");
+    const size_t nb = isos.size();
+    std::vector<double> exs(nb, 0), fracs(nb, 1);
+    if( b.Has("Ex_MeV") ){
+      exs = b.NumList("Ex_MeV");
+      Require(exs.size() == nb, b, "Ex_MeV", "needs one value per isotope (" + std::to_string(nb) + ")");
+    }else{
+      b.Known("Ex_MeV");
+    }
+    if( b.Has("fractions") ){
+      fracs = b.NumList("fractions");
+      Require(fracs.size() == nb, b, "fractions", "needs one value per isotope (" + std::to_string(nb) + ")");
+    }else{
+      b.Known("fractions");
+    }
+    R.beams.clear();
+    for( size_t i = 0; i < nb; i++ ){
+      const std::string where = "isotopes[" + std::to_string(i) + "]";
+      if( !isos[i].is_string() ) b.FailKey(where, "must be a string \"...\"");
+      BeamSpec bs;
+      bs.iso = LookUp(isos[i].get<std::string>(), b, where);
+      bs.A = bs.iso.A; bs.Z = bs.iso.Z;
+      bs.Ex = exs[i];
+      bs.fraction = fracs[i];
+      Require(bs.Ex >= 0, b, "Ex_MeV", "entry " + std::to_string(i) + " must be >= 0");
+      Require(bs.fraction > 0, b, "fractions", "entry " + std::to_string(i) + " must be > 0");
+      for( const auto & o : R.beams ){
+        if( o.A == bs.A && o.Z == bs.Z && o.Ex == bs.Ex ) b.FailKey(where, "\"" + bs.iso.Name + "\" with Ex_MeV " + Fmt_g(bs.Ex) + " is listed twice");
+      }
+      R.beams.push_back(bs);
+    }
+    /// a repeated isotope (an isomeric beam) carries its Ex in the channel names: "26Al[0.228](d,p)27Al"
+    for( auto & bs : R.beams ){
+      int n = 0;
+      for( const auto & o : R.beams ) n += (o.A == bs.A && o.Z == bs.Z);
+      bs.label = bs.iso.Name + (n > 1 && bs.Ex > 0 ? "[" + Fmt_g(bs.Ex) + "]" : "");
+    }
     R.beamEnergy      = b.Num("E_MeVu");
     R.beamEnergySigma = b.Num("E_sigma_MeVu", 0);
     R.beamTheta       = b.Num("theta_mrad", 0);
@@ -275,7 +312,6 @@ inline void Config::Fill(const jsonc::json & root){
     R.beamY           = b.Num("y_mm", 0);
     R.beamYSigma      = b.Num("y_sigma_mm", 0);
     Require(R.beamEnergy > 0, b, "E_MeVu", "must be > 0");
-    Require(R.beamEx >= 0, b, "Ex_MeV", "must be >= 0");
     for( const char * k : {"E_sigma_MeVu", "theta_sigma_mrad", "x_sigma_mm", "y_sigma_mm"} ){
       Require(b.Num(k, 0) >= 0, b, k, "must be >= 0");
     }
@@ -322,12 +358,17 @@ inline void Config::Fill(const jsonc::json & root){
     /// derived names) or "tables" (your own files, SRIM output or the solaris format, by explicit path)
     stoppingSource = t.OneOf("stopping", {"pycatima", "tables"}, "pycatima");
     if( stoppingSource == "tables" ){
-      R.beamStoppingPowerFile = t.Str("beamTable");
-      Require(!R.beamStoppingPowerFile.empty(), t, "beamTable", "must not be empty");
+      /// one table per beam isotope: {"32Si": "path", ...}
+      Obj bt = t.Sub("beamTables");
+      for( auto & bs : R.beams ){
+        bs.stoppingPowerFile = bt.Str(bs.iso.Name);
+        Require(!bs.stoppingPowerFile.empty(), bt, bs.iso.Name, "must not be empty");
+      }
+      bt.Done();
     }else{
-      if( t.Has("beamTable") ) t.FailKey("beamTable", "is only used with \"stopping\": \"tables\"");
-      t.Known("beamTable");
-      R.beamStoppingPowerFile = StoppingTable(R.beam.Name);
+      if( t.Has("beamTables") ) t.FailKey("beamTables", "is only used with \"stopping\": \"tables\"");
+      t.Known("beamTables");
+      for( auto & bs : R.beams ) bs.stoppingPowerFile = StoppingTable(bs.iso.Name);
     }
     t.Done();
   }
@@ -506,61 +547,92 @@ inline void Config::Fill(const jsonc::json & root){
   }
 
   //================================================ reactions
+  /// Every reaction runs with every beam: one channel (Recoil) per (reaction, beam), reaction-major,
+  /// so with one beam reaction.recoil[i] is config "reactions"[i]. The heavy recoil is per channel.
   {
     const jsonc::json & list = top.Array("reactions");
     if( list.empty() ) top.FailKey("reactions", "needs at least one reaction");
 
     std::set<std::string> seenNames;
+    const size_t nb = R.beams.size();
 
     for( size_t i = 0; i < list.size(); i++ ){
       Obj r(list[i], "reactions[" + std::to_string(i) + "]", source);
-      Recoil rec;
       ExcitedEnergies ex;
 
-      rec.light  = LookUp(r.Str("light"), r, "light");
-      rec.lightA = rec.light.A; rec.lightZ = rec.light.Z;
-      rec.heavyA = R.beamA + R.targetA - rec.lightA;
-      rec.heavyZ = R.beamZ + R.targetZ - rec.lightZ;
-      Isotope heavy = LookUpAZ(rec.heavyA, rec.heavyZ, r, "the heavy recoil, beam + target - light,");
-      rec.name   = R.beam.Name + "(" + R.target.Name + "," + rec.light.Name + ")" + heavy.Name;
+      Isotope light = LookUp(r.Str("light"), r, "light");
+      std::vector<Isotope> heavy(nb);
+      std::vector<std::string> names(nb);
+      for( size_t k = 0; k < nb; k++ ){
+        const BeamSpec & bs = R.beams[k];
+        heavy[k] = LookUpAZ(bs.A + R.targetA - light.A, bs.Z + R.targetZ - light.Z, r,
+                            "the heavy recoil of beam " + bs.label + ", beam + target - light,");
+        names[k] = bs.label + "(" + R.target.Name + "," + light.Name + ")" + heavy[k].Name;
+      }
+      /// the distinct heavy recoils, in beam order (a "tables" entry per heavy)
+      std::vector<std::string> heavyNames;
+      for( const auto & h : heavy ) if( std::find(heavyNames.begin(), heavyNames.end(), h.Name) == heavyNames.end() ) heavyNames.push_back(h.Name);
 
-      rec.enabled = r.Bool("enabled", true);
-      rec.side    = r.OneOf("side", {"both", "upstream", "downstream"}, "both");
+      const bool enabled    = r.Bool("enabled", true);
+      const std::string side = r.OneOf("side", {"both", "upstream", "downstream"}, "both");
 
       /// relative yield between reactions, used only without DWBA (with DWBA: the cross-sections)
       if( r.Has("weight") && r.Raw("weight").is_string() ){
         r.FailKey("weight", "must be a number (\"DWBA\" was removed: with a DWBA file the reactions' yields follow their DWBA cross-sections)");
       }
-      rec.weight = r.Num("weight", 1.0);
-      Require(rec.weight > 0, r, "weight", "must be > 0 (use \"enabled\": false to switch a reaction off)");
+      const double weight = r.Num("weight", 1.0);
+      Require(weight > 0, r, "weight", "must be > 0 (use \"enabled\": false to switch a reaction off)");
 
-      if( stoppingSource == "tables" && (r.Has("tables") || rec.enabled) ){
+      std::string lightFile;
+      std::vector<std::string> heavyFile(nb);
+      if( stoppingSource == "tables" && (r.Has("tables") || enabled) ){
         Obj tb = r.Sub("tables");          /// required for enabled reactions with "stopping": "tables"
-        rec.lightStoppingPowerFile = tb.Str("light");
-        rec.heavyStoppingPowerFile = tb.Str("heavy");
-        Require(!rec.lightStoppingPowerFile.empty(), tb, "light", "must not be empty");
-        Require(!rec.heavyStoppingPowerFile.empty(), tb, "heavy", "must not be empty");
+        lightFile = tb.Str("light");
+        Require(!lightFile.empty(), tb, "light", "must not be empty");
+        /// "heavy": a path, or {"<heavy>": path, ...} with one table per heavy recoil (several beams)
+        if( tb.Has("heavy") && tb.Raw("heavy").is_object() ){
+          Obj th = tb.Sub("heavy");
+          for( size_t k = 0; k < nb; k++ ){
+            heavyFile[k] = th.Str(heavy[k].Name);
+            Require(!heavyFile[k].empty(), th, heavy[k].Name, "must not be empty");
+          }
+          th.Done();
+        }else{
+          std::string h = tb.Str("heavy");
+          Require(!h.empty(), tb, "heavy", "must not be empty");
+          if( heavyNames.size() > 1 ){
+            std::string list; for( const auto & n : heavyNames ) list += (list.empty() ? "" : ", ") + ("\"" + n + "\": path");
+            tb.FailKey("heavy", "must be {" + list + "}: one table per heavy recoil (one per beam)");
+          }
+          for( auto & f : heavyFile ) f = h;
+        }
         tb.Done();
       }else{
         if( r.Has("tables") ) r.FailKey("tables", "is only used with \"stopping\": \"tables\" in target");
         r.Known("tables");
-        rec.lightStoppingPowerFile = StoppingTable(rec.light.Name);
-        rec.heavyStoppingPowerFile = StoppingTable(heavy.Name);
+        lightFile = StoppingTable(light.Name);
+        for( size_t k = 0; k < nb; k++ ) heavyFile[k] = StoppingTable(heavy[k].Name);
       }
 
+      /// decay of the heavy recoil: "light" names the light daughter; the heavy daughter = heavy - light
+      bool isDecay = false;
+      Isotope decayLight;
+      decayLight.A = 0; decayLight.Z = 0;
       if( r.Has("decay") ){
         Obj dc = r.Sub("decay");
-        rec.isDecay = dc.Bool("enabled", false);
-        long long dA = dc.Int("A"), dZ = dc.Int("Z");
-        Require(dA > 0 && dZ >= 0 && dZ <= dA, dc, "A", "A/Z of the decay nucleus are not valid");
-        rec.decayA = (unsigned short) dA; rec.decayZ = (unsigned short) dZ;
-        if( rec.isDecay ) LookUpAZ(rec.decayA, rec.decayZ, dc, "the decay nucleus");
+        isDecay = dc.Bool("enabled", false);
+        decayLight = LookUp(dc.Str("light"), dc, "light");
+        if( isDecay ){
+          for( size_t k = 0; k < nb; k++ ){
+            LookUpAZ(heavy[k].A - decayLight.A, heavy[k].Z - decayLight.Z, dc, "the heavy daughter of " + names[k] + ", heavy - decay light,");
+          }
+        }
         dc.Done();
       }else{
         r.Known("decay");
       }
 
-      /// levels: rows [Ex, xsec, SF, sigma]
+      /// levels: rows [Ex, xsec, SF, sigma], the same rows for every beam (Ex of each channel's heavy)
       static const jsonc::json noLevels = jsonc::json::array();
       const jsonc::json * lvp = &noLevels;
       if( r.Has("levels") ) lvp = &r.Array("levels"); else r.Known("levels");
@@ -581,28 +653,54 @@ inline void Config::Fill(const jsonc::json & root){
         r.FailKey("iaea", "was removed: pick IAEA levels in SolSim's Kinematics tab (`Solaris solsim`) or list them with `Solaris levels <nuclide>`; delete this block");
       }
 
-      if( rec.enabled && ex.ExList.empty() ){
-        r.Fail(rec.name + " has no levels (add rows to \"levels\", e.g. from IAEA in SolSim's Kinematics tab)");
+      if( enabled && ex.ExList.empty() ){
+        r.Fail(names[0] + " has no levels (add rows to \"levels\", e.g. from IAEA in SolSim's Kinematics tab)");
       }
       r.Done();
 
-      if( rec.enabled ){
-        /// the same physics listed twice would double its yield silently
-        std::string key = rec.name + (rec.isDecay ? " decay " + std::to_string(rec.decayA) + "," + std::to_string(rec.decayZ) : "");
-        if( !seenNames.insert(key).second ) r.Fail(rec.name + " is listed twice (switch one off with \"enabled\": false)");
-
+      if( enabled ){
         /// the reaction's side must have an enabled array
         bool found = false;
         for( const auto & A : detGeo.array ){
           if( !A.enable ) continue;
-          if( rec.side == "both" || (rec.side == "upstream" && A.firstPos < 0) || (rec.side == "downstream" && A.firstPos > 0) ) found = true;
+          if( side == "both" || (side == "upstream" && A.firstPos < 0) || (side == "downstream" && A.firstPos > 0) ) found = true;
         }
-        if( !found ) r.FailKey("side", "\"" + rec.side + "\": no enabled array on that side for " + rec.name);
-
+        if( !found ) r.FailKey("side", "\"" + side + "\": no enabled array on that side for " + names[0]);
       }
 
-      R.recoil.push_back(rec);
-      R.exList.push_back(ex);
+      for( size_t k = 0; k < nb; k++ ){
+        const BeamSpec & bs = R.beams[k];
+        Recoil rec;
+        rec.name = names[k];
+        rec.enabled = enabled;
+        rec.side = side;
+        rec.weight = weight;
+        rec.reactionIndex = (int) i;
+        rec.beamIndex = (int) k;
+        rec.beam = bs.iso;
+        rec.beamA = bs.A; rec.beamZ = bs.Z;
+        rec.beamEx = bs.Ex;
+        rec.beamFraction = bs.fraction;
+        rec.beamStoppingPowerFile = bs.stoppingPowerFile;
+        rec.light  = light;
+        rec.lightA = light.A; rec.lightZ = light.Z;
+        rec.heavyA = heavy[k].A; rec.heavyZ = heavy[k].Z;
+        rec.lightStoppingPowerFile = lightFile;
+        rec.heavyStoppingPowerFile = heavyFile[k];
+        rec.isDecay = isDecay;
+        rec.decayLightA = decayLight.A; rec.decayLightZ = decayLight.Z;
+        rec.decayA = isDecay ? rec.heavyA - decayLight.A : 0;
+        rec.decayZ = isDecay ? rec.heavyZ - decayLight.Z : 0;
+
+        if( enabled ){
+          /// the same physics listed twice would double its yield silently
+          std::string key = rec.name + (rec.isDecay ? " decay " + std::to_string(rec.decayA) + "," + std::to_string(rec.decayZ) : "");
+          if( !seenNames.insert(key).second ) r.Fail(rec.name + " is listed twice (switch one off with \"enabled\": false)");
+        }
+
+        R.recoil.push_back(rec);
+        R.exList.push_back(ex);
+      }
     }
 
   }
@@ -625,8 +723,9 @@ inline void Config::Fill(const jsonc::json & root){
 inline void Config::Print() const {
   printf("===================================== %s\n", source.c_str());
   printf(" field   : B = %.3f T, bore = %.1f mm\n", detGeo.Bfield, detGeo.bore);
-  printf(" beam    : %s, Ex = %.3f MeV, %.3f +- %.3f MeV/u, theta %.2f, phi %.2f +- %.2f mrad, spot (%.2f +- %.2f, %.2f +- %.2f) mm\n",
-         reaction.beam.Name.c_str(), reaction.beamEx, reaction.beamEnergy, reaction.beamEnergySigma,
+  for( const auto & b : reaction.beams ) printf(" beam    : %s, Ex = %.3f MeV, fraction %g\n", b.label.c_str(), b.Ex, b.fraction);
+  printf(" beam    : %.3f +- %.3f MeV/u, theta %.2f, phi %.2f +- %.2f mrad, spot (%.2f +- %.2f, %.2f +- %.2f) mm\n",
+         reaction.beamEnergy, reaction.beamEnergySigma,
          reaction.beamTheta, reaction.beamPhi, reaction.beamThetaSigma, reaction.beamX, reaction.beamXSigma, reaction.beamY, reaction.beamYSigma);
   printf(" target  : %s in %s, %.4g g/cm3 x %.4g cm, scattering %s (stopping: %s)\n", reaction.target.Name.c_str(), materialName.c_str(),
          reaction.targetDensity, reaction.targetThickness, reaction.isTargetScattering ? "on" : "off", stoppingSource.c_str());
@@ -643,6 +742,7 @@ inline void Config::Print() const {
     const Recoil & r = reaction.recoil[i];
     std::string weight = std::to_string(r.weight);
     std::string decay  = r.isDecay ? ", decay -> A=" + std::to_string(r.decayA) + " Z=" + std::to_string(r.decayZ) : "";
+    if( reaction.beams.size() > 1 ) weight += " x fraction " + configcheck::Fmt_g(r.beamFraction);
     printf(" reaction: %-18s %-8s side %-10s weight %s, %zu level(s)%s\n", r.name.c_str(), r.enabled ? "enabled" : "off", r.side.c_str(),
            weight.c_str(), reaction.exList[i].ExList.size(), decay.c_str());
   }

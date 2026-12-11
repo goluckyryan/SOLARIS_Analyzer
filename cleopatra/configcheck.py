@@ -2,12 +2,14 @@
 
     import configcheck
     cfg = configcheck.load_file("config.jsonc")   # raises jsonc.Error with file and key path
-    cfg.reactions[0].name                          # "32Si(d,p)33Si"
+    cfg.reactions[0].name                          # "32Si(d,p)33Si"  (one per config reaction, first beam)
+    cfg.channels                                   # every (reaction, beam), = the C++ reaction.recoil
 
 Same rules and the same messages as ClassConfig.h, so the C++ programs and the Python tools accept and
 reject the same files; tests/config/run_tests.py runs every case through both. Change them together.
 Standard library only.
 """
+import copy
 import math
 import os
 from pathlib import Path
@@ -176,6 +178,14 @@ class ElumGeo:
 
 
 class Reaction:
+    """One channel = (config reaction, beam): index (channel index; in cfg.reactions: the config index),
+    ri / bi (config reaction / beam index), beam*, light*, heavy*, tables, decay, levels."""
+    pass
+
+
+class Beam:
+    """One entry of "beam.isotopes": index, name, label (with [Ex] for a repeated isotope), A, Z, Ex_MeV,
+    fraction, table."""
     pass
 
 
@@ -221,17 +231,48 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     _require(c.bore_mm > 0, f, "bore_mm", "must be > 0")
     f.done()
 
-    # ---- beam
+    # ---- beam: "isotopes" (a list), with "Ex_MeV" and "fractions" lists of the same length; the rest is shared
     b = top.sub("beam")
-    c.beam_isotope = b.str("isotope")
-    c.beamA, c.beamZ = _lookup(mt, c.beam_isotope, b, "isotope")
-    beamEx = b.num("Ex_MeV", 0)
-    c.beam_Ex_MeV = beamEx
+    isos = b.array("isotopes")
+    if not isos:
+        b.fail_key("isotopes", "needs at least one isotope")
+    nb = len(isos)
+    exs, fracs = [0.0] * nb, [1.0] * nb
+    if b.has("Ex_MeV"):
+        exs = b.num_list("Ex_MeV")
+        _require(len(exs) == nb, b, "Ex_MeV", f"needs one value per isotope ({nb})")
+    else:
+        b.known("Ex_MeV")
+    if b.has("fractions"):
+        fracs = b.num_list("fractions")
+        _require(len(fracs) == nb, b, "fractions", f"needs one value per isotope ({nb})")
+    else:
+        b.known("fractions")
+    c.beams = []
+    for i, iso in enumerate(isos):
+        where = f"isotopes[{i}]"
+        if not isinstance(iso, str):
+            b.fail_key(where, 'must be a string "..."')
+        bs = Beam()
+        bs.index = i
+        bs.A, bs.Z = _lookup(mt, iso, b, where)
+        bs.name = mt.name(bs.A, bs.Z)
+        bs.Ex_MeV = exs[i]
+        bs.fraction = fracs[i]
+        _require(bs.Ex_MeV >= 0, b, "Ex_MeV", f"entry {i} must be >= 0")
+        _require(bs.fraction > 0, b, "fractions", f"entry {i} must be > 0")
+        for o in c.beams:
+            if (o.A, o.Z, o.Ex_MeV) == (bs.A, bs.Z, bs.Ex_MeV):
+                b.fail_key(where, f'"{bs.name}" with Ex_MeV {bs.Ex_MeV:g} is listed twice')
+        c.beams.append(bs)
+    # a repeated isotope (an isomeric beam) carries its Ex in the channel names: "26Al[0.228](d,p)27Al"
+    for bs in c.beams:
+        n = sum((o.A, o.Z) == (bs.A, bs.Z) for o in c.beams)
+        bs.label = bs.name + (f"[{bs.Ex_MeV:g}]" if n > 1 and bs.Ex_MeV > 0 else "")
     c.beam_E_MeVu = b.num("E_MeVu")
     for k in ("E_sigma_MeVu", "theta_mrad", "theta_sigma_mrad", "phi_mrad", "x_mm", "x_sigma_mm", "y_mm", "y_sigma_mm"):
         setattr(c, "beam_" + k, b.num(k, 0))
     _require(c.beam_E_MeVu > 0, b, "E_MeVu", "must be > 0")
-    _require(beamEx >= 0, b, "Ex_MeV", "must be >= 0")
     for k in ("E_sigma_MeVu", "theta_sigma_mrad", "x_sigma_mm", "y_sigma_mm"):
         _require(b.num(k, 0) >= 0, b, k, "must be >= 0")
     b.done()
@@ -269,13 +310,17 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     c.material_name = "_".join(name + ("" if n == 1 else f"{n:g}") for name, A, Z, n in c.material)
     c.stopping_source = t.one_of("stopping", ["pycatima", "tables"], "pycatima")
     if c.stopping_source == "tables":
-        c.beam_table = t.str("beamTable")
-        _require(c.beam_table != "", t, "beamTable", "must not be empty")
+        bt = t.sub("beamTables")                      # one table per beam isotope: {"32Si": "path", ...}
+        for bs in c.beams:
+            bs.table = bt.str(bs.name)
+            _require(bs.table != "", bt, bs.name, "must not be empty")
+        bt.done()
     else:
-        if t.has("beamTable"):
-            t.fail_key("beamTable", 'is only used with "stopping": "tables"')
-        t.known("beamTable")
-        c.beam_table = c.stopping_table(mt.name(c.beamA, c.beamZ))
+        if t.has("beamTables"):
+            t.fail_key("beamTables", 'is only used with "stopping": "tables"')
+        t.known("beamTables")
+        for bs in c.beams:
+            bs.table = c.stopping_table(bs.name)
     t.done()
 
     # ---- detectors
@@ -429,60 +474,81 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
                 d.fail(f'detector IDs of "{a.name}" [{a0}..{a1 - 1}] and "{bb.name}" [{b0}..{b1 - 1}] overlap '
                        f"(check firstDetID, rowDet, relPos_mm)")
 
-    # ---- reactions
+    # ---- reactions. Every reaction runs with every beam: c.channels has one entry per (reaction, beam),
+    # reaction-major (= the C++ reaction.recoil and the tree's rID). c.reactions has one entry per config
+    # reaction (index = config index), with the physics of its first beam, for the editors.
     lst = top.array("reactions")
     if not lst:
         top.fail_key("reactions", "needs at least one reaction")
     seen = set()
-    c.reactions = []
-    beam_name, target_name = mt.name(c.beamA, c.beamZ), mt.name(c.targetA, c.targetZ)
+    c.reactions, c.channels = [], []
+    target_name = mt.name(c.targetA, c.targetZ)
     for i, rj in enumerate(lst):
         r = Obj(rj, f"reactions[{i}]", source)
-        R = Reaction()
-        R.index = i
-        R.lightA, R.lightZ = _lookup(mt, r.str("light"), r, "light")
-        R.heavyA = c.beamA + c.targetA - R.lightA
-        R.heavyZ = c.beamZ + c.targetZ - R.lightZ
-        _lookup_az(mt, R.heavyA, R.heavyZ, r, "the heavy recoil, beam + target - light,")
-        R.name = f"{beam_name}({target_name},{mt.name(R.lightA, R.lightZ)}){mt.name(R.heavyA, R.heavyZ)}"
-        R.enabled = r.bool("enabled", True)
-        R.side = r.one_of("side", ["both", "upstream", "downstream"], "both")
+        lightA, lightZ = _lookup(mt, r.str("light"), r, "light")
+        light_name = mt.name(lightA, lightZ)
+        heavy, names = [], []
+        for bs in c.beams:
+            hA, hZ = bs.A + c.targetA - lightA, bs.Z + c.targetZ - lightZ
+            _lookup_az(mt, hA, hZ, r, f"the heavy recoil of beam {bs.label}, beam + target - light,")
+            heavy.append((hA, hZ, mt.name(hA, hZ)))
+            names.append(f"{bs.label}({target_name},{light_name}){mt.name(hA, hZ)}")
+        heavy_names = []                             # the distinct heavy recoils, in beam order
+        for h in heavy:
+            if h[2] not in heavy_names:
+                heavy_names.append(h[2])
+
+        enabled = r.bool("enabled", True)
+        side = r.one_of("side", ["both", "upstream", "downstream"], "both")
 
         # relative yield between reactions, used only without DWBA (with DWBA: the cross-sections)
         if r.has("weight") and isinstance(r.raw("weight"), str):
             r.fail_key("weight", 'must be a number ("DWBA" was removed: with a DWBA file the reactions\' '
                                  'yields follow their DWBA cross-sections)')
-        R.weight = r.num("weight", 1.0)
-        _require(R.weight > 0, r, "weight", 'must be > 0 (use "enabled": false to switch a reaction off)')
+        weight = r.num("weight", 1.0)
+        _require(weight > 0, r, "weight", 'must be > 0 (use "enabled": false to switch a reaction off)')
 
-        if c.stopping_source == "tables" and (r.has("tables") or R.enabled):
+        if c.stopping_source == "tables" and (r.has("tables") or enabled):
             tb = r.sub("tables")                 # required for enabled reactions with "stopping": "tables"
-            R.light_table = tb.str("light")
-            R.heavy_table = tb.str("heavy")
-            _require(R.light_table != "", tb, "light", "must not be empty")
-            _require(R.heavy_table != "", tb, "heavy", "must not be empty")
+            light_table = tb.str("light")
+            _require(light_table != "", tb, "light", "must not be empty")
+            # "heavy": a path, or {"<heavy>": path, ...} with one table per heavy recoil (several beams)
+            if tb.has("heavy") and isinstance(tb.raw("heavy"), dict):
+                th = tb.sub("heavy")
+                heavy_tables = []
+                for h in heavy:
+                    heavy_tables.append(th.str(h[2]))
+                    _require(heavy_tables[-1] != "", th, h[2], "must not be empty")
+                th.done()
+            else:
+                hp = tb.str("heavy")
+                _require(hp != "", tb, "heavy", "must not be empty")
+                if len(heavy_names) > 1:
+                    tb.fail_key("heavy", "must be {" + ", ".join(f'"{n}": path' for n in heavy_names)
+                                + "}: one table per heavy recoil (one per beam)")
+                heavy_tables = [hp] * len(heavy)
             tb.done()
         else:
             if r.has("tables"):
                 r.fail_key("tables", 'is only used with "stopping": "tables" in target')
             r.known("tables")
-            R.light_table = c.stopping_table(mt.name(R.lightA, R.lightZ))
-            R.heavy_table = c.stopping_table(mt.name(R.heavyA, R.heavyZ))
+            light_table = c.stopping_table(light_name)
+            heavy_tables = [c.stopping_table(h[2]) for h in heavy]
 
-        R.isDecay = False
+        # decay of the heavy recoil: "light" names the light daughter; the heavy daughter = heavy - light
+        isDecay, dlA, dlZ = False, 0, 0
         if r.has("decay"):
             dc = r.sub("decay")
-            R.isDecay = dc.bool("enabled", False)
-            dA, dZ = dc.int("A"), dc.int("Z")
-            _require(dA > 0 and 0 <= dZ <= dA, dc, "A", "A/Z of the decay nucleus are not valid")
-            R.decayA, R.decayZ = dA, dZ
-            if R.isDecay:
-                _lookup_az(mt, dA, dZ, dc, "the decay nucleus")
+            isDecay = dc.bool("enabled", False)
+            dlA, dlZ = _lookup(mt, dc.str("light"), dc, "light")
+            if isDecay:
+                for h, n in zip(heavy, names):
+                    _lookup_az(mt, h[0] - dlA, h[1] - dlZ, dc, f"the heavy daughter of {n}, heavy - decay light,")
             dc.done()
         else:
             r.known("decay")
 
-        R.levels = []
+        levels = []                              # the same rows for every beam (Ex of each channel's heavy)
         lv = r.array("levels") if r.has("levels") else (r.known("levels") or [])
         for k, row in enumerate(lv):
             where = f"levels[{k}]"
@@ -495,26 +561,50 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
                 if v < 0:
                     r.fail_key(where, "entries must be >= 0")
                 vals.append(float(v))
-            R.levels.append(vals)
+            levels.append(vals)
 
         if r.has("iaea"):
             r.fail_key("iaea", "was removed: pick IAEA levels in SolSim's Kinematics tab (`Solaris solsim`) "
                                "or list them with `Solaris levels <nuclide>`; delete this block")
 
-        if R.enabled and not R.levels and not allow_empty_levels:
-            r.fail(f'{R.name} has no levels (add rows to "levels", e.g. from IAEA in SolSim\'s Kinematics tab)')
+        if enabled and not levels and not allow_empty_levels:
+            r.fail(f'{names[0]} has no levels (add rows to "levels", e.g. from IAEA in SolSim\'s Kinematics tab)')
         r.done()
 
-        if R.enabled:
-            key = R.name + (f" decay {R.decayA},{R.decayZ}" if R.isDecay else "")
-            if key in seen:
-                r.fail(f'{R.name} is listed twice (switch one off with "enabled": false)')
-            seen.add(key)
-            found = any(A.enabled and (R.side == "both" or (R.side == "upstream" and A.firstPos < 0)
-                                       or (R.side == "downstream" and A.firstPos > 0)) for A in c.arrays)
+        if enabled:
+            found = any(A.enabled and (side == "both" or (side == "upstream" and A.firstPos < 0)
+                                       or (side == "downstream" and A.firstPos > 0)) for A in c.arrays)
             if not found:
-                r.fail_key("side", f'"{R.side}": no enabled array on that side for {R.name}')
-        c.reactions.append(R)
+                r.fail_key("side", f'"{side}": no enabled array on that side for {names[0]}')
+
+        for k, bs in enumerate(c.beams):
+            R = Reaction()
+            R.index = len(c.channels)            # channel index
+            R.ri, R.bi = i, k                    # config reaction index, beam index
+            R.name = names[k]
+            R.enabled, R.side, R.weight = enabled, side, weight
+            R.beamA, R.beamZ, R.beam_Ex_MeV, R.beam_fraction = bs.A, bs.Z, bs.Ex_MeV, bs.fraction
+            R.beam_name, R.beam_label, R.beam_table = bs.name, bs.label, bs.table
+            R.lightA, R.lightZ = lightA, lightZ
+            R.heavyA, R.heavyZ = heavy[k][0], heavy[k][1]
+            R.light_table, R.heavy_table = light_table, heavy_tables[k]
+            R.isDecay = isDecay
+            R.decay_lightA, R.decay_lightZ = dlA, dlZ
+            R.decayA, R.decayZ = (R.heavyA - dlA, R.heavyZ - dlZ) if isDecay else (0, 0)
+            R.levels = [list(v) for v in levels]
+            if enabled:
+                key = R.name + (f" decay {R.decayA},{R.decayZ}" if R.isDecay else "")
+                if key in seen:
+                    r.fail(f'{R.name} is listed twice (switch one off with "enabled": false)')
+                seen.add(key)
+            c.channels.append(R)
+            if k == 0:
+                Q = copy.copy(R)
+                Q.index = i
+                Q.levels = R.levels                 # shared list: an edit of the reaction's levels is one edit
+                c.reactions.append(Q)
+        for R in c.channels[-len(c.beams):]:
+            R.levels = c.reactions[i].levels        # every beam's channel shares the reaction's rows
 
     # ---- simulation
     s = top.sub("simulation")
@@ -525,35 +615,48 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     _require(seed >= 0, s, "seed", "must be >= 0 (0 = a new seed every run)")
     s.done()
 
-    c.beam_name = beam_name
-
     top.done()
     return c
 
 
 def elastic_channels(c):
-    """The elum's elastic channels of a config, for SolSim's Elastic tab: the beam on every nucleus of the
+    """The elum's elastic channels of a config, for SolSim's Elastic tab: every beam on every nucleus of the
     target material (not simulated by SimTransfer)."""
     out = []
-    for name, A, Z, cnt in c.material:
-        R = Reaction()
-        R.index = len(c.reactions) + len(out)
-        R.isElastic = True
-        R.enabled = True
-        R.side = "both"
-        R.targetA, R.targetZ = A, Z
-        R.lightA, R.lightZ = A, Z
-        R.heavyA, R.heavyZ = c.beamA, c.beamZ
-        R.name = f"{c.beam_name}({name},{name}){c.beam_name}"
-        R.light_name = name
-        R.light_table = c.stopping_table(name)
-        R.heavy_table = c.beam_table
-        R.isDecay = False
-        R.levels = [[0.0, 1.0, 1.0, 0.0]]
-        R.weight = 1.0
-        R.per_molecule = cnt
-        out.append(R)
+    for bs in c.beams:
+        for name, A, Z, cnt in c.material:
+            R = Reaction()
+            R.index = len(c.channels) + len(out)
+            R.ri, R.bi = None, bs.index
+            R.isElastic = True
+            R.enabled = True
+            R.side = "both"
+            R.beamA, R.beamZ, R.beam_Ex_MeV, R.beam_fraction = bs.A, bs.Z, bs.Ex_MeV, bs.fraction
+            R.beam_name, R.beam_label, R.beam_table = bs.name, bs.label, bs.table
+            R.targetA, R.targetZ = A, Z
+            R.lightA, R.lightZ = A, Z
+            R.heavyA, R.heavyZ = bs.A, bs.Z
+            R.name = f"{bs.label}({name},{name}){bs.label}"
+            R.light_name = name
+            R.light_table = c.stopping_table(name)
+            R.heavy_table = bs.table
+            R.isDecay = False
+            R.levels = [[0.0, 1.0, 1.0, 0.0]]
+            R.weight = 1.0
+            R.per_molecule = cnt
+            out.append(R)
     return out
+
+
+def channel(c, ri, bi=0):
+    """The channel of config reaction ri with beam bi (c.channels is reaction-major)."""
+    return c.channels[ri * len(c.beams) + bi]
+
+
+def channels_of(c, ri):
+    """Every beam's channel of config reaction ri, in beam order."""
+    nb = len(c.beams)
+    return c.channels[ri * nb:(ri + 1) * nb]
 
 
 def load_file(path, allow_empty_levels=False):
@@ -570,7 +673,9 @@ def summary(c):
     for A in c.arrays:
         lines.append(f" array   : {A.name:12s} {'enabled' if A.enabled else 'off':8s} "
                      f"{'upstream  ' if A.firstPos < 0 else 'downstream'}, detID {A.firstDetID:3d}-{A.firstDetID + A.numDet - 1:3d}")
-    for R in c.reactions:
+    for bs in c.beams:
+        lines.append(f" beam    : {bs.label}, Ex = {bs.Ex_MeV:.3f} MeV, fraction {bs.fraction:g}")
+    for R in c.channels:
         lines.append(f" reaction: {R.name:18s} {'enabled' if R.enabled else 'off':8s} side {R.side:10s} weight {R.weight:g}, "
                      f"{len(R.levels)} level(s)")
     return "\n".join(lines)
@@ -579,22 +684,23 @@ def summary(c):
 # ------------------------------------------------------------------ simChecker.jsonc
 PLOT_NAMES = ["pEZ", "pRecoilXY", "pThetaCM", "pExCal", "pArrayXY", "pInfo", "pRecoilXY1",
               "pRecoilXY2", "pTDiffZ", "pRecoilRThetaCM", "pRecoilRZ", "pRecoilRTR",
-              "pThetaCM_Z", "pBeamXY", "pExCalBudget", "pHitID", "pEmpty"]   # SimChecker.C StringToPlotID
+              "pThetaCM_Z", "pBeamXY", "pExCalBudget", "pHitID", "pQCal", "pEmpty"]   # the Sim Result pads
 EXCAL_OPTIONS = ("E", "XY", "EXY", "fit")  # "pExCal_option": ExCal_E, _XY, _EXY overlaid on pExCal; "fit" = FWHM per level
 
 
 class SimCheckerConfig:
     """canvas (rows padded with "pEmpty" to equal length), gate, thetaCMMax_deg (None = "auto"),
-    pExCal_option (list of "E" / "XY" / "EXY" / "fit"), kinematicLines (bool), exRange_MeV ((min, max) or None = "auto")."""
+    pExCal_option (list of "E" / "XY" / "EXY" / "fit"), kinematicLines (bool), exRange_MeV ((min, max) or None = "auto"),
+    allChannels (bool: every channel in one set of pads, pExCal drawn as pQCal), qRange_MeV ((min, max) or None = "auto")."""
     pass
 
 
 def load_simchecker_text(text, source):
-    """Validate simChecker.jsonc text with the rules of cleopatra/SimChecker.C (same order, same messages)."""
+    """Validate simChecker.jsonc text (the Sim Result tab's pads, gate and ranges)."""
     top = Obj(jsonc.loads(text, source), "", source)
     t = top.str("type")
     if t != "simChecker":
-        top.fail_key("type", f'is "{t}", SimChecker needs a "simChecker" file')
+        top.fail_key("type", f'is "{t}", Sim Result needs a "simChecker" file')
     canvas = top.array("canvas")
     if not canvas:
         top.fail_key("canvas", "needs at least one row")
@@ -643,5 +749,15 @@ def load_simchecker_text(text, source):
         if len(r) != 2 or not r[0] < r[1]:
             top.fail_key("exRange_MeV", 'must be "auto" or [min, max] with min < max')
         c.exRange_MeV = (r[0], r[1])
+    c.allChannels = top.bool("allChannels", False)
+    c.qRange_MeV = None
+    if top.has("qRange_MeV") and isinstance(top.j["qRange_MeV"], str):
+        if top.str("qRange_MeV") != "auto":
+            top.fail_key("qRange_MeV", 'must be "auto" or [min, max]')
+    elif top.has("qRange_MeV"):
+        r = top.num_list("qRange_MeV")
+        if len(r) != 2 or not r[0] < r[1]:
+            top.fail_key("qRange_MeV", 'must be "auto" or [min, max] with min < max')
+        c.qRange_MeV = (r[0], r[1])
     top.done()
     return c

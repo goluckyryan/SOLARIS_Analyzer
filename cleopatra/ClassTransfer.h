@@ -132,14 +132,24 @@ private:
 
   void Inititization();
 
+  /// config.jsonc: every channel (recoil[ID]) has its own beam; copy it into the beam fields this class uses.
+  /// A ReactionConfig built by SetReactionSimple has channels without a beam (beamA = 0): keep its beam.
+  static void UseChannelBeam(ReactionConfig & c, unsigned short ID){
+    if( ID >= c.recoil.size() || c.recoil[ID].beamA == 0 ) return;
+    c.beamA  = c.recoil[ID].beamA;
+    c.beamZ  = c.recoil[ID].beamZ;
+    c.beamEx = c.recoil[ID].beamEx;
+  }
+
   std::vector<double> exCumulative;   /// running sum of xsec * SF over the levels
 
-   
+
 };
 
 TransferReaction::TransferReaction(ReactionConfig config, unsigned short ID){
   Inititization();
 
+  UseChannelBeam(config, ID);
   SetA(config.beamA, config.beamZ);
   Seta(config.targetA, config.targetZ);
 
@@ -275,6 +285,7 @@ void TransferReaction::SetExB(double Ex){
 void TransferReaction::SetReactionFromReactionConfigClass(ReactionConfig reactConfigClassObject, unsigned short ID){
 
   config = reactConfigClassObject;
+  UseChannelBeam(config, ID);
   SetA(config.beamA, config.beamZ);
   Seta(config.targetA, config.targetZ);
 

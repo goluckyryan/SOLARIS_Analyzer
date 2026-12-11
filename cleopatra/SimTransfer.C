@@ -76,7 +76,7 @@ int Transfer(
     if( firstArray < 0 ) firstArray = a;
   }
 
-  std::vector<int> reactIdx;                 /// k -> index in config "reactions"
+  std::vector<int> reactIdx;                 /// k -> channel index (reactionConfig.recoil: one per config reaction x beam)
   for( size_t i = 0; i < reactionConfig.recoil.size(); i++ ){
     if( reactionConfig.recoil[i].enabled ) reactIdx.push_back(i);
   }
@@ -115,14 +115,14 @@ int Transfer(
   /// Target scattering: energy loss, energy straggling and angular straggling of the beam before the
   /// vertex and of the light and heavy particle after it, from the tables of `Solaris stopping`
   /// (stopping/<ion>_in_<material>.txt next to the config).
-  TargetScattering msA;
-  std::vector<TargetScattering> msb(numTransfer), msB(numTransfer);
+  std::vector<TargetScattering> msA(numTransfer), msb(numTransfer), msB(numTransfer);   /// per channel (msA: its beam)
   if( isScattering ){
     const size_t slash = configFile.rfind('/');
     const std::string dir = slash == std::string::npos ? "" : configFile.substr(0, slash + 1);
-    bool ok = msA.LoadTable(dir + reactionConfig.beamStoppingPowerFile);
+    bool ok = true;
     for( unsigned short k = 0; k < numTransfer; k++ ){
       const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
+      if( !msA[k].LoadTable(dir + rc.beamStoppingPowerFile) ) ok = false;
       if( !msb[k].LoadTable(dir + rc.lightStoppingPowerFile) ) ok = false;
       if( !msB[k].LoadTable(dir + rc.heavyStoppingPowerFile) ) ok = false;
     }
@@ -132,9 +132,9 @@ int Transfer(
       return 1;
     }
     std::string lossOnly;   /// particles whose table (SRIM) has no straggling data
-    if( !msA.HasStraggling() ) lossOnly += " " + reactionConfig.beam.Name;
     for( unsigned short k = 0; k < numTransfer; k++ ){
       const Recoil & rc = reactionConfig.recoil[reactIdx[k]];
+      if( !msA[k].HasStraggling() && lossOnly.find(" " + rc.beam.Name + " ") == std::string::npos ) lossOnly += " " + rc.beam.Name + " ";
       if( !msb[k].HasStraggling() ) lossOnly += " " + rc.light.Name;
       if( !msB[k].HasStraggling() ) lossOnly += " " + rc.name + ":heavy";
     }
@@ -211,13 +211,14 @@ int Transfer(
       }
       if( !transferCh ){ printf("  DWBA %2d | %-40s not a transfer: not used\n", i, line.c_str()); continue; }
       int j = -1;
-      for( int k = 0; k < numTransfer; k++ ) if( name == transfer[k].GetReactionName().Data() ){ j = k; break; }
+      for( int k = 0; k < numTransfer; k++ ) if( name == reactionConfig.recoil[reactIdx[k]].name ){ j = k; break; }
       if( j < 0 ){ printf("  DWBA %2d | %-40s not an enabled reaction of %s: not used\n", i, line.c_str(), basicConfig.c_str()); continue; }
       std::vector<std::string> tempStr = AnalysisLib::SplitStr(temp, " ");
       chans[j].push_back({i - 1, atof(tempStr[0].c_str()), atof(tempStr[1].c_str()), line});
     }
 
     std::vector<bool> chanUsed;
+    std::vector<double> meanDWBA(numTransfer, 0);   /// mean DWBA xsec of a channel's matched levels
     for( int j = 0; j < numTransfer; j++ ){
       std::vector<EnergyLevel> & lv = transfer[j].GetExList()->ExList;
       std::vector<bool> used(chans[j].size(), false);
@@ -251,6 +252,7 @@ int Transfer(
       useDWBA[j] = true;
       isDWBARun = true;
       const double mean = sumX / nMatch;
+      meanDWBA[j] = mean;
       for( size_t k = 0; k < lv.size(); k++ ){
         if( dwbaFuncIndex[j][k] >= 0 ){
           printf("  %s Ex = %.3f MeV: DWBA, xsec %.4g mb\n", transfer[j].GetReactionName().Data(), lv[k].Ex, dwbaX[k]);
@@ -268,7 +270,23 @@ int Transfer(
              ptolemyRoot.Data(), basicConfig.c_str());
     }else{
       for( int j = 0; j < numTransfer; j++ ){
-        if( !useDWBA[j] && !transfer[j].GetExList()->ExList.empty() ){
+        if( useDWBA[j] || transfer[j].GetExList()->ExList.empty() ) continue;
+        /// the same reaction with another beam (a contaminant or isomeric beam) usually has no DWBA
+        /// channel: isotropic, xsec = config xsec x the mean DWBA xsec of that reaction with a beam that has one
+        const Recoil & rj = reactionConfig.recoil[reactIdx[j]];
+        int sib = -1;
+        for( int m = 0; m < numTransfer; m++ ){
+          if( useDWBA[m] && meanDWBA[m] > 0 && reactionConfig.recoil[reactIdx[m]].reactionIndex == rj.reactionIndex ){ sib = m; break; }
+        }
+        if( sib >= 0 ){
+          for( auto & lv : transfer[j].GetExList()->ExList ){
+            printf("  %s Ex = %.3f MeV: no DWBA channel for this beam: isotropic, xsec %.4g x mean DWBA %.4g mb of %s\n",
+                   rj.name.c_str(), lv.Ex, lv.xsec, meanDWBA[sib], reactionConfig.recoil[reactIdx[sib]].name.c_str());
+            lv.xsec *= meanDWBA[sib];
+          }
+          continue;
+        }
+        {
           printf("\e[31m !!!!!! %s has no DWBA channel while other reactions have: its yield relative to theirs is unknown.\n"
                  "        Add its channels to the DWBA file, disable it, or simulate without DWBA. Abort.\e[0m\n",
                  transfer[j].GetReactionName().Data());
@@ -309,8 +327,9 @@ int Transfer(
     return 1;
   }
 
-  /// how often each reaction is generated: without DWBA, "weight" in config.jsonc; with DWBA, the
-  /// reaction's cross-section (sum of xsec * SF over its levels, mb), and "weight" is not used
+  /// how often each channel is generated: without DWBA, "weight" in config.jsonc; with DWBA, the
+  /// channel's cross-section (sum of xsec * SF over its levels, mb), and "weight" is not used;
+  /// either times its beam's "fractions" entry
   std::vector<double> cumWeight;
   double totalWeight = 0;
   printf("----- reaction weights%s\n", isDWBARun ? " (DWBA cross-sections, mb; \"weight\" not used)" : "");
@@ -321,6 +340,7 @@ int Transfer(
       w = 0;
       for( const auto & lv : transfer[k].GetExList()->ExList ) w += lv.xsec * lv.SF;
     }
+    w *= rc.beamFraction;
     if( !(w > 0) ){
       printf("\e[31m !!!!!! %s: weight %g is not > 0. Abort.\e[0m\n", rc.name.c_str(), w);
       delete [] transfer; delete [] decay; delete [] useDWBA;
@@ -384,8 +404,11 @@ int Transfer(
   tree->Branch("hit", &hit, "hit/I");
 
   int rID;     /// internal reaction index k (transfer[], decay[], ...)
-  int rIDout;  /// written to the tree: the reaction's index in config.jsonc "reactions"
+  int rIDout;  /// written to the tree: the channel index (Config::ReactionNames(); = the index in config.jsonc
+               /// "reactions" with one beam; channels are reaction-major: reaction i, beam k -> i * nBeam + k)
   tree->Branch("rID", &rIDout, "reactionID/I");
+  int bIDout;  /// index of the channel's beam in config.jsonc "beam.isotopes"
+  tree->Branch("bID", &bIDout, "beamID/I");
   int arrayID; /// index in config.jsonc "detectors.arrays" of the array hit, -1 = none
   tree->Branch("arrayID", &arrayID, "arrayID/I");
   
@@ -518,7 +541,10 @@ int Transfer(
   TMacro listOfReaction;
   for( int i = 0; i < numTransfer ; i++){
     if( !listOfTransfer[i] ) continue;
-    listOfReaction.AddLine(Form("%2d | %s", reactIdx[i], transfer[i].GetReactionName_Latex().Data()));
+    /// "<channel index> | <name>"; a channel of an isomeric beam keeps its "[Ex]" (plain name, not LaTeX)
+    const std::string & nm = reactionConfig.recoil[reactIdx[i]].name;
+    if( nm == transfer[i].GetReactionName().Data() ) listOfReaction.AddLine(Form("%2d | %s", reactIdx[i], transfer[i].GetReactionName_Latex().Data()));
+    else listOfReaction.AddLine(Form("%2d | %s @ %.2f MeV/u", reactIdx[i], nm.c_str(), reactionConfig.beamEnergy));
   }
 
   listOfReaction.Write("ListOfReactions");
@@ -689,6 +715,7 @@ int Transfer(
         rID = activeTransfer[pick];
       }
       rIDout = reactIdx[rID];
+      bIDout = reactionConfig.recoil[rIDout].beamIndex;
       ExCal_E = ExCal_XY = ExCal_EXY = TMath::QuietNaN();
       thetaCMCal_E = thetaCMCal_XY = thetaCMCal_EXY = TMath::QuietNaN();
       int A = allowedArrays[rID][0];  /// the array whose values go to the tree
@@ -734,9 +761,9 @@ int Transfer(
         depth = reactionConfig.targetThickness * gRandom->Rndm();
         transfer[rID].SetIncidentEnergyAngle(KEA, thetaV, phiV);
         transfer[rID].CalReactionConstant();
-        msA.SetTarget(reactionConfig.targetDensity, depth);
-        TLorentzVector PAv = msA.Scattering(transfer[rID].GetPA());   /// energy loss + straggling to the vertex
-        KEAvertex = msA.GetKE() / reactionConfig.beamA;
+        msA[rID].SetTarget(reactionConfig.targetDensity, depth);
+        TLorentzVector PAv = msA[rID].Scattering(transfer[rID].GetPA());   /// energy loss + straggling to the vertex
+        KEAvertex = msA[rID].GetKE() / transfer[rID].GetRecoil().beamA;
         if( PAv.P() > 0 ){ thetaV = PAv.Theta(); phiV = PAv.Phi(); }
       }
       depthUm = depth * 1e4;
@@ -995,7 +1022,7 @@ int main (int argc, char *argv[]) {
     printf("   [1] config.jsonc       (input) the experiment: field, beam, target, detectors, reactions\n");
     printf("   [2] DWBA.root          (input) thetaCM distribution from DWBA \n");
     printf("   [3] transfer.root      (output) rootFile name for output \n");
-    printf("   [4] 1                  (input) 0 = no plot, 1 = plot \n");
+    printf("   [4] 0                  (input) ignored (was the plot flag; results are drawn in SolSim's Sim Result tab)\n");
     printf("   [5] seed               (input) random seed; default: \"simulation.seed\" in config.jsonc\n");
 
     printf("-----------------------------------------------------------------\n");
@@ -1009,31 +1036,15 @@ int main (int argc, char *argv[]) {
   std::string   configFile = "config.jsonc";
   TString      ptolemyRoot = "DWBA.root"; // when no file, use isotropic distribution of thetaCM
   TString     saveFileName = "transfer.root";
-  bool           isPlot = true;
   Long64_t         seed = -1;             // -1 = take it from config.jsonc
 
   if( argc >= 2) configFile = argv[1];
   if( argc >= 3) ptolemyRoot = argv[2];
   if( argc >= 4) saveFileName = argv[3];
-  if( argc >= 5) isPlot = atoi(argv[4]);
+  // argv[4] is ignored (was the SimChecker plot flag); the seed stays the 5th argument
   if( argc >= 6) seed = atoll(argv[5]);
 
   if( Transfer( configFile, ptolemyRoot, saveFileName, seed) != 0 ) return 1;   /// aborted: say so to the caller
-
-  //run cleopatra/SimChecker.C
-  if( isPlot ){
-    std::ifstream file_in;
-    file_in.open("../cleopatra/SimChecker.C", std::ios::in);
-    if( file_in){
-      printf("---- running ../cleopatra/SimChecker.C on %s \n", saveFileName.Data());
-      TString cmd;
-      cmd.Form("root -l '../cleopatra/SimChecker.C(\"%s\")'", saveFileName.Data());
-      
-      system(cmd.Data());
-    }else{
-      printf("cannot find ../cleopatra/SimChecker.C \n");
-    }
-  }
 
   return 0;
   

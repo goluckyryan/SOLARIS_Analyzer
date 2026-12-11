@@ -412,11 +412,16 @@ class Row:
           "near" (c: Ex mismatch, channel paired with the nearest unmatched level) |
           "dup" (d: several channels for one level) | "nochannel" (D21: reaction without any channel
           while others have one) | "new" (f: reaction only in DWBA) | "disabled" (channel of a disabled
-          reaction) | "unused" (elastic / inelastic, or another beam / target).
+          reaction) | "unused" (elastic / inelastic, or another beam / target) | "beam" (a config level of a
+          reaction with another beam, that beam's channel without any DWBA channel while the same reaction
+          with another beam has: isotropic, x that channel's mean DWBA xsec; informational, as SimTransfer).
+    reaction: the config channel name (with several beams, e.g. "32S(d,p)33S"); ri: index in config.jsonc
+    "reactions" (where edits go); ci: index in cfg.channels (reaction x beam).
     elab_bad: the channel's ELab differs from the config beam energy (e)."""
-    def __init__(self, kind, reaction, ri=None, k=None, Ex=None, chans=(), elab_bad=False, note=""):
+    def __init__(self, kind, reaction, ri=None, k=None, Ex=None, chans=(), elab_bad=False, note="", ci=None):
         self.kind, self.reaction, self.ri, self.k, self.Ex = kind, reaction, ri, k, Ex
         self.chans, self.elab_bad, self.note = list(chans), elab_bad, note
+        self.ci = ci
 
     @property
     def ch(self):
@@ -431,7 +436,7 @@ class Match:
         self.rows = rows            # [Row]
         self.usable = usable        # some transfer channel belongs to an enabled reaction: DWBA is valid
         self.applies = applies      # some config level matches a channel exactly: SimTransfer uses DWBA
-        self.mean = mean            # {reaction index: mean DWBA xsec of its matched levels (mb), None before the calculation}
+        self.mean = mean            # {channel index: mean DWBA xsec of its matched levels (mb), None before the calculation}
 
     def flagged(self):
         return [r for r in self.rows if r.kind in FLAGS or r.elab_bad]
@@ -450,15 +455,15 @@ class Match:
 
 
 def match(cfg, chans):
-    """Match config.jsonc levels (enabled reactions) with DWBA channels."""
+    """Match config.jsonc levels (every enabled reaction with every beam: cfg.channels) with DWBA channels,
+    by channel name, as SimTransfer."""
     rows = []
-    enabled = [R for R in cfg.reactions if R.enabled]
+    enabled = [R for R in cfg.channels if R.enabled]
     by_name = {R.name: R for R in enabled}
-    disabled = {R.name for R in cfg.reactions if not R.enabled}
-    beam_target = None
-    if enabled:
-        n = enabled[0].name
-        beam_target = n[:n.index(",")]                 # "32Si(d"
+    disabled = {R.name for R in cfg.channels if not R.enabled}
+    # "beam(target," of every beam: a DWBA reaction with one of them is a reaction of this experiment
+    prefixes = tuple(f"{bs.label}({cfg.target_name}," for bs in cfg.beams)
+    ours = lambda name: name.startswith(prefixes)      # noqa: E731
     usable = False
     for c in chans:
         if not c.transfer:
@@ -467,14 +472,15 @@ def match(cfg, chans):
             usable = True
         elif c.reaction in disabled:
             rows.append(Row("disabled", c.reaction, chans=[c], Ex=c.Ex, note="stays disabled"))
-        elif beam_target and c.reaction.startswith(beam_target + ","):
+        elif ours(c.reaction):
             pass                                        # grouped below as "new"
         else:
             rows.append(Row("unused", c.reaction, chans=[c], Ex=c.Ex, note="another beam / target"))
     elab_bad = lambda c: c.elab_u is not None and abs(c.elab_u - cfg.beam_E_MeVu) > ELAB_TOL   # noqa: E731
 
-    mean, matched_any, has_match = {}, False, {}
+    mean, matched_any, has_match, per, sibling = {}, False, {}, {}, {}
     for R in enabled:
+        ri, ci = R.ri, R.index
         cs = [c for c in chans if c.transfer and c.reaction == R.name]
         used = set()
         unmatched_lv = []
@@ -484,10 +490,10 @@ def match(cfg, chans):
             hits = [c for c in cs if abs(c.Ex - lv[0]) <= TOL]
             if len(hits) > 1:
                 used.update(id(c) for c in hits)
-                rr.append(Row("dup", R.name, R.index, k, lv[0], hits, any(elab_bad(c) for c in hits)))
+                rr.append(Row("dup", R.name, ri, k, lv[0], hits, any(elab_bad(c) for c in hits), ci=ci))
             elif hits:
                 used.add(id(hits[0]))
-                rr.append(Row("matched", R.name, R.index, k, lv[0], hits, elab_bad(hits[0])))
+                rr.append(Row("matched", R.name, ri, k, lv[0], hits, elab_bad(hits[0]), ci=ci))
                 if hits[0].xsec is not None:
                     xs.append(hits[0].xsec)
             else:
@@ -502,47 +508,60 @@ def match(cfg, chans):
             taken_c.add(n)
             taken_k.add(k)
             c = free[n]
-            rr.append(Row("near", R.name, R.index, k, R.levels[k][0], [c], elab_bad(c),
-                          f"ΔEx = {1000 * (c.Ex - R.levels[k][0]):+.0f} keV"))
+            rr.append(Row("near", R.name, ri, k, R.levels[k][0], [c], elab_bad(c),
+                          f"ΔEx = {1000 * (c.Ex - R.levels[k][0]):+.0f} keV", ci=ci))
         for k in unmatched_lv:
             if k not in taken_k and cs:                 # no channel at all: one "nochannel" row below
-                rr.append(Row("iso", R.name, R.index, k, R.levels[k][0], note="isotropic"))
+                rr.append(Row("iso", R.name, ri, k, R.levels[k][0], note="isotropic", ci=ci))
         for n, c in enumerate(free):
             if n not in taken_c:
-                rr.append(Row("extra", R.name, R.index, None, c.Ex, [c], elab_bad(c), "not simulated"))
+                rr.append(Row("extra", R.name, ri, None, c.Ex, [c], elab_bad(c), "not simulated", ci=ci))
         rr.sort(key=lambda r: (r.Ex if r.Ex is not None else 0))
         n_match = sum(1 for r in rr if r.kind == "matched")
-        has_match[R.index] = (n_match > 0, bool(cs))
+        has_match[ci] = (n_match > 0, bool(cs))
         matched_any |= n_match > 0
-        mean[R.index] = (sum(xs) / len(xs)) if xs and len(xs) == n_match else None
-        rows += rr
+        mean[ci] = (sum(xs) / len(xs)) if xs and len(xs) == n_match else None
+        per[ci] = rr
     # as SimTransfer: DWBA is used when some level matches a channel within TOL (near misses do not count);
-    # then every reaction with levels needs a matched level, or the run aborts
-    if matched_any:
-        for R in enabled:
-            matched, any_ch = has_match[R.index]
-            if not matched and R.levels:
-                row = Row("nochannel", R.name, R.index,
-                          note="no level matches a DWBA channel" if any_ch else "no DWBA channel")
-                row.has_channels = any_ch               # only Ex mismatches: fixing one of them is enough
-                rows.append(row)
-    # reactions only in DWBA (same beam and target)
+    # then every channel with levels needs a matched level, or the same reaction with another beam needs one
+    # (then its levels are isotropic, x that channel's mean DWBA xsec), or the run aborts
+    for R in enabled:
+        ci = R.index
+        rows += per[ci]
+        if not matched_any:
+            continue
+        matched, any_ch = has_match[ci]
+        if matched or not R.levels:
+            continue
+        sib = next((S for S in enabled if S.ri == R.ri and S is not R and has_match[S.index][0]), None)
+        if sib is not None:
+            rows[:] = [r for r in rows if not (r.ci == ci and r.kind == "iso")]
+            for k, lv in enumerate(R.levels):
+                rows.append(Row("beam", R.name, R.ri, k, lv[0], ci=ci,
+                                note=f"no DWBA channel for this beam: isotropic, × the mean DWBA xsec of {sib.name}"))
+            sibling[ci] = sib.index
+            continue
+        row = Row("nochannel", R.name, R.ri,
+                  note="no level matches a DWBA channel" if any_ch else "no DWBA channel", ci=ci)
+        row.has_channels = any_ch               # only Ex mismatches: fixing one of them is enough
+        rows.append(row)
+    # reactions only in DWBA (with a beam and the target of this experiment)
     new = {}
     for c in chans:
-        if c.transfer and c.reaction not in by_name and c.reaction not in disabled and beam_target \
-                and c.reaction.startswith(beam_target + ","):
+        if c.transfer and c.reaction not in by_name and c.reaction not in disabled and ours(c.reaction):
             new.setdefault(c.reaction, []).append(c)
     for name, cs in new.items():
         for c in sorted(cs, key=lambda c: c.Ex):
             rows.append(Row("new", name, chans=[c], Ex=c.Ex, elab_bad=elab_bad(c), note="reaction not in config.jsonc"))
     out = Match(rows, usable, matched_any, mean)
+    out.sibling = sibling         # {channel index: the channel (same reaction, another beam) whose mean DWBA xsec it uses}
     out.chans = list(chans)
     return out
 
 
 _KIND_TEXT = {"matched": "DWBA", "iso": "no channel: isotropic", "extra": "only in DWBA", "near": "Ex mismatch",
               "dup": "several channels", "nochannel": "reaction without any DWBA channel", "new": "reaction only in DWBA",
-              "disabled": "reaction disabled", "unused": "not used"}
+              "disabled": "reaction disabled", "unused": "not used", "beam": "no channel for this beam: isotropic"}
 
 
 def kind_text(kind):
@@ -565,16 +584,23 @@ def format_match(m):
 def yield_rule(m, cfg):
     """The yield rule of rule b, as sentences with numbers where known (for the dialog / the log)."""
     out = []
-    for R in cfg.reactions:
+    for R in cfg.channels:
         if not R.enabled:
             continue
-        iso = [r for r in m.rows if r.ri == R.index and r.kind in ("iso", "near")]
-        nm = sum(1 for r in m.rows if r.ri == R.index and r.kind == "matched")
+        iso = [r for r in m.rows if r.ci == R.index and r.kind in ("iso", "near")]
+        nm = sum(1 for r in m.rows if r.ci == R.index and r.kind == "matched")
         if iso and nm:
             mean = m.mean.get(R.index)
             num = f"{mean:.4g} mb" if mean is not None else "known after the DWBA calculation"
             out.append(f"{R.name}: a level without a DWBA channel is isotropic, with yield = its config xsec × "
                        f"the mean DWBA cross-section of the {nm} matched level(s) ({num}) × SF.")
+        sib = getattr(m, "sibling", {}).get(R.index)
+        if sib is not None:
+            S = cfg.channels[sib]
+            mean = m.mean.get(S.index)
+            num = f"{mean:.4g} mb" if mean is not None else "known after the DWBA calculation"
+            out.append(f"{R.name}: no DWBA channel for this beam: its levels are isotropic, with yield = their config "
+                       f"xsec × the mean DWBA cross-section of {S.name} ({num}) × SF × the beam fraction.")
     return out
 
 
@@ -595,9 +621,9 @@ def default_choice(row):
 
 def no_channel(m, choices):
     """"nochannel" rows still unresolved: a reaction whose Ex mismatches are all left as "different state"."""
-    fixed = {r.ri for i, r in enumerate(m.rows)
+    fixed = {r.ci for i, r in enumerate(m.rows)
              if r.kind == "near" and (choices.get(i) or {}).get("ex") in ("config", "dwba")}
-    return [r for r in m.rows if r.kind == "nochannel" and r.ri not in fixed]
+    return [r for r in m.rows if r.kind == "nochannel" and r.ci not in fixed]
 
 
 def undecided(m, choices):
@@ -799,10 +825,12 @@ def missing_channels(m, cfg, mt):
     out = []
     want = []
     for r in m.rows:
-        if r.kind == "iso":
+        R = cfg.channels[r.ci] if r.ci is not None else None
+        if R is not None and R.beam_label != R.beam_name:
+            continue                    # an isomeric beam ("32Si[1.5]"): not a Ptolemy reaction
+        if r.kind in ("iso", "beam"):
             want.append((r.reaction, r.Ex))
         elif r.kind == "nochannel" and not getattr(r, "has_channels", False):   # else its levels are "iso" rows
-            R = cfg.reactions[r.ri]
             want += [(R.name, lv[0]) for lv in R.levels]
     for name, ex in want:
         rx = _RX.fullmatch(name)

@@ -44,8 +44,8 @@ def _catima():
 
 def ions(cfg, mt):
     """[(name, A, Z, table path relative to the config folder)] for every ion that crosses the target."""
-    out = [(mt.name(cfg.beamA, cfg.beamZ), cfg.beamA, cfg.beamZ, cfg.beam_table)]
-    for R in cfg.reactions:
+    out = [(bs.name, bs.A, bs.Z, bs.table) for bs in cfg.beams]
+    for R in cfg.channels:
         if not R.enabled:
             continue
         out.append((mt.name(R.lightA, R.lightZ), R.lightA, R.lightZ, R.light_table))
@@ -102,7 +102,7 @@ def make_tables(config, force=False, echo=print):
 
     material = c.Material([[A, Z, n] for (name, A, Z, n) in cfg.material])
     material.density(cfg.density_gcm3)
-    beam_total = cfg.beam_E_MeVu * cfg.beamA
+    beam_total = cfg.beam_E_MeVu * max(bs.A for bs in cfg.beams)
     e_max_total = 1.5 * beam_total + 50          # covers the beam and any reaction product with margin
 
     written = []

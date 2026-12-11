@@ -14,12 +14,32 @@
 #include "AnalysisLib.h"
 #include "../cleopatra/ClassIsotope.h"
 
+/// One entry of config.jsonc "beam.isotopes" (with its "Ex_MeV" and "fractions" entries). Every beam
+/// property that may differ between beams lives here, so a per-beam energy later is a parse-only change.
+struct BeamSpec {
+  Isotope iso;
+  std::string label = "";       /// name in channel names: "32Si", or "26Al[0.228]" for a repeated isotope
+  unsigned short A = 0, Z = 0;
+  double Ex = 0;                /// excitation energy, MeV
+  double fraction = 1;          /// relative beam intensity
+  std::string stoppingPowerFile = "";
+};
+
+/// One channel = (beam entry, config reaction): config.jsonc runs every reaction with every beam.
 struct Recoil {
 
-  std::string name = "";        /// config.jsonc: e.g. "32Si(d,p)33Si", generated from the isotopes
+  std::string name = "";        /// e.g. "32Si(d,p)33Si", generated from the isotopes
   bool enabled = true;          /// config.jsonc: "enabled"
   std::string side = "both";    /// config.jsonc: "both" | "upstream" | "downstream"
-  double weight = 1.0;          /// config.jsonc: relative yield in the simulation
+  double weight = 1.0;          /// config.jsonc: relative yield in the simulation (the beam fraction not included)
+
+  int reactionIndex = 0;        /// index in config.jsonc "reactions"
+  int beamIndex = 0;            /// index in config.jsonc "beam.isotopes"
+  Isotope beam;
+  unsigned short beamA = 0, beamZ = 0;
+  double beamEx = 0;            /// MeV
+  double beamFraction = 1;
+  std::string beamStoppingPowerFile = "";
 
   Isotope light;
   unsigned short lightA, lightZ; 
@@ -29,10 +49,12 @@ struct Recoil {
   std::string heavyStoppingPowerFile = "";  ///stopping_power_for_heavy_recoil
 
   bool isDecay = false;        ///isDacay
-  unsigned short decayA = 0;     ///decayNucleus_A
-  unsigned short decayZ = 0;     ///decayNucleus_Z
+  unsigned short decayLightA = 0, decayLightZ = 0;   /// config.jsonc "decay.light": the light daughter
+  unsigned short decayA = 0;     ///the heavy daughter = heavy - decay light
+  unsigned short decayZ = 0;
 
   void Print() const {
+    printf("   beam : A = %3d, Z = %2d, Ex = %.3f MeV, fraction %g\n", beamA, beamZ, beamEx, beamFraction);
     printf("  light : A = %3d, Z = %2d \n", lightA, lightZ);
     printf("  heavy : A = %3d, Z = %2d \n", heavyA, heavyZ);
 
@@ -91,9 +113,12 @@ public:
   ReactionConfig(){}
   ~ReactionConfig(){}
 
-  Isotope beam;
-  unsigned short beamA, beamZ;       
-  float beamEx;             ///excitation_energy_of_A[MeV]
+  std::vector<BeamSpec> beams;   ///config.jsonc "beam.isotopes": the beams; each channel (recoil) has its own
+
+  /// The beam of ONE TransferReaction: TransferReaction sets them from its channel; config.jsonc
+  /// leaves them 0 (use recoil[i].beam* or beams[]).
+  unsigned short beamA = 0, beamZ = 0;
+  float beamEx = 0;         ///excitation_energy_of_A[MeV]
   float beamEnergy;         ///MeV/u
   float beamEnergySigma;    ///beam-energy_sigma_in_MeV/u
   float beamTheta;          ///beam-angle_in_mrad
@@ -109,7 +134,6 @@ public:
   bool isTargetScattering;  ///isTargetScattering
   float targetDensity;      ///target_density_in_g/cm3
   float targetThickness;    ///targetThickness_in_cm
-  std::string beamStoppingPowerFile;         ///stopping_power_for_beam
 
   std::vector<Recoil> recoil;
   std::vector<ExcitedEnergies> exList;
@@ -165,7 +189,8 @@ inline void ReactionConfig::Print(int ID, bool withEx) const{
   printf("    is Redo until hit array : %s \n", isRedo ? "Yes" : "No");
   
   printf("================================= Beam\n");
-  printf("   beam : A = %3d, Z = %2d, Ex = %.2f MeV\n", beamA, beamZ, beamEx);
+  for( const auto & b : beams ) printf("   beam : %s, A = %3d, Z = %2d, Ex = %.3f MeV, fraction %g\n", b.label.c_str(), b.A, b.Z, b.Ex, b.fraction);
+  if( beams.empty() ) printf("   beam : A = %3d, Z = %2d, Ex = %.2f MeV\n", beamA, beamZ, beamEx);
   printf(" beam Energy : %.2f +- %.2f MeV/u, dE/E = %5.2f %%\n", beamEnergy, beamEnergySigma, beamEnergySigma/beamEnergy);
   printf("       Angle : x-z %.2f, y-z %.2f, +- %.2f mrad\n", beamTheta, beamPhi, beamThetaSigma);
   printf("      offset : (x,y) = (%.2f, %.2f) mmm \n", beamX, beamY);
@@ -176,7 +201,6 @@ inline void ReactionConfig::Print(int ID, bool withEx) const{
   if(isTargetScattering){
     printf(" target density : %.f g/cm3\n", targetDensity);
     printf("      thickness : %.f cm\n", targetThickness);
-    printf("         beam stopping file : %s \n", beamStoppingPowerFile.c_str());
   }
   
   printf("================================= Number of recoil reactions : %zu\n", recoil.size());

@@ -4,7 +4,7 @@
     simrun.run_sim("working/config.jsonc", dwba="DWBA.root", events=100000)
     simrun.run_dwba("working/DWBA", angles=(0, 180, 1))
 
-The C++ programs do the physics (SimTransfer, SimChecker.C, InFileCreator, ptolemy, ExtractXSec); this
+The C++ programs do the physics (SimTransfer, InFileCreator, ptolemy, ExtractXSec); this
 module checks the input first, builds what is out of date (make), and runs everything from the folder of
 the input file, so relative paths in the config (e.g. "../SRIM/...") mean what they always meant.
 Standard library only.
@@ -76,16 +76,14 @@ def dwba_match(cfg, dwba_root):
     return dwbainput.match(cfg, chans)
 
 
-def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", plot=True, checker=None, echo=_say,
-            sync_config=False):
-    """Check config.jsonc, run SimTransfer, then (plot=True) SimChecker in ROOT.
+def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", echo=_say, sync_config=False):
+    """Check config.jsonc and run SimTransfer (the result is drawn in SolSim's Sim Result tab).
 
     dwba    : DWBA.root for the thetaCM distributions (relative to the config's folder), or None (isotropic);
               a .txt table is converted first with ExtractXSecFromText (see xsec_from_text)
     events  : override "simulation.events" for this run (the config file itself is not changed; the
               transfer.root records the value used)
     seed    : override "simulation.seed"
-    checker : simChecker.jsonc (default: next to the config)
     sync_config: add the DWBA states that config.jsonc lacks (and reactions only in DWBA) to the config
               before the run ("Update config.jsonc" of SolSim's Simulate dialog)
     The config's levels decide what is simulated (greatPlan.md S6b): the match with the DWBA file is
@@ -167,13 +165,6 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", plot
         if tmp is not None and tmp.exists():
             tmp.unlink()
 
-    if plot:
-        chk = Path(checker) if checker else workdir / "simChecker.jsonc"
-        chk = chk if chk.is_absolute() else workdir / chk
-        if not chk.is_file():
-            raise RunError(f"plot settings not found: {chk}")
-        macro = repo_root() / "cleopatra" / "SimChecker.C"
-        _run(["root", "-l", f'{macro}+("{out}", "{chk}")'], workdir, echo)
     return out
 
 

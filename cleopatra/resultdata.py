@@ -3,6 +3,8 @@
 ``aggregate_file(path, reaction, checker, *, config=None, levels=None,
 reactions=None, step_size="4 MB", cancelled=None)`` opens/closes its own ROOT
 file and returns a Result containing context, histograms, fits and hit counts.
+``reaction`` is a channel index (rID) or ALL: every channel in one set of pads
+(simChecker.jsonc "allChannels"), where pExCal becomes pQCal, Q = Q0 - ExCal.
 It makes a preliminary range/count pass, then accumulates fixed-bin histograms.
 No event arrays escape the reducer. ``aggregate_arrays`` is its in-memory peer.
 ``ResultCache`` is an LRU bounded by both entry count and histogram bytes;
@@ -66,6 +68,7 @@ class Result:
     selected_count: int
     hit_codes: np.ndarray
     hit_counts: np.ndarray
+    channel_counts: dict = field(default_factory=dict)   # rID: [events, gated]
 
     @property
     def nbytes(self):
@@ -113,14 +116,23 @@ class ResultCache:
             self.nbytes -= self._items.popitem(last=False)[1].nbytes
 
 
+ALL = -1    # the "reaction" that means every channel at once
+
+
+def pad_names(checker):
+    """The canvas as drawn: with "allChannels", pExCal is pQCal (Ex alone is not comparable across channels)."""
+    every = getattr(checker, "allChannels", False)
+    return [["pQCal" if every and p == "pExCal" else p for p in row] for row in checker.canvas]
+
+
 def required_branches(checker):
     needed = {"hit", "rID", "ExID", "z"} | gate_branches(checker.gate)
     if not checker.thetaCMMax_deg:
         needed.add("thetaCM")
-    for row in checker.canvas:
+    for row in pad_names(checker):
         for pad in row:
             needed.update(PAD_BRANCHES.get(pad, []))
-            if pad == "pExCal":
+            if pad in ("pExCal", "pQCal"):
                 needed.update("ExCal_" + opt for opt in getattr(checker, "pExCal_option", [])
                               if opt in ("E", "XY", "EXY"))
     return needed
@@ -135,9 +147,12 @@ def read_union(tree, checker):
 
 
 def selected(arrays, reaction, gate):
-    # Gates and derived arithmetic operate only on this reaction, then gated rows.
-    in_reaction = arrays["rID"] == reaction
-    values = {k: v[in_reaction] for k, v in arrays.items()}
+    # Gates and derived arithmetic operate only on this reaction (or all), then gated rows.
+    if reaction == ALL:
+        values = arrays
+    else:
+        in_reaction = arrays["rID"] == reaction
+        values = {k: v[in_reaction] for k, v in arrays.items()}
     mask = eval_gate(gate, values)
     return values, {k: v[mask] for k, v in values.items()}
 
@@ -147,32 +162,58 @@ def extrema(values):
     return (float(values.min()), float(values.max())) if len(values) else None
 
 
-def context(config, checker, reaction, levels, reactions, ranges):
-    R = config.reactions[reaction] if config and 0 <= reaction < len(config.reactions) else None
+def _spans(A):
+    zs = [v for p in kinematics.detector_spans(A) for v in p]
+    return min(zs), max(zs)
+
+
+def channel_info(config, ci, levels, reactions):
+    """One channel (rID = ci) for drawing: its config reaction, reached arrays, levels, e max and
+    ground-state Q value Q0 = mA + ma - mb - mB (beam Ex included, so Q = Q0 - Ex for every channel)."""
+    R = config.channels[ci] if config and 0 <= ci < len(config.channels) else None
     arrays = kinematics.reaching_arrays(config, R) if R else []
-    lv = (levels or {}).get(reaction, [row[0] for row in R.levels] if R else [0.])
-    zlo, zhi = 1e9, -1e9
-    for A in arrays:
-        zs = [v for p in kinematics.detector_spans(A) for v in p]
-        zlo, zhi = min(zlo, min(zs) - 50), max(zhi, max(zs) + 50)
-    if zlo >= zhi:
-        zlo, zhi = ranges.get("z", (-500., 500.))
-    emax = -1
+    lv = list((levels or {}).get(ci, [row[0] for row in R.levels] if R else [0.]))
+    emax, q0 = -1, None
     if R:
         K = kinematics.Kinematics(config, R)
+        q0 = K.mA + K.ma - K.mb - K.mB0
         for A in arrays:
-            zs = [v for p in kinematics.detector_spans(A) for v in p]
+            lo, hi = _spans(A)
             for ex in lv:
                 zz, ee = K.ez_curve(ex, A.perp, n=100)
-                m = (zz >= min(zs) - 50) & (zz <= max(zs) + 50) & np.isfinite(ee)
+                m = (zz >= lo - 50) & (zz <= hi + 50) & np.isfinite(ee)
                 if m.any():
                     emax = max(emax, float(ee[m].max()))
+    return {"index": ci, "name": (reactions or {}).get(ci, f"rID {ci}"), "R": R, "arrays": arrays,
+            "levels": lv, "eMax": emax, "Q0": q0}
+
+
+def context(config, checker, reaction, levels, reactions, ranges):
+    if reaction == ALL:
+        ids = sorted(reactions) if reactions else list(range(len(config.channels) if config else 0))
+    else:
+        ids = [reaction]
+    chans = [channel_info(config, ci, levels, reactions) for ci in ids]
+    arrays = list({id(A): A for ch in chans for A in ch["arrays"]}.values())
+    zlo, zhi = 1e9, -1e9
+    for A in arrays:
+        lo, hi = _spans(A)
+        zlo, zhi = min(zlo, lo - 50), max(zhi, hi + 50)
+    if zlo >= zhi:
+        zlo, zhi = ranges.get("z", (-500., 500.))
+    emax = max([ch["eMax"] for ch in chans] + [-1])
     thmax = checker.thetaCMMax_deg
     if not thmax:
         thmax = min(180., 10 * math.ceil(ranges["thetaCM"][1] / 10 + 1e-9)) if "thetaCM" in ranges else 50.
-    return {"name": (reactions or {}).get(reaction, f"rID {reaction}"), "R": R,
-            "arrays": arrays, "levels": lv, "z": (zlo, zhi),
-            "eMax": math.ceil((emax if emax > 0 else 10) * 1.1), "thMax": thmax,
+    one = chans[0] if reaction != ALL else None
+    R = one["R"] if one else None
+    q0 = {ch["index"]: ch["Q0"] for ch in chans if ch["Q0"] is not None}
+    return {"name": one["name"] if one else "all channels", "all": reaction == ALL, "channels": chans,
+            "R": R, "arrays": arrays,
+            "levels": one["levels"] if one else sorted({ex for ch in chans for ex in ch["levels"]}),
+            "Q0": q0, "qLevels": sorted({round(q0[ch["index"]] - ex, 9) for ch in chans if ch["index"] in q0
+                                         for ex in ch["levels"]}),
+            "z": (zlo, zhi), "eMax": math.ceil((emax if emax > 0 else 10) * 1.1), "thMax": thmax,
             "heavy": (R.heavyA, R.heavyZ) if R else None,
             "maxPerp": max([A.perp for A in arrays] + [1.]),
             "recIn": config.recoil_innerR if config else 0.,
@@ -187,6 +228,24 @@ def ex_range(checker, ctx):
     lo, hi = min(lv), max(lv)
     pad = 1 if hi - lo < 1 else (hi - lo) * .3
     return getattr(checker, "exRange_MeV", None) or (lo - pad, hi + pad)
+
+
+def q_range(checker, ctx):
+    """pQCal axis: "qRange_MeV", else the levels' Q values (Q0 - Ex over the channels drawn), padded."""
+    q = ctx["qLevels"] or [0.]
+    lo, hi = min(q), max(q)
+    pad = 1 if hi - lo < 1 else (hi - lo) * .15
+    return getattr(checker, "qRange_MeV", None) or (lo - pad, hi + pad)
+
+
+def q_values(sel, branch, q0):
+    """Q = Q0(rID) - ExCal per event (NaN for a channel without Q0)."""
+    q = np.full(len(sel[branch]), np.nan)
+    rid = sel["rID"]
+    for ci, v in q0.items():
+        m = rid == ci
+        q[m] = v - sel[branch][m]
+    return q
 
 
 def _specs(pad, checker, ctx, ranges, branches, dtypes):
@@ -211,11 +270,16 @@ def _specs(pad, checker, ctx, ranges, branches, dtypes):
         yr = (yr[0] - 1, yr[0] + 1) if yr[0] >= yr[1] else yr
         return {"main": ((x, y), (np.linspace(*xr, 201), np.linspace(*yr, 201)))}
     if pad == "pThetaCM":
-        return {h: (("thetaCM",), (edges("thetaCM", 200, (0, th)),))
-                for h in range(len(ctx["levels"]))}
-    if pad == "pExCal":
+        keys = ([("ch", ch["index"]) for ch in ctx["channels"]] if ctx.get("all")
+                else range(len(ctx["levels"])))
+        return {h: (("thetaCM",), (edges("thetaCM", 200, (0, th)),)) for h in keys}
+    if pad in ("pExCal", "pQCal"):
         names = ["ExCal"] + ["ExCal_" + o for o in ("E", "XY", "EXY")
                                if o in getattr(checker, "pExCal_option", []) and "ExCal_" + o in branches]
+        if pad == "pQCal":
+            if not ctx["Q0"]:
+                raise ValueError("Q0 needs the config saved in the file")
+            return {b: ((b,), (np.linspace(*q_range(checker, ctx), 401),)) for b in names}
         return {b: ((b,), (edges(b, 400, ex_range(checker, ctx)),)) for b in names}
     if pad == "pExCalBudget":
         return {b: ((b,), (np.histogram_bin_edges(
@@ -233,8 +297,8 @@ def aggregate_chunks(chunks, branches, reaction, checker, *, config=None, levels
     if missing_required:
         raise ResultReadError("Missing required branches: " + ", ".join(sorted(missing_required)))
     eval_gate(checker.gate, {b: np.empty(0) for b in branches})
-    pads = list(dict.fromkeys(p for row in checker.canvas for p in row))
-    ranges, hits, dtypes = {}, {}, {}
+    pads = list(dict.fromkeys(p for row in pad_names(checker) for p in row))
+    ranges, hits, dtypes, per = {}, {}, {}, {}
     nr = ng = 0
     missing = {}
     for pad in pads:
@@ -250,6 +314,10 @@ def aggregate_chunks(chunks, branches, reaction, checker, *, config=None, levels
         codes, counts = np.unique(h[np.isfinite(h)].astype(int), return_counts=True)
         for code, count in zip(codes, counts):
             hits[int(code)] = hits.get(int(code), 0) + int(count)
+        for k, part in ((0, all_r), (1, sel)):
+            ids, counts = np.unique(part["rID"].astype(int), return_counts=True)
+            for ci, count in zip(ids, counts):
+                per.setdefault(int(ci), [0, 0])[k] += int(count)
         auto = {b: sel[b] for b in ("z", "thetaCM", "TB") if b in sel}
         if "pTDiffZ" in pads and not missing["pTDiffZ"]:
             auto["dt"] = sel["t"] - sel["tB"]
@@ -293,7 +361,9 @@ def aggregate_chunks(chunks, branches, reaction, checker, *, config=None, levels
                     else:
                         v = sel[names[0]]
                         if pad == "pThetaCM":
-                            v = v[sel["ExID"] == key]
+                            v = v[sel["rID"] == key[1]] if isinstance(key, tuple) else v[sel["ExID"] == key]
+                        elif pad == "pQCal":
+                            v = q_values(sel, names[0], ctx["Q0"])
                         elif pad == "pExCalBudget":
                             v = v - sel["Ex"]
                             v = v[np.isfinite(v) & (np.abs(v) <= .5)]
@@ -302,20 +372,22 @@ def aggregate_chunks(chunks, branches, reaction, checker, *, config=None, levels
                         # Uniform-bin numpy's fast path has subtly different boundary rounding
                         # from arbitrary edges; retain the original bins/range API exactly.
                         limits = ((0, ctx["thMax"]) if pad == "pThetaCM" else
-                                  ex_range(checker, ctx) if pad == "pExCal" else (-.5, .5))
+                                  ex_range(checker, ctx) if pad == "pExCal" else
+                                  q_range(checker, ctx) if pad == "pQCal" else (-.5, .5))
                         h.counts += np.histogram(v, bins=len(edges[0]) - 1, range=limits)[0]
             except Exception as e:
                 errors[pad] = str(e)
-    for h in histograms.get("pExCal", {}).values():
-        check_cancel(cancelled)
-        if "fit" in getattr(checker, "pExCal_option", []) and "pExCal" not in errors:
-            try:
-                h.fits = fit_histogram(h.counts, h.edges[0], ctx["levels"] or [])
-            except Exception as e:
-                errors["pExCal"] = str(e)
+    for pad, peaks in (("pExCal", ctx["levels"]), ("pQCal", ctx["qLevels"])):
+        for h in histograms.get(pad, {}).values():
+            check_cancel(cancelled)
+            if "fit" in getattr(checker, "pExCal_option", []) and pad not in errors:
+                try:
+                    h.fits = fit_histogram(h.counts, h.edges[0], peaks or [])
+                except Exception as e:
+                    errors[pad] = str(e)
     codes = np.array(sorted(hits), dtype=np.int64)
     return Result(ctx, histograms, missing, errors, nr, ng, codes,
-                  np.array([hits[k] for k in codes], dtype=np.int64))
+                  np.array([hits[k] for k in codes], dtype=np.int64), per)
 
 
 def aggregate_arrays(arrays, reaction, checker, **kwargs):
@@ -431,7 +503,7 @@ def eval_gate(expr, arrays):
 
 PAD_BRANCHES = {   # branches each pad reads (besides rID, ExID and the gate)
     "pEZ": ["e", "z"], "pRecoilXY": ["xRecoil", "yRecoil"], "pRecoilXY1": ["xRecoil1", "yRecoil1"],
-    "pRecoilXY2": ["xRecoil2", "yRecoil2"], "pThetaCM": ["thetaCM"], "pExCal": ["ExCal"],
+    "pRecoilXY2": ["xRecoil2", "yRecoil2"], "pThetaCM": ["thetaCM"], "pExCal": ["ExCal"], "pQCal": ["ExCal"],
     "pArrayXY": ["xArray", "yArray"], "pTDiffZ": ["t", "tB", "z"],
     "pRecoilRThetaCM": ["rhoRecoil", "thetaCM"], "pRecoilRZ": ["rhoRecoil", "z"],
     "pRecoilRTR": ["rhoRecoil", "TB"], "pThetaCM_Z": ["thetaCM", "z"],
@@ -484,7 +556,7 @@ def fit_gauss(centers, counts, lo, hi):
 
 
 def fit_levels(values, levels, lo, hi, bins=400):
-    """pExCal "fit": one Gaussian per level, window +- min(0.5 MeV, half the gap to the nearest level).
+    """pExCal / pQCal "fit": one Gaussian per level, window +- min(0.5 MeV, half the gap to the nearest level).
     Returns [(mu, sigma, A) or None per level], with the histogram binning of pExCal."""
     counts, edges = np.histogram(values, bins=bins, range=(lo, hi))
     return fit_histogram(counts, edges, levels)

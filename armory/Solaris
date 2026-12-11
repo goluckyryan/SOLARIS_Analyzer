@@ -53,8 +53,8 @@ usage: {C}Solaris <command> [options]{N}        {C}Solaris help <command>{N}   f
                                             pick levels for config.jsonc in SolSim's Kinematics tab
 
 {H}Simulation{N}
-  {C}sim{N}  [config.jsonc] [--dwba [DWBA.root]]  check the config, run SimTransfer, show SimChecker
-       [--events N] [--seed S] [--out F] [--no-plot] [--checker simChecker.jsonc] [--sync-config]
+  {C}sim{N}  [config.jsonc] [--dwba [DWBA.root]]  check the config, run SimTransfer (view: Solaris solsim)
+       [--events N] [--seed S] [--out F] [--sync-config]
   {C}dwba{N} [DWBA] [--angles MIN MAX STEP]       InFileCreator -> ptolemy -> ExtractXSec: DWBA.root for --dwba
        [--extract xsec|ratio|rutherford] [--plot]
   {C}stopping{N} [config.jsonc] [--force]         stopping tables (pycatima) for target "scattering":
@@ -98,11 +98,11 @@ def cmd_sim(args):
     path = default_file(args.file)
     try:
         out = simrun.run_sim(path, dwba=args.dwba, events=args.events, seed=args.seed, out=args.out,
-                             plot=not args.no_plot, checker=args.checker, sync_config=args.sync_config)
+                             sync_config=args.sync_config)
     except (jsonc.Error, simrun.RunError) as e:
         print(f"{RED}ERR{NC} {e}")
         return 1
-    print(f"{GREEN}done{NC} {out}")
+    print(f"{GREEN}done{NC} {out}   (view: Solaris solsim, Sim Result tab)")
     return 0
 
 
@@ -236,17 +236,16 @@ def build_parser():
     p.set_defaults(func=cmd_levels)
     parsers["levels"] = p
 
-    p = sub.add_parser("sim", help="check config, run SimTransfer, show SimChecker",
-                       description="Check config.jsonc, run SimTransfer (built if out of date), then show the result with "
-                                   "SimChecker in ROOT. Runs in the config's folder, so its relative paths keep their meaning.")
+    p = sub.add_parser("sim", help="check config, run SimTransfer",
+                       description="Check config.jsonc and run SimTransfer (built if out of date); view the result in "
+                                   "SolSim's Sim Result tab (Solaris solsim). Runs in the config's folder, so its relative "
+                                   "paths keep their meaning.")
     p.add_argument("file", nargs="?", help="config.jsonc (default ./config.jsonc, then working/config.jsonc)")
     p.add_argument("--dwba", nargs="?", const="DWBA.root", default=None, metavar="DWBA.root|table.txt",
                    help="thetaCM from DWBA (default file DWBA.root next to the config); a .txt table (# reaction: name / angle Ex=... / rows) is converted with ExtractXSecFromText first; without --dwba: isotropic")
     p.add_argument("--events", type=int, help='override "simulation.events" for this run (the file is not changed)')
     p.add_argument("--seed", type=int, help='override "simulation.seed" (0 = new every run)')
     p.add_argument("--out", default="transfer.root", help="output file (default transfer.root next to the config)")
-    p.add_argument("--no-plot", action="store_true", help="do not open SimChecker")
-    p.add_argument("--checker", help="plot settings (default simChecker.jsonc next to the config)")
     p.add_argument("--sync-config", action="store_true",
                    help="with --dwba: add the DWBA states config.jsonc lacks (and reactions only in DWBA) to it first; "
                         "without it, those are listed and not simulated")

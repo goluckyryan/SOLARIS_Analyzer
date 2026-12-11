@@ -34,7 +34,8 @@ class Kinematics:
         self.cfg, self.reaction = cfg, reaction
         self.B = abs(cfg.B_T)
         self.zb, self.zB = reaction.lightZ, reaction.heavyZ
-        self.mA = mt.mass(cfg.beamA, cfg.beamZ) + cfg.beam_Ex_MeV
+        self.beamA = reaction.beamA                # each channel has its own beam (configcheck)
+        self.mA = mt.mass(reaction.beamA, reaction.beamZ) + reaction.beam_Ex_MeV
         tA, tZ = getattr(reaction, "targetA", 0) or cfg.targetA, getattr(reaction, "targetZ", 0) or cfg.targetZ
         self.ma = mt.mass(tA, tZ)                  # an elum elastic channel has its own target nucleus
         self.mb = mt.mass(reaction.lightA, reaction.lightZ)
@@ -44,7 +45,7 @@ class Kinematics:
 
     def set_beam_energy(self, E_MeVu):
         self.KEA = E_MeVu
-        KE = E_MeVu * self.cfg.beamA
+        KE = E_MeVu * self.beamA
         pA = math.sqrt((self.mA + KE) ** 2 - self.mA ** 2)
         self.Etot = math.sqrt((self.mA + self.ma) ** 2 + 2 * self.ma * KE)     # sqrt(s)
         self.beta = pA / (self.mA + self.ma + KE)

@@ -168,7 +168,7 @@ check "python packages import (pycatima, numpy, uproot, PyQt6, matplotlib)" \
 check "Solaris help"                    "$PY" "$REPO/armory/Solaris" help
 check "Solaris config check (working/config.jsonc)" "$PY" "$REPO/armory/Solaris" config check "$REPO/working/config.jsonc"
 check "short simulation (working/config.jsonc, 20000 events)" \
-      "$PY" "$REPO/armory/Solaris" sim "$REPO/working/config.jsonc" --events 20000 --no-plot --out "$TMPD/transfer.root"
+      "$PY" "$REPO/armory/Solaris" sim "$REPO/working/config.jsonc" --events 20000 --out "$TMPD/transfer.root"
 if [ -d "$REPO/tests" ]; then          # tests/ is local only (not in git); run it when it is there
   check "tests/jsonc  (C++ and Python JSONC readers agree)"  "$PY" "$REPO/tests/jsonc/run_tests.py"
   check "tests/config (config.jsonc rules, C++ = Python)"    "$PY" "$REPO/tests/config/run_tests.py"
