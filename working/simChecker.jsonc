@@ -1,6 +1,6 @@
 // ==================================================================================================
-//  SimChecker plot settings (working/simChecker.jsonc) — how the simulation output is shown.
-//  One canvas per reaction. Read by cleopatra/SimChecker.C (and by SimTransfer at the end).
+//  Sim Result plot settings (working/simChecker.jsonc) — how SolSim's Sim Result tab shows the output.
+//  One set of pads per reaction channel (chosen in the tab), or every channel together ("allChannels").
 //
 //  Plot names (two columns of name | what it shows):
 //    plot name       | shows                          | plot name       | shows
@@ -12,7 +12,8 @@
 //    pRecoilRThetaCM | recoil r vs thetaCM            | pRecoilRZ       | recoil r vs z
 //    pRecoilRTR      | recoil r vs recoil energy      | pThetaCM_Z      | thetaCM vs z
 //    pBeamXY         | reaction vertex (beam spot)    | pExCalBudget    | Ex resolution budget
-//    pHitID          | hit codes of all events (log y)| pEmpty          | nothing
+//    pHitID          | hit codes of all events (log y)| pQCal           | Q value, Q0 - ExCal (+ "pExCal_option")
+//    pEmpty          | nothing                        |                 |
 // ==================================================================================================
 {
   "type": "simChecker",
@@ -36,5 +37,11 @@
                                              //   EXY = both
                                              //   fit = a Gaussian on each level's peak, FWHM [keV] in the legend
   "kinematicLines": false,                   // draw the kinematic curves (EZCurve) on pEZ
-  "exRange_MeV": "auto"                      // Ex axis of pExCal: "auto" or [min, max]
+  "exRange_MeV": "auto",                     // Ex axis of pExCal: "auto" or [min, max]
+
+  "allChannels": false,                      // true: every channel (beam x reaction) in the same pads, no channel
+                                             //   choice; pExCal becomes pQCal, pThetaCM one curve per channel,
+                                             //   kinematic lines one colour per channel
+  "qRange_MeV": "auto"                       // Q axis of pQCal: "auto" (the levels' Q0 - Ex, padded) or [min, max];
+                                             //   Q0 = ground-state Q value of the channel, beam Ex included
 }

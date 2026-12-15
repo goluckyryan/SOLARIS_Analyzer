@@ -1,6 +1,8 @@
 working/Logs
 
 *.root
+*.png
+*.pdf
 *.pcm
 *.d
 *.so
@@ -10,6 +12,7 @@ working/Logs
 data
 data_raw
 root_data
+daq.jsonc
 
 *.in
 *.in.gen
@@ -22,6 +25,12 @@ root_data
 
 tests/
 working/iaea/
+solgen
+
+*.out
+*.Xsec.txt
+
+Logs
 
 cleopatra/ExtractXSec
 cleopatra/ExtractXSecFromText
@@ -36,6 +45,9 @@ cleopatra/SimTransfer
 cleopatra/Cleopatra
 
 EventBuilder
+armory/SolBuilder
+armory/.mapping.stamp
+armory/.mapping_text.inc
 
 __pycache__
 *.DS_Store

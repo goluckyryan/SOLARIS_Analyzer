@@ -31,7 +31,7 @@ timeWin=$3
 
 source ${SOLARISANADIR}/armory/Process_BasicConfig
 if [ -z $expName ]; then
-    source $SOLARISANADIR/working/expName.sh
+    eval "$("$SOLARISANADIR/armory/Solaris" expinfo --shell)"   # data_raw/expInfo.jsonc (from the DAQ)
 fi
 
 runNum=${RUN#0} #remove zero

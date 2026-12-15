@@ -1,49 +1,62 @@
-"""solgen: synthetic SOLARIS runs, written as the DAQ's .sol files, from working/Mapping.h.
+#!/usr/bin/env python3
+"""solGen: synthetic SOLARIS runs written as the DAQ's .sol files, for DEVELOPMENT only (testing the event
+builders and Monitor without beam). Not part of the Solaris CLI; run it directly:
 
-    Solaris gen                          # physics: working/transfer.root (SimTransfer) -> .sol, one file per board
-    Solaris gen --toy 100000             # no simulation needed: random array + recoil events
-    Solaris help gen                     # all options
+    cleopatra/solGen.py                       # physics: ./transfer.root, else working/transfer.root (SimTransfer)
+    cleopatra/solGen.py --toy 100000          # no simulation needed: random array + recoil events
+    cleopatra/solGen.py --help                # all options
 
-Why: the event builders (DAQ Aux/EventBuilder + GeneralSort, and SolBuilder later) and Monitor can be checked
-against a known answer without beam. Every hit written is also saved in a truth file next to the data.
-
-What is written (all next to each other in --out-dir):
+What is written (--out-dir, default ./solgen):
     <exp>_<run>_<bd>_<sn>_<idx>.sol   one stream per board of Mapping.h, named as MainWindow::StartACQ names
                                      them; split at --max-file-mb like the DAQ's MaxOutFileSize rollover
-    <exp>_<run>_truth.npz             every hit (board, channel, detID, ts, energy, event) and every event
-                                     (time, Ex, reaction, e, xCal, z, recoil deposits); numpy
-    <exp>_<run>_solgen.json           the options, the seed, the mapping and config hashes, the gains used
-    correction_*.dat                  only with --gains ideal|random: the calibration that undoes the gains, in
-                                     the format ClassCorrParas.h reads, so Monitor gets the physics back
+    expInfo.jsonc                     expName and runID, as the DAQ keeps it in its raw-data folder
+
+The tests (tests/solgen, tests/builder) import this module: generate() also returns the truth of every hit
+and event in memory, which they compare the builders' output against. Nothing else is written.
 
 The .sol layout is the one Aux/SolReader.h reads (SOLARIS_DAQ docs/sol-file-format.md): blocks of a 2-byte
 identifier 0xAA00 | format (+0x10 for PSD), little-endian, packed; 6-byte timestamp in ns, a multiple of the
 board tick; fine timestamp = the 10-bit fraction of a tick times tick2ns (the DAQ's 1/1024 ns convention).
 Each board's stream is sorted by time, as a digitizer's is.
 
-How the energies are made (inverse of Monitor.C, so Monitor with the matching correction_*.dat gives back the
-simulated e and z):
-    Monitor:  eCal = e / a + b              (correction_e.dat:      a b)
-              xfCal = xf * k1 + k0          (correction_xfxn_e.dat: k0 k1)
-              xnCal = xn * c * k1 + k0      (correction_xf_xn.dat:  c)
-              xCal  = 0.5 + 0.5 (xfCal - xnCal) / e        <- raw e
-              xCal  = (xCal - 0.5) / s + 0.5               (correction_scaleX.dat: s)
-              z = L (xCal - 1) + detPos   (upstream, firstPos < 0)  |  z = L (1 - xCal) + detPos  (downstream)
-    here, from the simulated E [MeV] and detX in [-1, 1] (x01 = (detX + 1) / 2):
-              xCal = x01 upstream, 1 - x01 downstream;   e = a (E - b);   xp = (xCal - 0.5) s + 0.5
-              xf = (e xp - k0) / k1;   xn = (e (1 - xp) - k0) / (c k1)
+How the energies are made: one gain for every channel, ADC_PER_MEV = 250 ch/MeV, no offsets, no
+correction_*.dat read or written. From the simulated E [MeV] and detX in [-1, 1] (x01 = (detX + 1) / 2):
+    xCal = x01 upstream (firstPos < 0), 1 - x01 downstream
+    e = 250 E;   xf = e xCal;   xn = e (1 - xCal)        (so xf + xn = e, and xCal = xf / e)
 Recoil: a hit when innerR <= rhoRecoil <= outerR; the sector (of NRDT / 2) from the azimuth; TB is split into
 the dE and E deposits of the Si telescope (dE_um, E_um of config.jsonc) with pycatima; rdt[2s] = E, rdt[2s+1]
-= dE, as Monitor reads them; channel = deposit / --rdt-mev-per-ch.
+= dE, as Monitor reads them; channel = 250 x deposit [MeV]. A value above 65535 (262 MeV) is not written.
 """
 import hashlib
-import json
 import math
 import os
 import re
+import sys
 from pathlib import Path
 
-import numpy as np
+_HERE = Path(__file__).resolve().parent
+
+
+def _use_project_python():
+    """Re-run with the repo's .venv Python (numpy, uproot, pycatima), or $SOLARIS_PYTHON."""
+    if os.environ.get("_SOLARIS_REEXEC"):
+        return
+    target = os.environ.get("SOLARIS_PYTHON") or str(_HERE.parent / ".venv" / "bin" / "python")
+    if not os.path.isfile(target) or not os.access(target, os.X_OK):
+        return
+    if os.path.realpath(sys.prefix) == os.path.realpath(str(Path(target).parent.parent)):
+        return
+    os.environ["_SOLARIS_REEXEC"] = "1"
+    os.execv(target, [target, str(Path(__file__).resolve())] + sys.argv[1:])
+
+
+if __name__ == "__main__":
+    _use_project_python()
+for _p in (_HERE, _HERE.parent / "armory"):          # jsonc, configcheck, recoil; expinfo
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import numpy as np  # noqa: E402
 
 
 class GenError(Exception):
@@ -174,79 +187,14 @@ def pulse(n, amp, t0, rise, decay, baseline):
     return baseline + np.where(t >= 0, y, 0.0)
 
 
-# =============================================================================================== gains
-CORR_FILES = ("correction_e.dat", "correction_xfxn_e.dat", "correction_xf_xn.dat", "correction_scaleX.dat")
+# =============================================================================================== gain
+ADC_PER_MEV = 250.0     # every channel, array and recoil
 
 
-class Gains:
-    """Per array detID: e = a (E - b); k0, k1, c, s as in the module docstring. Index = global detID."""
-
-    def __init__(self, n, a=250.0):
-        self.a = np.full(n, float(a))
-        self.b = np.zeros(n)
-        self.k0 = np.zeros(n)
-        self.k1 = np.ones(n)
-        self.c = np.ones(n)
-        self.s = np.ones(n)
-        self.source = "ideal"
-
-    @classmethod
-    def from_dir(cls, d, n):
-        """The calibration in d/correction_*.dat taken as the truth (Monitor then reads the same files).
-        A missing file or missing rows stay ideal; returns (gains, notes)."""
-        g, notes = cls(n), []
-        g.source = f"correction_*.dat in {d}"
-
-        def rows(name, ncol):
-            p = Path(d) / name
-            if not p.is_file():
-                notes.append(f"{name} not found: ideal")
-                return []
-            vals = [float(v) for v in p.read_text().split()]
-            out = [vals[i:i + ncol] for i in range(0, len(vals) - ncol + 1, ncol)]
-            if len(out) < n:
-                notes.append(f"{name} has {len(out)} rows for {n} detectors: the rest ideal")
-            return out[:n]
-
-        for i, (a, b) in enumerate(rows("correction_e.dat", 2)):
-            g.a[i], g.b[i] = a, b
-        for i, (k0, k1) in enumerate(rows("correction_xfxn_e.dat", 2)):
-            g.k0[i], g.k1[i] = k0, k1
-        for i, (c,) in enumerate(rows("correction_xf_xn.dat", 1)):
-            g.c[i] = c
-        for i, (s,) in enumerate(rows("correction_scaleX.dat", 1)):
-            g.s[i] = s
-        return g, notes
-
-    @classmethod
-    def random(cls, n, rng):
-        g = cls(n)
-        g.source = "random"
-        g.a = rng.uniform(220, 300, n)
-        g.b = rng.uniform(-0.05, 0.10, n)
-        g.k0 = rng.uniform(-5, 5, n)
-        g.k1 = rng.uniform(0.9, 1.1, n)
-        g.c = rng.uniform(0.9, 1.1, n)
-        g.s = rng.uniform(0.97, 1.0, n)
-        return g
-
-    def write(self, d):
-        """The correction_*.dat that undo these gains (ClassCorrParas.h formats)."""
-        d = Path(d)
-        (d / "correction_e.dat").write_text("".join(f"  {a:.8f}\t {b:.6f}\n" for a, b in zip(self.a, self.b)))
-        (d / "correction_xfxn_e.dat").write_text("".join(f" {k0:.6f}   {k1:.6f}\n" for k0, k1 in zip(self.k0, self.k1)))
-        (d / "correction_xf_xn.dat").write_text("".join(f" {c:.6f}\n" for c in self.c))
-        (d / "correction_scaleX.dat").write_text("".join(f" {s:.6f}\n" for s in self.s))
-
-    def raw(self, ids, E, xCal):
-        """(e, xf, xn) as float ADC channels of detectors ids with energy E [MeV] at xCal."""
-        a, b, k0, k1, c, s = (v[ids] for v in (self.a, self.b, self.k0, self.k1, self.c, self.s))
-        e = a * (E - b)
-        xp = (xCal - 0.5) * s + 0.5
-        return e, (e * xp - k0) / k1, (e * (1 - xp) - k0) / (c * k1)
-
-    def table(self):
-        return {k: getattr(self, k).tolist() for k in ("a", "b", "k0", "k1", "c", "s")}
+def array_raw(E, xCal):
+    """(e, xf, xn) as float ADC channels for energy E [MeV] at xCal."""
+    e = ADC_PER_MEV * np.asarray(E, float)
+    return e, e * xCal, e * (1 - xCal)
 
 
 # =============================================================================================== events
@@ -303,10 +251,10 @@ def channel_table(mapping, name, n):
     return bd, ch
 
 
-def add_array_hits(hits, mapping, gains, ev, det, E, xCal, t_ns, rng, single_side_frac):
+def add_array_hits(hits, mapping, ev, det, E, xCal, t_ns, rng, single_side_frac):
     """e, xf, xn hits of array detectors det (global detID) for events ev."""
-    n = len(gains.a)
-    e, xf, xn = gains.raw(det, E, xCal)
+    n = mapping.detNum[mapping.type_index("e")]
+    e, xf, xn = array_raw(E, xCal)
     keep_xf = np.ones(len(det), bool)
     keep_xn = np.ones(len(det), bool)
     if single_side_frac > 0:
@@ -323,7 +271,7 @@ def add_array_hits(hits, mapping, gains, ev, det, E, xCal, t_ns, rng, single_sid
                  mapping.base(mapping.type_index(name)) + det[ok], E[ok])
 
 
-def add_recoil_hits(hits, mapping, ev, sector, dE, Er, t_ns, mev_per_ch):
+def add_recoil_hits(hits, mapping, ev, sector, dE, Er, t_ns):
     """rdt[2s] = E, rdt[2s+1] = dE (Monitor.C's pairing)."""
     k = mapping.type_index("rdt")
     nr = mapping.detNum[k]
@@ -332,7 +280,7 @@ def add_recoil_hits(hits, mapping, ev, sector, dE, Er, t_ns, mev_per_ch):
         slot = 2 * sector + off
         ok = (slot < nr) & np.isfinite(dep) & (dep > 0)
         ok[ok] &= bd[slot[ok]] >= 0
-        hits.add(bd[slot[ok]], ch[slot[ok]], t_ns[ok], dep[ok] / mev_per_ch, ev[ok], kind,
+        hits.add(bd[slot[ok]], ch[slot[ok]], t_ns[ok], dep[ok] * ADC_PER_MEV, ev[ok], kind,
                  mapping.base(k) + slot[ok], dep[ok])
 
 
@@ -382,7 +330,7 @@ def sim_config(opt, notes):
     return cfg, f"{opt.source}:config"
 
 
-def physics_events(path, cfg, mapping, gains, rng, opt, notes):
+def physics_events(path, cfg, mapping, rng, opt, notes):
     """Events of a SimTransfer transfer.root -> hits + per-event truth."""
     try:
         import uproot
@@ -415,12 +363,12 @@ def physics_events(path, cfg, mapping, gains, rng, opt, notes):
         det[m] = A.firstDetID + T["detRowID"][arr][m] * len(A.pos) + T["detID"][arr][m]
         x01 = (T["x"][arr][m] + 1) / 2
         xCal[m] = x01 if A.firstPos < 0 else 1 - x01
-    ok = (det >= 0) & (det < len(gains.a))
+    ok = (det >= 0) & (det < mapping.detNum[mapping.type_index("e")])
     if (~ok).any():
-        notes.append(f"{int((~ok).sum())} array hits have a detID outside the gains table: skipped")
+        notes.append(f"{int((~ok).sum())} array hits have a detID outside e[] of Mapping.h: skipped")
     arr, det, xCal = arr[ok], det[ok], xCal[ok]
     t_arr = t0[arr] + T["t"][arr] + rng.normal(0, opt.jitter_ns, len(arr))
-    add_array_hits(HITS, mapping, gains, arr, det, T["e"][arr], xCal, t_arr, rng, opt.single_side_frac)
+    add_array_hits(HITS, mapping, arr, det, T["e"][arr], xCal, t_arr, rng, opt.single_side_frac)
 
     # ---- recoil
     nSec = mapping.detNum[mapping.type_index("rdt")] // 2
@@ -457,7 +405,7 @@ def physics_events(path, cfg, mapping, gains, rng, opt, notes):
         if split != "pycatima":
             notes.append(f"pycatima not available: recoil dE = {opt.dE_fraction:g} * TB (--dE-fraction)")
         t_rec = t0[rec] + T["tB"][rec] + rng.normal(0, opt.jitter_ns, len(rec))
-        add_recoil_hits(HITS, mapping, rec, sector[rec], dE[rec], Er[rec], t_rec, opt.rdt_mev_per_ch)
+        add_recoil_hits(HITS, mapping, rec, sector[rec], dE[rec], Er[rec], t_rec)
 
     ev_det = np.full(N, -1)
     ev_x = np.full(N, np.nan)
@@ -468,10 +416,10 @@ def physics_events(path, cfg, mapping, gains, rng, opt, notes):
     return truth, t0[-1] if N else opt.t_start_ns
 
 
-def toy_events(n, mapping, gains, rng, opt):
+def toy_events(n, mapping, rng, opt):
     """Random events, no simulation: an array detector with e, xf, xn all mapped, E ~ U(1, 9) MeV,
     xCal ~ U(0.05, 0.95); a recoil hit (random sector, dE, E) with probability 0.7."""
-    cand = [s for s in range(len(gains.a)) if all(mapping.locate(t, s) for t in ("e", "xf", "xn"))]
+    cand = [s for s in range(mapping.detNum[mapping.type_index("e")]) if all(mapping.locate(t, s) for t in ("e", "xf", "xn"))]
     if not cand:
         raise GenError("--toy: no detID has e, xf and xn all in Mapping.h")
     t0 = opt.t_start_ns + np.cumsum(rng.exponential(1e9 / opt.rate, n))
@@ -479,7 +427,7 @@ def toy_events(n, mapping, gains, rng, opt):
     det = rng.choice(np.array(cand), n)
     E = rng.uniform(1, 9, n)
     xCal = rng.uniform(0.05, 0.95, n)
-    add_array_hits(HITS, mapping, gains, ev, det, E, xCal, t0 + 20 + rng.normal(0, opt.jitter_ns, n), rng,
+    add_array_hits(HITS, mapping, ev, det, E, xCal, t0 + 20 + rng.normal(0, opt.jitter_ns, n), rng,
                    opt.single_side_frac)
     nSec = mapping.detNum[mapping.type_index("rdt")] // 2
     sector = np.full(n, -1)
@@ -491,8 +439,7 @@ def toy_events(n, mapping, gains, rng, opt):
         dE[r] = rng.uniform(25, 60, int(r.sum()))
         Er[r] = rng.uniform(40, 120, int(r.sum()))
         rr = np.where(r)[0]
-        add_recoil_hits(HITS, mapping, rr, sector[rr], dE[rr], Er[rr], t0[rr] + 22 + rng.normal(0, opt.jitter_ns, len(rr)),
-                        opt.rdt_mev_per_ch)
+        add_recoil_hits(HITS, mapping, rr, sector[rr], dE[rr], Er[rr], t0[rr] + 22 + rng.normal(0, opt.jitter_ns, len(rr)))
     truth = dict(t0=t0, e=E, xCal=xCal, detID=det, sector=sector, rdtDE=dE, rdtE=Er)
     return truth, t0[-1] if n else opt.t_start_ns
 
@@ -590,8 +537,25 @@ def in_expdata(path):
     return "ExpData" in real.parts
 
 
+def write_expinfo(out_dir, exp, run):
+    """expInfo.jsonc next to the runs, as the DAQ keeps it in its raw-data folder: expName, and runID =
+    the highest run made here (field-level update; elogID kept). Returns notes."""
+    import expinfo
+    path = Path(out_dir) / expinfo.FILE_NAME
+    try:
+        cur = expinfo.load(path) if path.exists() else None
+    except (OSError, ValueError) as e:
+        return [f"{path.name} not updated: {e}"]
+    if cur is not None and cur["expName"] != exp:
+        return [f"{path.name} names experiment {cur['expName']!r}, not {exp!r}: not updated"]
+    run_id = max(run, cur["runID"]) if cur else run
+    expinfo.update(path, expName=exp, runID=run_id)
+    return []
+
+
 def generate(opt, log=print):
-    """Make one synthetic run; returns the list of files written."""
+    """Make one synthetic run; returns (files written, truth). truth: hit_* (every hit written: bd, ch, detID,
+    ts, fine, adc, event, kind, energy_mev, t, rise, decay), ev_* (every event), counts, config_used, seed."""
     global HITS
     if opt.format not in FORMATS:
         raise GenError(f"--format must be one of {list(FORMATS)}")
@@ -604,7 +568,6 @@ def generate(opt, log=print):
     mapping = Mapping(opt.mapping)
     for t in ("e", "xf", "xn", "rdt"):
         mapping.type_index(t)
-    nArr = mapping.detNum[mapping.type_index("e")]
     rng = np.random.default_rng(opt.seed if opt.seed > 0 else None)
     seed = opt.seed
     if seed <= 0:                                        # record the seed actually used
@@ -621,30 +584,17 @@ def generate(opt, log=print):
         raise GenError(f"{len(existing)} file(s) of run {opt.run} already in {out_dir} "
                        f"(e.g. {existing[0].name}); --force to replace, or another --run")
 
-    # ---- gains
-    if opt.gains == "auto":
-        opt.gains = "ideal" if opt.toy else "working"
-    if opt.gains == "working":
-        gains, gnotes = Gains.from_dir(opt.corr_dir, nArr)
-        notes += gnotes
-    elif opt.gains == "random":
-        gains = Gains.random(nArr, rng)
-    elif opt.gains == "ideal":
-        gains = Gains(nArr, opt.ideal_gain)
-    else:
-        raise GenError("--gains must be auto, working, ideal or random")
-
     HITS = Hits()
     cfg = None
     if opt.toy:
-        truth, t_end = toy_events(opt.toy, mapping, gains, rng, opt)
+        truth, t_end = toy_events(opt.toy, mapping, rng, opt)
         source = f"toy {opt.toy}"
     else:
         if not Path(opt.source).is_file():
             raise GenError(f"{opt.source} not found: run `Solaris sim` first, or use --toy N")
         cfg, cfg_from = sim_config(opt, notes)
         notes += array_layout(mapping, cfg)
-        truth, t_end = physics_events(opt.source, cfg, mapping, gains, rng, opt, notes)
+        truth, t_end = physics_events(opt.source, cfg, mapping, rng, opt, notes)
         source = str(opt.source)
     add_defects(HITS, mapping, rng, opt, t_end)
     H = HITS.merged()
@@ -652,8 +602,10 @@ def generate(opt, log=print):
 
     # ---- digitize: ADC (rounded), threshold, tick and fine timestamp
     adc = np.round(H["energy"])
-    keep = (adc >= max(opt.threshold, 0)) & (adc <= 65535) & np.isfinite(H["t"]) & (H["t"] >= 0)
-    nThr = int((~keep).sum())
+    over = adc > 65535
+    keep = (adc >= max(opt.threshold, 0)) & ~over & np.isfinite(H["t"]) & (H["t"] >= 0)
+    nOver = int(over.sum())
+    nThr = int((~keep).sum()) - nOver
     H = {k: v[keep] for k, v in H.items()}
     H["adc"] = adc[keep].astype(np.uint16)
     tick = opt.tick_ns
@@ -681,34 +633,22 @@ def generate(opt, log=print):
             continue
         files += write_board(run_files(out_dir, opt.exp, opt.run, bd, sn[bd]), H, idx, opt.format, opt.psd, opt, rng)
 
-    # ---- truth + record
-    base = out_dir / f"{opt.exp}_{opt.run:03d}"
-    np.savez_compressed(f"{base}_truth.npz",
-                        **{f"hit_{k}": H[k] for k in ("bd", "ch", "detID", "ts", "fine", "adc", "event", "kind",
-                                                      "energy_mev", "t", "rise", "decay")},
-                        **{f"ev_{k}": np.asarray(v) for k, v in truth.items()},
-                        kind_names=np.array(KIND_NAMES))
-    if opt.gains in ("ideal", "random"):
-        gains.write(out_dir)
+    # ---- truth, in memory only (for the tests)
     counts = {KIND_NAMES[k]: int((H["kind"] == k).sum()) for k in range(len(KIND_NAMES))}
-    record = dict(type="solgen", source=source, exp=opt.exp, run=opt.run, seed=seed,
-                  format=opt.format, psd=opt.psd, tick_ns=tick, rate_Hz=opt.rate, t_start_ns=opt.t_start_ns,
-                  mapping=dict(path=str(opt.mapping), sha1=mapping.sha1()),
-                  config=None if cfg is None else dict(used=cfg_from, path=str(opt.config),
-                                                       sha1=hashlib.sha1(cfg.source_text.encode()).hexdigest()),
-                  gains=dict(mode=opt.gains, source=gains.source, **gains.table()),
-                  rdt_mev_per_ch=opt.rdt_mev_per_ch, threshold=opt.threshold, jitter_ns=opt.jitter_ns,
-                  noise_rate_Hz=opt.noise_rate, unmapped_rate_Hz=opt.unmapped_rate, dup_frac=opt.dup_frac,
-                  single_side_frac=opt.single_side_frac, trace_len=opt.trace_len,
-                  hits=counts, below_threshold=nThr, files=[p.name for p in files], notes=notes)
-    Path(f"{base}_solgen.json").write_text(json.dumps(record, indent=1) + "\n")
+    T = {f"hit_{k}": H[k] for k in ("bd", "ch", "detID", "ts", "fine", "adc", "event", "kind",
+                                     "energy_mev", "t", "rise", "decay")}
+    T.update({f"ev_{k}": np.asarray(v) for k, v in truth.items()})
+    T.update(counts=counts, config_used=None if cfg is None else cfg_from, seed=seed, source=source,
+             below_threshold=nThr, overflow=nOver)
+    notes += write_expinfo(out_dir, opt.exp, opt.run)
 
     for n in notes:
         log(f"  note: {n}")
     dur = (t_end - opt.t_start_ns) * 1e-9
     log(f"  {nh} hits in {len(files)} file(s), {dur:.3f} s of beam; "
-        + ", ".join(f"{k} {v}" for k, v in counts.items() if v) + f"; {nThr} below threshold")
-    return files
+        + ", ".join(f"{k} {v}" for k, v in counts.items() if v) + f"; {nThr} below threshold" + (f", {nOver} above 65535 (not written)" if nOver else "")
+        + f"; seed {seed}")
+    return files, T
 
 
 def add_arguments(p, default_file):
@@ -718,7 +658,6 @@ def add_arguments(p, default_file):
     p.add_argument("--use-config", action="store_true",
                    help="place hits with --config, not with the config stored in transfer.root (the default)")
     p.add_argument("--mapping", help="Mapping.h (default: next to config.jsonc)")
-    p.add_argument("--corr-dir", help="where correction_*.dat are read for --gains working (default: next to config)")
     p.add_argument("--out-dir", default="solgen", help="output folder (default ./solgen)")
     p.add_argument("--exp", default="solgen", help="experiment name in the file names")
     p.add_argument("--run", type=int, default=1)
@@ -732,11 +671,6 @@ def add_arguments(p, default_file):
     p.add_argument("--tick-ns", type=float, default=8.0, help="board clock tick [ns] (8 = VX2745)")
     p.add_argument("--t-start-ns", type=float, default=1e6)
     p.add_argument("--jitter-ns", type=float, default=1.0, help="time spread of each hit [ns, sigma]")
-    p.add_argument("--gains", default="auto", choices=["auto", "working", "ideal", "random"],
-                   help="working: correction_*.dat taken as the truth (default with a simulation) | "
-                        "ideal (default with --toy) | random; ideal and random write correction_*.dat to --out-dir")
-    p.add_argument("--ideal-gain", type=float, default=250.0, help="ch/MeV for --gains ideal")
-    p.add_argument("--rdt-mev-per-ch", type=float, default=2.0)
     p.add_argument("--dE-fraction", type=float, default=0.3, help="recoil dE / TB when pycatima is missing")
     p.add_argument("--threshold", type=int, default=10, help="hits below this ADC value are not written")
     p.add_argument("--noise-rate", type=float, default=0.0, help="random singles per mapped channel [Hz]")
@@ -756,7 +690,7 @@ def add_arguments(p, default_file):
 
 
 def resolve(opt):
-    """fill the file defaults: config.jsonc as `Solaris` finds it, Mapping.h / correction_*.dat next to it."""
+    """fill the file defaults: config.jsonc as `Solaris` finds it, Mapping.h next to it."""
     repo_working = Path(__file__).resolve().parent.parent / "working"
 
     def df(name):                       # Solaris's rule (./name, then $SOLARISANADIR/working), then this repo's working/
@@ -766,7 +700,42 @@ def resolve(opt):
     opt.config = Path(opt.config) if opt.config else df("config.jsonc")
     here = opt.config.parent
     opt.mapping = Path(opt.mapping) if opt.mapping else here / "Mapping.h"
-    opt.corr_dir = Path(opt.corr_dir) if opt.corr_dir else here
     if not opt.toy:
         opt.source = Path(opt.file) if opt.file else df("transfer.root")
     return opt
+
+
+def default_file(arg, name):
+    """the given file, else ./<name>, else $SOLARISANADIR/working/<name> (as Solaris finds files)"""
+    if arg:
+        return Path(arg)
+    if Path(name).is_file():
+        return Path(name)
+    ana = os.environ.get("SOLARISANADIR")
+    if ana and (Path(ana) / "working" / name).is_file():
+        return Path(ana) / "working" / name
+    return Path(name)
+
+
+def main(argv=None):
+    import argparse
+    import jsonc
+    p = argparse.ArgumentParser(prog="solGen.py", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    add_arguments(p, default_file)
+    opt = p.parse_args(argv)
+    try:
+        opt = resolve(opt)
+        print(f"solGen: {'toy ' + str(opt.toy) if opt.toy else opt.source} -> {opt.out_dir}/  "
+              f"(mapping {opt.mapping}, format {opt.format})")
+        files, _ = generate(opt)
+    except (GenError, jsonc.Error) as e:
+        print(f"ERR {e}")
+        return 1
+    for f in files:
+        print(f"  {f}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

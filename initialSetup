@@ -97,7 +97,7 @@ fi
 if command -v gsl-config >/dev/null 2>&1; then
   ok "GSL $(gsl-config --version)"
 else
-  warn "GSL not found (needed later by SolBuilder; the simulation does not need it)"
+  warn "GSL not found (SolBuilder needs it; the simulation does not)"
   if [ "$OS" = Darwin ]; then todo "brew install gsl"; else todo "sudo apt-get install -y libgsl-dev"; fi
 fi
 
@@ -147,9 +147,20 @@ run "$VENV/bin/python" -m pip install --quiet -r "$REPO/requirements.txt" || {
   echo "${R}pip install failed.${N} Behind a proxy: export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890"
   exit 1; }
 
+#=============================================================== submodules
+step "Submodules (SolFormat: the .sol format, shared with SOLARIS_DAQ)"
+run git -C "$REPO" submodule update --init || { echo "${R}git submodule update failed${N} (ssh key for github.com?)"; exit 1; }
+run git -C "$REPO" config submodule.recurse true      # git pull / checkout then keep the submodule in step
+
 #=============================================================== build
 step "Build (cleopatra)"
 run make -s -C "$REPO/cleopatra" || { echo "${R}build failed${N}"; exit 1; }
+if command -v gsl-config >/dev/null 2>&1; then
+  step "Build (SolBuilder, with working/Mapping.h)"
+  run make -s -C "$REPO/armory" || { echo "${R}SolBuilder build failed${N}"; exit 1; }
+else
+  warn "SolBuilder not built: no GSL (see above)"
+fi
 
 #=============================================================== verify
 step "Verify"
@@ -175,6 +186,7 @@ if [ -d "$REPO/tests" ]; then          # tests/ is local only (not in git); run 
   check "tests/iaea   (IAEA levels, write_levels, offline)"  "$PY" "$REPO/tests/iaea/run_tests.py"
   check "tests/dwbamatch (config.jsonc <-> DWBA matching)"  "$PY" "$REPO/tests/dwbamatch/run_tests.py"
   check "tests/kinematics (kinematics.py = SimTransfer curves)" "$PY" "$REPO/tests/kinematics/run_tests.py"
+  check "tests/builder (SolBuilder vs the truth and the old pipeline)" "$PY" "$REPO/tests/builder/run_tests.py" --quick
   check "tests/solsim (GUI, headless)"                       env QT_QPA_PLATFORM=offscreen "$PY" "$REPO/tests/solsim/run_tests.py"
   PTOLEMY_OK=1
   if [ "$OS" = Darwin ]; then

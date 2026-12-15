@@ -15,12 +15,13 @@ fi
 export SOLARISANADIR
 
 
-export PATH=$PATH:$SOLARISANADIR/armory:$SOLARISANADIR/cleopatra
+export PATH=$PATH:$SOLARISANADIR/armory:$SOLARISANADIR/cleopatra:$SOLARISANADIR/SolFormat
 
 if [[ $- == *i* || -t 1 ]]; then
   echo "####### set global variable SOLARISANADIR = ${SOLARISANADIR}"
   echo "####### add ${SOLARISANADIR}/armory into PATH"
   echo "####### add ${SOLARISANADIR}/cleopatra into PATH"
+  echo "####### add ${SOLARISANADIR}/SolFormat into PATH"
 fi
 
 ###########################
@@ -67,7 +68,9 @@ function ShowRunSize {
   	echo 'Please set run number '
     return 0
   fi
-  source $SOLARISANADIR/data_raw/expName.sh
+  local info
+  info=$("$SOLARISANADIR/armory/Solaris" expinfo --shell) || return 1   # data_raw/expInfo.jsonc
+  eval "$info"
   RUN=$1
   if [ ${RUN} = "latest" ]; then
     RUN=${runID}

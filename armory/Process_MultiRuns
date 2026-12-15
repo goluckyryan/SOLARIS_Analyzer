@@ -32,7 +32,7 @@ if [ $# -ge 5 ]; then traceMethod=$5; fi
 if [ $# -ge 6 ]; then nTerminal=$6; fi
 
 source ${SOLARISANADIR}/armory/Process_BasicConfig
-source ${SOLARISANADIR}/working/expName.sh
+eval "$("$SOLARISANADIR/armory/Solaris" expinfo --shell)"   # data_raw/expInfo.jsonc (from the DAQ)
 
 
 if [ $PCID -eq 2 ]; then

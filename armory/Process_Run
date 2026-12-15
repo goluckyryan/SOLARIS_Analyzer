@@ -69,7 +69,7 @@ echo "###        Monitor : $isMonitor"
 echo "#################################################"
 
 source ${SOLARISANADIR}/armory/Process_BasicConfig
-source ${rawDataPath}/expName.sh
+eval "$("$SOLARISANADIR/armory/Solaris" expinfo --shell "${rawDataPath}/expInfo.jsonc")"   # from the DAQ
 
 #################################### CHECK IS RUN DATA EXIST
 isRunDataExist=false

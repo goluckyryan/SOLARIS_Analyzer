@@ -142,16 +142,18 @@ void Monitor(TChain *gen_tree){
   /// TEMPORARY until the per-reaction Monitor (greatPlan.md Phase 7): as with the old text files, enabled
   /// array i is reconstructed with reaction i of config.jsonc. Phase 7 replaces this with every array hit
   /// reconstructed under each reaction, selected by a per-reaction recoil cut in this file.
+  /// With several beams, reaction i is reconstructed with its first beam (channel i * nBeam).
   TransferReaction * transfer = new TransferReaction[numGeo];
   int tempCount = 0;
+  const int nBeam = (int) cfg->reaction.beams.size();
   for( int i = 0; i < (int) detGeo->array.size() ; i++){
     if( !detGeo->array[i].enable ) continue;
-    if( i >= (int) cfg->reaction.recoil.size() ){
+    if( i * nBeam >= (int) cfg->reaction.recoil.size() ){
       printf("\e[31m !!!!!! array \"%s\" (#%d) has no reaction #%d in config.jsonc to reconstruct Ex with (Monitor still pairs array i with reaction i)\e[0m\n",
              detGeo->array[i].name.c_str(), i, i);
       return;
     }
-    transfer[tempCount].SetReactionFromReactionConfigClass(cfg->reaction, i);
+    transfer[tempCount].SetReactionFromReactionConfigClass(cfg->reaction, i * nBeam);
     tempCount ++;
   }
 

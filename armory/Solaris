@@ -62,15 +62,19 @@ usage: {C}Solaris <command> [options]{N}        {C}Solaris help <command>{N}   f
   {C}solsim{N} [config.jsonc]                     the simulation GUI: edit + validate the config, kinematics
                                             plots, run sim / dwba, look at the results
 
-{H}Test data{N}
-  {C}gen{N} [transfer.root] [--toy N]              synthetic run as the DAQ's .sol files (one per board of Mapping.h)
-       [--out-dir D] [--run R] [--format F]       + a truth file; for testing the event builders and Monitor
+{H}Experiment{N} (one experiment = one git branch; data_raw / root_data link to its data)
+  {C}exp list{N}                                  experiments (branches, here and on remotes); * = current
+  {C}exp switch{N} NAME [--stash] [--create]      check out NAME and repoint data_raw / root_data
+             [--raw P --root P] [--force]   (found by name in the link targets, or by hand)
+  {C}exp new{N} NAME [--from B] [--data] [--push]
+                                            a new experiment branch (from Master)
+  {C}info{N} [--offline]                          experiment, links, latest run, local runs, DAQ reachable
+  {C}download{N} RUN... [--exp NAME]              copy runs from the DAQ (daq.jsonc; ssh key, 3 s timeout)
+  {C}expinfo{N} [FILE] [--get KEY | --shell]      the experiment's name, last run and elog ID that the DAQ
+                                            writes to data_raw/expInfo.jsonc
 
 {H}Coming with the data-analysis track{N} {D}(greatPlan.md, not available yet){N}
 {D}  run RUN... [--trace fit] [--monitor]      build + sort runs (replaces Process_Run / Process_MultiRuns)
-  download RUN                              copy runs from the DAQ (replaces Process_Download)
-  info                                      experiment, latest run, paths
-  exp list | switch NAME | new NAME         switch experiments (replaces SetupNewExp)
   cali STEP                                 calibration steps (ported from digios){N}
 
 Files default to ./<name>, then $SOLARISANADIR/working/<name>.
@@ -150,19 +154,89 @@ def cmd_dwba(args):
     return 0
 
 
-def cmd_gen(args):
-    import solgen
+def ana_root():
+    """The analysis clone the experiment commands work on: $SOLARISANADIR, else this repo."""
+    return Path(os.environ.get("SOLARISANADIR") or _HERE.parent)
+
+
+def cmd_exp(args):
+    import exp
+    repo = ana_root()
     try:
-        opt = solgen.resolve(args)
-        print(f"Solaris gen: {'toy ' + str(opt.toy) if opt.toy else opt.source} -> {opt.out_dir}/  "
-              f"(mapping {opt.mapping}, format {opt.format})")
-        files = solgen.generate(opt)
-    except (solgen.GenError, jsonc.Error) as e:
+        if args.exp_cmd == "list":
+            for name, cur, where, data in exp.list_experiments(repo):
+                mark = f"{GREEN}*{NC}" if cur else " "
+                d = "" if data is None else f"   data {'found' if data.is_dir() else 'not here'}: {data}"
+                print(f"{mark} {name:<24} {where}{d}")
+            return 0
+        if args.exp_cmd == "switch":
+            exp.switch(repo, args.name, raw=args.raw, root=args.root, stash=args.stash, create=args.create,
+                       force=args.force)
+        else:
+            exp.new(repo, args.name, from_branch=args.from_branch, data=args.data, push=args.push,
+                    raw=args.raw, root=args.root)
+    except exp.ExpError as e:
         print(f"{RED}ERR{NC} {e}")
         return 1
-    for f in files:
-        print(f"  {f}")
-    print(f"{GREEN}done{NC} truth: {opt.out_dir}/{opt.exp}_{opt.run:03d}_truth.npz, record: _solgen.json")
+    print("\n".join(exp.summary(repo)))
+    return 0
+
+
+def cmd_info(args):
+    import pipeline
+    try:
+        print("\n".join(pipeline.info(ana_root(), check=not args.offline)))
+    except Exception as e:                                    # info is a report: say what failed
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    return 0
+
+
+def cmd_download(args):
+    import expinfo
+    import pipeline
+    repo = ana_root()
+    try:
+        last = None
+        try:
+            last = expinfo.load(repo / "data_raw" / expinfo.FILE_NAME)["runID"]
+        except (OSError, ValueError):
+            pass
+        runs = pipeline.parse_runs(args.runs, last)
+        status, have = pipeline.download(repo, runs, exp_name=args.exp)
+    except pipeline.PipelineError as e:
+        print(f"{RED}ERR{NC} {e}")
+        return 1
+    missing = [r for r, n in have.items() if n == 0]
+    for r, n in have.items():
+        print(f"  run {r:03d}: {n} file(s) in data_raw")
+    if status == "unreachable":
+        return 1
+    if missing:
+        print(f"{YELLOW}no files{NC} for run(s) {', '.join(map(str, missing))}")
+        return 1
+    return 0
+
+
+def cmd_expinfo(args):
+    import expinfo
+    ana = ana_root()
+    path = Path(args.file) if args.file else ana / "data_raw" / expinfo.FILE_NAME
+    try:
+        info = expinfo.load(path)
+    except FileNotFoundError:
+        print(f"{RED}ERR{NC} {path}: not found (the DAQ writes it when an experiment is created or a run starts)",
+              file=sys.stderr)
+        return 1
+    except (OSError, expinfo.Error, jsonc.Error) as e:
+        print(f"{RED}ERR{NC} {e}", file=sys.stderr)
+        return 1
+    if args.shell:
+        print(expinfo.shell(info))
+    elif args.get:
+        print(info[args.get])
+    else:
+        print(f"{path}\n  expName  {info['expName']}\n  runID    {info['runID']}\n  elogID   {info['elogID']}")
     return 0
 
 
@@ -304,16 +378,66 @@ def build_parser():
     p.set_defaults(func=cmd_stopping)
     parsers["stopping"] = p
 
-    p = sub.add_parser("gen", help="synthetic run as .sol files, from Mapping.h",
-                       description="Write a synthetic run in the DAQ's .sol format: one file per board of Mapping.h, "
-                                   "named <exp>_<run>_<bd>_<sn>_<idx>.sol, plus <exp>_<run>_truth.npz (every hit and "
-                                   "event) and _solgen.json (options, seed, gains). From a SimTransfer transfer.root "
-                                   "(array e/xf/xn made as the inverse of Monitor.C, recoil dE/E from pycatima), or "
-                                   "--toy N random events. For testing the event builders and Monitor without beam.")
-    import solgen
-    solgen.add_arguments(p, default_file)
-    p.set_defaults(func=cmd_gen)
-    parsers["gen"] = p
+
+    p = sub.add_parser("exp", help="experiments = git branches: list, switch, new",
+                       description="One experiment = one git branch of this clone; data_raw / root_data link to its "
+                                   "data. The data are found by name: in each link target, the folder named after the "
+                                   "current experiment (data_raw/expInfo.jsonc, else the branch) is replaced by the new "
+                                   "name. Nothing per machine is stored; --raw / --root set the links by hand.")
+    esub = p.add_subparsers(dest="exp_cmd", required=True, metavar="list|switch|new")
+    parsers["exp"] = p
+    q = esub.add_parser("list", help="experiments here and on the remotes; * = current")
+    q.set_defaults(func=cmd_exp)
+    parsers["exp list"] = q
+    for cmd, hlp in (("switch", "check out an experiment and repoint the data links"),
+                     ("new", "make a new experiment branch")):
+        q = esub.add_parser(cmd, help=hlp, description=hlp + (
+            ". Refuses when tracked files are modified (--stash keeps them as exp-switch/<old> and restores them "
+            "when you come back), when a link is a real folder, or when the raw data folder is missing "
+            "(--create makes it empty)." if cmd == "switch" else
+            ". Branches from Master (--from), never pushes without --push. The DAQ's New Exp dialog stays the "
+            "normal way to start an experiment (it writes expInfo.jsonc); this is for analysis-only clones."))
+        q.add_argument("name", help="experiment name (letters, digits, . _ -)")
+        q.add_argument("--raw", metavar="PATH", help="data_raw target, by hand (not remembered)")
+        q.add_argument("--root", metavar="PATH", help="root_data target, by hand (not remembered)")
+        if cmd == "switch":
+            q.add_argument("--stash", action="store_true", help="stash modified tracked files instead of refusing")
+            q.add_argument("--create", action="store_true", help="make a missing raw data folder (empty)")
+            q.add_argument("--force", action="store_true", help="switch even while the DAQ uses this clone")
+        else:
+            q.add_argument("--from", dest="from_branch", metavar="BRANCH", help="start from this branch (default Master)")
+            q.add_argument("--data", action="store_true", help="make the data folders (by the link rule) and link them")
+            q.add_argument("--push", action="store_true", help="push the new branch to origin")
+        q.set_defaults(func=cmd_exp)
+        parsers["exp " + cmd] = q
+
+    p = sub.add_parser("info", help="experiment, links, latest run, local runs, DAQ reachable",
+                       description="What this clone is set to: experiment (branch), data links, latest run "
+                                   "(expInfo.jsonc), the runs in data_raw, and whether the DAQ in daq.jsonc answers "
+                                   "(ssh, 3 s).")
+    p.add_argument("--offline", action="store_true", help="do not try the DAQ")
+    p.set_defaults(func=cmd_info)
+    parsers["info"] = p
+
+    p = sub.add_parser("download", help="copy runs from the DAQ (daq.jsonc)",
+                       description="rsync the runs' .sol files, expInfo.jsonc and RunTimeStamp.* from daq.jsonc's "
+                                   "daqHost:daqRawDataPath into data_raw (only newer files). Nothing to do when daqHost is "
+                                   "empty or data_raw is the DAQ's own folder. ssh key login only, 3 s connect timeout.")
+    p.add_argument("runs", nargs="+", metavar="RUN", help="run numbers, ranges (40-45) or 'last'")
+    p.add_argument("--exp", metavar="NAME", help="experiment in the file names (default: expInfo.jsonc, else the branch)")
+    p.set_defaults(func=cmd_download)
+    parsers["download"] = p
+
+    p = sub.add_parser("expinfo", help="experiment name, last run, elog ID (data_raw/expInfo.jsonc)",
+                       description="Show expInfo.jsonc, which the DAQ writes in the raw-data folder: expName, runID "
+                                   "(the last run started with Save), elogID. --shell prints them as shell assignments "
+                                   "for `eval` (used by the old Process_* scripts until `Solaris run` replaces them).")
+    p.add_argument("file", nargs="?", help="expInfo.jsonc (default $SOLARISANADIR/data_raw/expInfo.jsonc)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--get", choices=["expName", "runID", "elogID"], help="print one value")
+    g.add_argument("--shell", action="store_true", help="print expName=... runID=... elogID=... for eval")
+    p.set_defaults(func=cmd_expinfo)
+    parsers["expinfo"] = p
 
     p = sub.add_parser("solsim", help="the simulation GUI (PyQt6)",
                        description="SolSim: config editor with live validation, kinematics plots (e-z, thetaCM-z, r-z), "
@@ -334,7 +458,8 @@ def build_parser():
 
 _FILE_GLOBS = {"file": None, "--config": "*.jsonc", "--checker": "*.jsonc", "--out": "*.root",
                "--dwba": "*.@(root|txt)", "--mapping": "*.h"}
-_CMD_FILE_GLOBS = {"gen": "*.root", "sim": "*.jsonc", "stopping": "*.jsonc", "solsim": "*.jsonc", "config check": "*.jsonc",
+_CMD_FILE_GLOBS = {"sim": "*.jsonc", "stopping": "*.jsonc", "solsim": "*.jsonc", "config check": "*.jsonc",
+                   "expinfo": "*.jsonc",
                    "dwba": "*"}
 
 
@@ -430,6 +555,13 @@ def _complete(ctype, columns, cword, words):
         pos = positionals[npos]
         if pos.dest == "file":
             return ["files", _CMD_FILE_GLOBS.get(cmd, "*")]
+        if pos.dest == "name" and cmd == "exp switch":
+            try:
+                import exp
+                names = [n for n, cur, _, _ in exp.list_experiments(ana_root()) if not cur]
+            except Exception:
+                names = []
+            return described([(n, "") for n in names])
         if pos.dest == "nuclide":
             nucs = _cached_nuclides()
             if any(n.startswith(cur) for n in nucs) and (cur or not listing):

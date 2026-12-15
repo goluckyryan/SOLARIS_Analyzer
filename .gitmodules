@@ -1,0 +1,3 @@
+[submodule "SolFormat"]
+	path = SolFormat
+	url = git@github.com:goluckyryan/SolFormat.git
