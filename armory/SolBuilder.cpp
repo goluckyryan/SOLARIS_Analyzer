@@ -7,6 +7,8 @@
 ///     -t, --threads N     fit threads (default: all cores; only --trace fit uses threads)
 ///     -q, --quiet         no progress line
 ///         --print-mapping print the compiled-in Mapping.h and exit
+///         --info FILE.root    print FILE's TMacro "info" (key = value) and "mappingSame = 1|0" (its Mapping.h
+///                             text = the compiled-in one), then exit; 1 when FILE is not a SolBuilder file
 ///
 /// Merge: one stream per board (its files _000, _001, ... read in turn), the earliest current hit taken
 /// next, on equal timestamps the last board (as the DAQ EventBuilder, so the two compare event by event).
@@ -45,8 +47,11 @@
 #define SOLBUILDER_GIT "unknown"
 #endif
 
+#ifndef MAPPING_TEXT
+#define MAPPING_TEXT ".mapping_text.inc"
+#endif
 static const char * kMappingText =
-#include ".mapping_text.inc"
+#include MAPPING_TEXT
 ;
 
 //^============================================================================ input files
@@ -148,13 +153,39 @@ struct Options {
   std::vector<std::string> in;
 };
 
+/// --info: the build info of an output file, for `Solaris run` (is it up to date?)
+static std::string Trimmed(std::string s){
+  while( !s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\r') ) s.pop_back();
+  return s;
+}
+static int PrintInfo(const char * path){
+  TFile f(path, "READ");
+  if( f.IsZombie() ){ fprintf(stderr, "%s: cannot open\n", path); return 1; }
+  TMacro * info = f.Get<TMacro>("info");
+  if( info == nullptr ){ fprintf(stderr, "%s: no TMacro \"info\" (not a SolBuilder file)\n", path); return 1; }
+  TIter next(info->GetListOfLines());
+  while( TObject * o = next() ) printf("%s\n", o->GetName());
+  std::string text;
+  if( TMacro * m = f.Get<TMacro>("mapping") ){
+    TIter nm(m->GetListOfLines());
+    while( TObject * o = nm() ){ text += o->GetName(); text += "\n"; }
+  }
+  printf("mappingSame = %d\n", Trimmed(text) == Trimmed(kMappingText) ? 1 : 0);
+  if( TMacro * ts = f.Get<TMacro>("timeStamp") ){             /// first, last [ns], runID
+    TList * L = ts->GetListOfLines();
+    if( L->GetSize() >= 2 ) printf("firstTs = %s\nlastTs = %s\n", L->At(0)->GetName(), L->At(1)->GetName());
+  }
+  return 0;
+}
+
 static void Usage(const char * prog){
   printf("%s [options] OUT.root FILE.sol...\n"
          "  -w, --window NS     event window from the event's first hit [ns] (default 100); < 0: one hit per event\n"
          "  -T, --trace MODE    none (default) | save | fit\n"
          "  -t, --threads N     fit threads (default: all cores; --trace fit only)\n"
          "  -q, --quiet         no progress line\n"
-         "      --print-mapping print the compiled-in Mapping.h and exit\n", prog);
+         "      --print-mapping print the compiled-in Mapping.h and exit\n"
+         "      --info FILE.root    print FILE's build info and whether its Mapping.h is the compiled-in one\n", prog);
 }
 
 static int ParseOptions(int argc, char ** argv, Options & o){
@@ -164,6 +195,7 @@ static int ParseOptions(int argc, char ** argv, Options & o){
     {"threads", required_argument, nullptr, 't'},
     {"quiet", no_argument, nullptr, 'q'},
     {"print-mapping", no_argument, nullptr, 'M'},
+    {"info", required_argument, nullptr, 'I'},
     {"help", no_argument, nullptr, 'h'},
     {nullptr, 0, nullptr, 0}};
   int c;
@@ -181,6 +213,7 @@ static int ParseOptions(int argc, char ** argv, Options & o){
                 if( *end || o.threads < 1 ){ fprintf(stderr, "--threads: a positive integer\n"); return 1; } break;
       case 'q': o.quiet = true; break;
       case 'M': fputs(kMappingText, stdout); exit(0);
+      case 'I': exit(PrintInfo(optarg));
       case 'h': Usage(argv[0]); exit(0);
       default: Usage(argv[0]); return 1;
     }
@@ -435,9 +468,9 @@ int main(int argc, char ** argv){
   tree->Write();
 
   TMacro timeStamp;
-  timeStamp.AddLine(Form("%d", runID));
-  timeStamp.AddLine(Form("%llu", (unsigned long long) st.firstTs));
+  timeStamp.AddLine(Form("%llu", (unsigned long long) st.firstTs));   /// first, last [ns], runID (as GeneralSort)
   timeStamp.AddLine(Form("%llu", (unsigned long long) st.lastTs));
+  timeStamp.AddLine(Form("%d", runID));
   timeStamp.Write("timeStamp");
 
   TMacro mapText;

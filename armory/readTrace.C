@@ -1,105 +1,64 @@
-/// Step through the traces of a gen_runXXX.root, one trace per Enter (q = quit, w = back one).
+/// Step through the traces of a SolBuilder gen_runXXX.root (built with --trace save|fit), one per Enter.
 ///
-///   root 'readTrace.C("root_data/gen_run012.root")'            all detectors
-///   root 'readTrace.C("root_data/gen_run012.root", 0, 59)'     detID 0..59 only
+///   root 'readTrace.C("../root_data/gen_run012.root")'                   every group, every ID
+///   root 'readTrace.C("../root_data/gen_run012.root", "array", 0, 23)'   array IDs 0..23 only
+///   root 'readTrace.C("../root_data/gen_run012.root", "", 0, 999, true)' only traces with a good fit
 ///
-/// Reads both layouts:
-///   SolBuilder (--trace save|fit): traceCount, traceDetID[], traceLen[], trace[][N]; with --trace fit the
-///     results w<name>, w<name>T, w<name>R, w<name>Chi2 are shown and the start time is marked.
-///   GeneralSort (old): a TClonesArray of TGraph named "trace", the detID in each title ("id:NNN").
-/// isGoodOnly (SolBuilder fit only): skip traces whose fit is missing or whose start is off the trace.
+/// Keys: Enter = next, w = back one, q = quit. Reads through ClassGroup (armory/ClassGroup.h): the groups
+/// and their kinds come from the file's TMacro "info". With --trace fit, the fit (amplitude, start, rise,
+/// chi2) is shown and the start is marked; isGoodOnly skips traces whose fit is missing or whose start is
+/// off the trace.
 
-#include <TROOT.h>
-#include <TStyle.h>
-#include <TSystem.h>
-#include <TFile.h>
-#include <TTree.h>
 #include <TCanvas.h>
+#include <TChain.h>
 #include <TGraph.h>
-#include <TClonesArray.h>
-#include <TMath.h>
 #include <TLatex.h>
 #include <TLine.h>
-#include <TF1.h>
-#include <TMacro.h>
-#include <TLeaf.h>
-#include <TBranch.h>
+#include <TMath.h>
+#include <TStyle.h>
+#include <TSystem.h>
+#include <TTreeReader.h>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "ClassGroup.h"
+
 namespace readtrace {
-
-/// "type name for detID" from the TMacro "mapping" (Mapping.h text): detTypeName and detMaxID lines.
-struct Types {
-  std::vector<std::string> name;
-  std::vector<int> maxID;
-  int Index(int detID) const {
-    for( size_t k = 0; k < maxID.size(); k++ ){
-      int lo = k == 0 ? 0 : maxID[k-1];
-      if( lo <= detID && detID < maxID[k] ) return (int) k;
-    }
-    return -1;
-  }
-  int Base(int k) const { return k == 0 ? 0 : maxID[k-1]; }
-};
-
-std::vector<std::string> Braced(const std::string & text, const std::string & key){
-  std::vector<std::string> out;
-  size_t p = text.find(key);
-  if( p == std::string::npos ) return out;
-  size_t a = text.find('{', p), b = text.find('}', a);
-  if( a == std::string::npos || b == std::string::npos ) return out;
-  std::string s = text.substr(a + 1, b - a - 1), cur;
-  for( char c : s ){
-    if( c == ',' ){ out.push_back(cur); cur.clear(); }
-    else if( c != ' ' && c != '"' && c != '\t' ) cur += c;
-  }
-  if( !cur.empty() ) out.push_back(cur);
-  return out;
-}
-
-Types ReadTypes(TFile * f){
-  Types t;
-  TMacro * m = (TMacro *) f->Get("mapping");
-  if( m == nullptr ) return t;
-  std::string text;
-  TIter next(m->GetListOfLines());
-  while( TObject * o = next() ){
-    std::string line = o->GetName();
-    size_t c = line.find("//");
-    if( c != std::string::npos ) line.erase(c);
-    text += line + "\n";
-  }
-  t.name = Braced(text, "detTypeName");
-  for( auto & s : Braced(text, "detMaxID") ) t.maxID.push_back(atoi(s.c_str()));
-  if( t.name.size() != t.maxID.size() ){ t.name.clear(); t.maxID.clear(); }
-  return t;
-}
-
 /// Enter = next, w = back, q = quit; returns the key.
-char Ask(){
+inline char Ask(){
   char s[80] = {0};
   if( fgets(s, sizeof s, stdin) == nullptr ) return 'q';
   return s[0];
 }
+}
 
-}  // namespace readtrace
+void readTrace(TString fileName, TString group = "", int minID = 0, int maxID = 100000, bool isGoodOnly = false){
 
-void readTrace(TString fileName, int minDetID = 0, int maxDetID = 1000, bool isGoodOnly = false){
+  TChain chain("gen_tree");
+  if( chain.Add(fileName) == 0 || chain.GetEntries() <= 0 ){ printf("no gen_tree entries in %s\n", fileName.Data()); return; }
+  std::vector<GenInfo> info;
+  try{ info = GenInfo::Load(&chain); }
+  catch( const std::exception & e ){ printf("%s\n", e.what()); return; }
 
-  TFile * f1 = new TFile(fileName, "read");
-  if( f1->IsZombie() ) return;
-  TTree * tree = (TTree *) f1->Get("gen_tree");
-  if( tree == nullptr ){ printf("no gen_tree in %s\n", fileName.Data()); return; }
+  TTreeReader reader(&chain);
+  std::vector<std::unique_ptr<ClassGroup>> groups;
+  for( const std::string & g : info[0].GetAll("group") ){
+    if( group.Length() && g != group.Data() ) continue;
+    groups.emplace_back(new ClassGroup(reader, g));
+    if( !groups.back()->HasTrace() ){ printf(" %s: no traces (built without --trace save|fit)\n", g.c_str()); groups.pop_back(); }
+  }
+  if( groups.empty() ){ printf("no group with traces%s in %s\n", group.Length() ? (" named " + std::string(group.Data())).c_str() : "", fileName.Data()); return; }
 
-  Long64_t nEntry = tree->GetEntries();
-  printf("========== total Entry : %lld\n", nEntry);
+  const Long64_t nEntry = chain.GetEntries();
+  printf("========== %lld entries; groups with traces:", nEntry);
+  for( auto & g : groups ) printf(" %s%s", g->Prefix().c_str(), g->HasFit() ? " (fit)" : "");
+  printf("\n");
 
   TCanvas * cRead = new TCanvas("cRead", "Read Trace", 0, 1500, 800, 300);
   cRead->SetGrid();
   gStyle->SetOptFit(0);
-
   TLine timeVLine;
   timeVLine.SetLineColor(4);
   TLatex text;
@@ -107,121 +66,63 @@ void readTrace(TString fileName, int minDetID = 0, int maxDetID = 1000, bool isG
   text.SetTextFont(62);
   text.SetTextSize(0.06);
   text.SetTextColor(2);
+  TGraph * gr = new TGraph();
 
-  //======================================================== SolBuilder layout
-  if( tree->GetBranch("traceCount") ){
-    TLeaf * leaf = tree->GetLeaf("trace");
-    const int rowLen = leaf ? leaf->GetLenStatic() : 0;
-    std::vector<Int_t> detID(1), len(1), buf(rowLen);
-    Int_t count = 0;
-    tree->SetBranchStatus("*", 0);
-    for( const char * b : {"traceCount", "traceDetID", "traceLen", "trace"} ) tree->SetBranchStatus(b, 1);
-    tree->SetBranchAddress("traceCount", &count);
+  struct Pos { Long64_t ev; size_t g; int i; };
+  std::vector<Pos> shown;            /// traces already shown, for "back"
+  Pos p{0, 0, 0};
+  while( p.ev < nEntry ){
+    reader.SetEntry(p.ev);
+    bool back = false;
+    for( ; p.g < groups.size(); p.g++, p.i = 0 ){
+      ClassGroup & G = *groups[p.g];
+      const int row = G.TraceRowLength();
+      for( ; p.i < G.N(); p.i++ ){
+        const int i = p.i, id = G.ID(i);
+        if( id < minID || id > maxID ) continue;
+        const int n = TMath::Min(G.TraceLen(i), row);
+        if( n <= 0 ) continue;
 
-    readtrace::Types types = readtrace::ReadTypes(f1);
-    const bool hasFit = !types.name.empty() && tree->GetBranch(("w" + types.name[0]).c_str());
-    /// fit results: one array per type, sized from the branch
-    std::vector<std::vector<Float_t>> wE(types.name.size()), wT(types.name.size()), wR(types.name.size()), wC(types.name.size());
-    if( hasFit ){
-      for( size_t k = 0; k < types.name.size(); k++ ){
-        std::string w = "w" + types.name[k];
-        TLeaf * l = tree->GetLeaf(w.c_str());
-        if( l == nullptr ) continue;
-        int n = l->GetLenStatic();
-        wE[k].resize(n); wT[k].resize(n); wR[k].resize(n); wC[k].resize(n);
-        for( auto p : { std::make_pair(w, &wE[k]), std::make_pair(w + "T", &wT[k]), std::make_pair(w + "R", &wR[k]), std::make_pair(w + "Chi2", &wC[k]) } ){
-          tree->SetBranchStatus(p.first.c_str(), 1);
-          tree->SetBranchAddress(p.first.c_str(), p.second->data());
-        }
-      }
-    }
-
-    TGraph * g = new TGraph();
-    std::vector<std::pair<Long64_t, int>> shown;    /// (entry, trace) already shown, for "back"
-    Long64_t ev = 0;
-    int j = 0;
-    while( ev < nEntry ){
-      /// the arrays must hold this entry's traceCount rows before GetEntry fills them
-      tree->GetBranch("traceCount")->GetEntry(ev);
-      if( (int) detID.size() < count ){
-        detID.resize(count); len.resize(count); buf.resize((size_t) count * rowLen);
-      }
-      tree->SetBranchAddress("traceDetID", detID.data());
-      tree->SetBranchAddress("traceLen", len.data());
-      tree->SetBranchAddress("trace", buf.data());
-      tree->GetEntry(ev);
-
-      bool back = false;
-      for( ; j < count; j++ ){
-        if( detID[j] < minDetID || detID[j] > maxDetID ) continue;
-        const int n = TMath::Min(len[j], rowLen);
-        g->Set(n);
-        for( int k = 0; k < n; k++ ) g->SetPoint(k, k, buf[(size_t) j * rowLen + k]);
-        g->SetTitle(Form("ev %lld, trace %d, detID %d, length %d", ev, j, detID[j], n));
-
-        TString kTitle;
         double tStart = NAN;
-        if( hasFit ){
-          int k = types.Index(detID[j]);
-          int slot = k < 0 ? -1 : detID[j] - types.Base(k);
-          if( k >= 0 && slot >= 0 && slot < (int) wE[k].size() && TMath::Finite(wE[k][slot]) ){
-            tStart = wT[k][slot];
-            kTitle.Form("detID %d: A %8.1f, start %6.1f, rise %6.2f | chi2/ndf %8.1f", detID[j], wE[k][slot], wT[k][slot], wR[k][slot], wC[k][slot]);
-          }else if( isGoodOnly ) continue;
+        TString fitText;
+        if( G.HasFit() ){
+          const float A = G.TraceE(i);
+          if( TMath::Finite(A) ){
+            tStart = G.TraceT(i);
+            fitText.Form("A %8.1f, start %6.1f, rise %6.2f | chi2/ndf %8.1f", A, G.TraceT(i), G.TraceRise(i), G.TraceChi2(i));
+          }
           if( isGoodOnly && !(0 <= tStart && tStart < n) ) continue;
         }
 
+        gr->Set(n);
+        for( int s = 0; s < n; s++ ) gr->SetPoint(s, s, G.Trace(i, s));
+        const int kd = G.Kd(i);
+        const std::string kind = kd >= 0 && kd < G.NKind() ? G.KindName(kd) : "?";
+        gr->SetTitle(Form("entry %lld, %s %s ID %d, E %.0f, length %d", p.ev, G.Prefix().c_str(), kind.c_str(), id, G.E(i), n));
         cRead->cd();
-        g->Draw("AL");
+        gr->Draw("AL");
         if( TMath::Finite(tStart) ){
-          timeVLine.DrawLine(tStart, TMath::MinElement(n, g->GetY()), tStart, TMath::MaxElement(n, g->GetY()));
-          text.DrawText(0.11, 0.85, kTitle.Data());
+          timeVLine.DrawLine(tStart, TMath::MinElement(n, gr->GetY()), tStart, TMath::MaxElement(n, gr->GetY()));
+          text.DrawText(0.11, 0.85, fitText.Data());
         }
         cRead->Update();
         gSystem->ProcessEvents();
-        printf("ev %lld trace %d detID %d %s |(Enter = next, w = back, q = quit) ", ev, j, detID[j], kTitle.Data());
-        shown.emplace_back(ev, j);
+        printf("entry %lld %s %s ID %d %s |(Enter = next, w = back, q = quit) ", p.ev, G.Prefix().c_str(), kind.c_str(), id, fitText.Data());
+        shown.push_back(p);
 
-        char key = readtrace::Ask();
+        const char key = readtrace::Ask();
         if( key == 'q' ) return;
         if( key == 'w' && shown.size() >= 2 ){
           shown.pop_back();
-          ev = shown.back().first;
-          j = shown.back().second;
+          p = shown.back();
           shown.pop_back();
           back = true;
           break;
         }
       }
-      if( back ) continue;
-      ev++;
-      j = 0;
+      if( back ) break;
     }
-    return;
-  }
-
-  //======================================================== GeneralSort layout (TClonesArray of TGraph)
-  TClonesArray * arr = new TClonesArray("TGraph");
-  if( tree->SetBranchAddress("trace", &arr) < 0 ){ printf("no traces in %s\n", fileName.Data()); return; }
-  for( Long64_t ev = 0; ev < nEntry; ev++ ){
-    tree->GetEntry(ev);
-    for( int j = 0; j < arr->GetEntriesFast(); j++ ){
-      TGraph * g = (TGraph *) arr->At(j);
-      TString title = g->GetTitle();
-      int pos = title.Index("id:");
-      int id = pos < 0 ? -1 : TString(title(pos + 3, title.Length())).Atoi();
-      if( id < minDetID || id > maxDetID ) continue;
-      cRead->cd();
-      g->Draw("AL");
-      TF1 * fit = (TF1 *) g->FindObject("gFit");
-      if( fit ){
-        double t = fit->GetParameter(1);
-        timeVLine.DrawLine(t, TMath::MinElement(g->GetN(), g->GetY()), t, TMath::MaxElement(g->GetN(), g->GetY()));
-      }
-      cRead->Update();
-      gSystem->ProcessEvents();
-      printf("ev %lld %s |(Enter = next, q = quit) ", ev, title.Data());
-      if( readtrace::Ask() == 'q' ) return;
-    }
+    if( back ) continue;
+    p.ev++; p.g = 0; p.i = 0;
   }
 }

@@ -141,24 +141,29 @@ public:
   ///   correction_xf_xn.dat (xnCorr), correction_xfxn_e.dat (xfxneCorr), correction_scaleX.dat (xScale),
   ///   and the e gain match correction_e_<eTag>.dat (eCorr; ClassCali::Save writes it, "1/a1  a0" per ID).
   /// No eTag: correction_e_kinematic.dat when present, else the only correction_e_*.dat; when there are
-  /// several, a warning and no e correction. A missing file leaves that correction the identity.
+  /// several, a warning and no e correction. eTag "none": no e gain match. xn / xfxne / xScale false: that
+  /// file is not read (the identity). A missing file leaves that correction the identity.
   /// Replaces anything loaded before. Returns the number of files loaded (0 - 4); warns when a table has
   /// fewer rows than NDet(). EFile() is the e file used ("" = none).
-  int LoadCorrections(const std::string & dir = "", const std::string & eTag = "", bool verbose = false){
+  int LoadCorrections(const std::string & dir = "", const std::string & eTag = "", bool verbose = false,
+                      bool xn = true, bool xfxne = true, bool xScale = true){
     auto path = [&](const char * f){ return corrFile::Path(dir, f); };
+    auto off = [](const char * f){ printf(" %s: off\n", f); };
     corr_ = CorrParas();
     printf("------------ %s corrections from %s\n", Prefix().c_str(), dir.empty() ? "./" : dir.c_str());
-    corr_.LoadXNCorr    (verbose, path("correction_xf_xn.dat").c_str());
-    corr_.LoadXFXN2ECorr(verbose, path("correction_xfxn_e.dat").c_str());
+    if( xn ) corr_.LoadXNCorr(verbose, path("correction_xf_xn.dat").c_str()); else off("correction_xf_xn.dat");
+    if( xfxne ) corr_.LoadXFXN2ECorr(verbose, path("correction_xfxn_e.dat").c_str()); else off("correction_xfxn_e.dat");
     std::string why;
     eFile_ = corrFile::Find(dir, "e", eTag, "kinematic", why);
     if( !eFile_.empty() ){
       printf(" e gain match: %s\n", eFile_.c_str());
       corr_.LoadECorr(verbose, eFile_.c_str());
+    }else if( why == "none" ){
+      printf(" e gain match: none: e is raw\n");
     }else{
       printf("\033[1;33m e gain match: none (%s): e is raw\033[m\n", why.c_str());
     }
-    corr_.LoadXScaleCorr(verbose, path("correction_scaleX.dat").c_str());
+    if( xScale ) corr_.LoadXScaleCorr(verbose, path("correction_scaleX.dat").c_str()); else off("correction_scaleX.dat");
     const size_t n = NDet();
     auto shortTable = [&](bool ok, size_t size, const char * name){
       if( ok && size < n ) printf("\033[1;33m    %s has %zu rows < %zu detectors: the identity for ID %zu and above\033[m\n", name, size, n, size);

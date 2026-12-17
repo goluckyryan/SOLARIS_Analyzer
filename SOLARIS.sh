@@ -29,9 +29,7 @@ fi
 if [[ $- == *i* || -t 1 ]]; then
   echo "####### Define BASH Alias and Functions for SOLARIS"
   echo "           2Working = goto the working directory"
-  echo "   ShowRunTimeStamp = show Run Timestamp"
-  echo "        ShowRunSize = show Run Size"
-  echo "  Solaris <Tab><Tab> = list commands / options with their help"
+  echo "  Solaris <Tab><Tab> = list commands / options with their help (Solaris info: runs, sizes, timestamps)"
 fi
 
 #========== Tab completion for `Solaris`: the candidates and their help come from Solaris itself
@@ -61,25 +59,3 @@ _Solaris_complete() {
 complete -F _Solaris_complete Solaris
 
 alias 2Working='cd ${SOLARISANADIR}/working'
-alias ShowRunTimeStamp='cat $SOLARISANADIR/data_raw/RunTimeStamp.dat'
-
-function ShowRunSize {
-  if [ $# -ne 1 ]; then
-  	echo 'Please set run number '
-    return 0
-  fi
-  local info
-  info=$("$SOLARISANADIR/armory/Solaris" expinfo --shell) || return 1   # data_raw/expInfo.jsonc
-  eval "$info"
-  RUN=$1
-  if [ ${RUN} = "latest" ]; then
-    RUN=${runID}
-  fi
-  runLen=${#RUN}
-  if [ ${runLen} -eq 1 ]; then
-    RUN="00"${RUN}
-  elif [ ${runLen} -eq 2 ]; then
-    RUN="0"${RUN}
-  fi
-  du -hc $SOLARISANADIR/data_raw/${expName}_${RUN}_*.sol
-}

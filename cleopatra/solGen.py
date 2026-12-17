@@ -4,12 +4,15 @@ builders and Monitor without beam). Not part of the Solaris CLI; run it directly
 
     cleopatra/solGen.py                       # physics: ./transfer.root, else working/transfer.root (SimTransfer)
     cleopatra/solGen.py --toy 100000          # no simulation needed: random array + recoil events
+    cleopatra/solGen.py --alpha 500000        # a 228Th source on the array; makes solgen/solGen_gain.dat
     cleopatra/solGen.py --help                # all options
 
 What is written (--out-dir, default ./solgen):
     <exp>_<run>_<bd>_<sn>_<idx>.sol   one stream per board of Mapping.h, named as MainWindow::StartACQ names
                                      them; split at --max-file-mb like the DAQ's MaxOutFileSize rollover
     expInfo.jsonc                     expName and runID, as the DAQ keeps it in its raw-data folder
+    solGen_gain.dat                   --alpha only, when there is none yet (--new-gain: always): the array
+                                     gain table, see below
 
 The tests (tests/solgen, tests/builder) import this module: generate() also returns the truth of every hit
 and event in memory, which they compare the builders' output against. Nothing else is written.
@@ -19,13 +22,21 @@ identifier 0xAA00 | format (+0x10 for PSD), little-endian, packed; 6-byte timest
 board tick; fine timestamp = the 10-bit fraction of a tick times tick2ns (the DAQ's 1/1024 ns convention).
 Each board's stream is sorted by time, as a digitizer's is.
 
-How the energies are made: one gain for every channel, ADC_PER_MEV = 250 ch/MeV, no offsets, no
-correction_*.dat read or written. From the simulated E [MeV] and detX in [-1, 1] (x01 = (detX + 1) / 2):
+How the energies are made. From the simulated E [MeV] and detX in [-1, 1] (x01 = (detX + 1) / 2):
     xCal = x01 upstream (firstPos < 0), 1 - x01 downstream
-    e = 250 E;   xf = e xCal;   xn = e (1 - xCal)        (so xf + xn = e, and xCal = xf / e)
-Recoil: a hit when innerR <= rhoRecoil <= outerR; the sector (of NRDT / 2) from the azimuth; TB is split into
-the dE and E deposits of the Si telescope (dE_um, E_um of config.jsonc) with pycatima; rdt[2s] = E, rdt[2s+1]
-= dE, as Monitor reads them; channel = 250 x deposit [MeV]. A value above 65535 (262 MeV) is not written.
+With a gain table (--gain-table, default <out-dir>/solGen_gain.dat; every mode uses it when it exists):
+    e = gE E + oE;   xf = gXf E xCal + oXf;   xn = gXn E (1 - xCal) + oXn      (per detID)
+--alpha draws that table: each gain U(200, 300) ch/MeV, each offset U(200, 300) ch, independently for e, xf
+and xn of every array detID; so an --alpha run then a physics run into the same --out-dir share the gains,
+as a source run and the beam runs do. Without a table: 250 ch/MeV, no offset (xf + xn = e, xCal = xf / e).
+No correction_*.dat is read or written.
+--alpha: the 228Th chain in equilibrium (TH228_LINES, 9 lines with their intensities), sigma --alpha-sigma,
+on a random array detector with e, xf, xn mapped, xCal ~ U(0, 1), no recoil.
+Recoil: a hit when innerR <= rhoRecoil <= outerR; the sector (of NRDT / 2) from the azimuth; TB split at a
+fixed --dE-fraction (default 0.5: dE = E = TB / 2), so both sides of the telescope always fire (no stopping
+calculation); rdt[2s] = E, rdt[2s+1] = dE, as Monitor reads them; channel = gain x deposit [MeV], the gain
+per rdt channel random U(40, 50) ch/MeV, drawn every run, not in the gain table, then a Gaussian spread of
+--rdt-sigma (default 100 ch). A value above 65535 is not written.
 """
 import hashlib
 import math
@@ -188,13 +199,86 @@ def pulse(n, amp, t0, rise, decay, baseline):
 
 
 # =============================================================================================== gain
-ADC_PER_MEV = 250.0     # every channel, array and recoil
+ADC_PER_MEV = 250.0     # array, when there is no gain table
+RDT_GAIN_RANGE = (40.0, 50.0)   # recoil: random gain per rdt channel [ch/MeV], drawn every run, not saved
+GAIN_RANGE = (200.0, 300.0)     # --alpha: random array gain per channel [ch/MeV]
+OFFSET_RANGE = (200.0, 300.0)   # --alpha: random array offset per channel [ch]
+GAIN_FILE = "solGen_gain.dat"
+GAIN_COLS = ("eGain", "eOffset", "xfGain", "xfOffset", "xnGain", "xnOffset")
+
+
+class GainTable:
+    """Per array detID: raw = gain * E + offset for e, xf, xn (E of xf = E xCal, of xn = E (1 - xCal)).
+    g has shape (n, 6) in GAIN_COLS order."""
+
+    def __init__(self, g, path=None):
+        self.g = np.asarray(g, float)
+        self.path = path
+
+    @classmethod
+    def random(cls, n, rng):
+        g = np.empty((n, 6))
+        g[:, 0::2] = rng.uniform(*GAIN_RANGE, (n, 3))
+        g[:, 1::2] = rng.uniform(*OFFSET_RANGE, (n, 3))
+        return cls(g)
+
+    @classmethod
+    def load(cls, path, n):
+        g = np.full((n, 6), np.nan)
+        for i, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+            f = line.split("#", 1)[0].split()
+            if not f:
+                continue
+            try:
+                if len(f) != 7:
+                    raise ValueError
+                d = int(f[0])
+                if 0 <= d < n:
+                    g[d] = [float(v) for v in f[1:]]
+            except ValueError:
+                raise GenError(f"{path}:{i}: expected 'detID {' '.join(GAIN_COLS)}'") from None
+        miss = np.where(np.isnan(g[:, 0]))[0]
+        if len(miss):
+            raise GenError(f"{path}: no row for array detID {list(miss[:5])}{' ...' if len(miss) > 5 else ''} "
+                           f"(Mapping.h has {n}); --alpha --new-gain makes a new table")
+        return cls(g, path)
+
+    def save(self, path):
+        lines = ["# solGen gain table: raw [ch] = gain [ch/MeV] * E [MeV] + offset [ch]",
+                 "#   e: E;  xf: E * xCal;  xn: E * (1 - xCal)   (xCal = 0 at the xn end)",
+                 "# detID  " + "  ".join(f"{c:>9}" for c in GAIN_COLS)]
+        lines += [f"{d:6d}  " + "  ".join(f"{v:9.4f}" for v in row) for d, row in enumerate(self.g)]
+        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.path = path
+
+    def raw(self, det, E, xCal):
+        """(e, xf, xn) as float ADC channels for detectors det at energy E [MeV] and xCal."""
+        E = np.asarray(E, float)
+        g = self.g[np.asarray(det, int)]
+        return (g[:, 0] * E + g[:, 1], g[:, 2] * E * xCal + g[:, 3], g[:, 4] * E * (1 - xCal) + g[:, 5])
+
+
+GAIN = None   # the GainTable of the run being made (set in generate)
 
 
 def array_raw(E, xCal):
-    """(e, xf, xn) as float ADC channels for energy E [MeV] at xCal."""
+    """(e, xf, xn) as float ADC channels for energy E [MeV] at xCal, flat 250 ch/MeV."""
     e = ADC_PER_MEV * np.asarray(E, float)
     return e, e * xCal, e * (1 - xCal)
+
+
+# 228Th in equilibrium with its daughters: alpha lines [MeV] and intensity per 228Th decay (NNDC)
+TH228_LINES = [
+    (5.3404, 0.272),     # 228Th
+    (5.4233, 0.722),     # 228Th
+    (5.4486, 0.0506),    # 224Ra
+    (5.6854, 0.9492),    # 224Ra
+    (6.0508, 0.2513),    # 212Bi (alpha branch 35.9 %)
+    (6.0898, 0.0975),    # 212Bi
+    (6.2881, 0.9989),    # 220Rn
+    (6.7783, 1.0000),    # 216Po
+    (8.7849, 0.6406),    # 212Po (212Bi beta branch 64.1 %)
+]
 
 
 # =============================================================================================== events
@@ -254,7 +338,7 @@ def channel_table(mapping, name, n):
 def add_array_hits(hits, mapping, ev, det, E, xCal, t_ns, rng, single_side_frac):
     """e, xf, xn hits of array detectors det (global detID) for events ev."""
     n = mapping.detNum[mapping.type_index("e")]
-    e, xf, xn = array_raw(E, xCal)
+    e, xf, xn = GAIN.raw(det, E, xCal) if GAIN is not None else array_raw(E, xCal)
     keep_xf = np.ones(len(det), bool)
     keep_xn = np.ones(len(det), bool)
     if single_side_frac > 0:
@@ -271,16 +355,18 @@ def add_array_hits(hits, mapping, ev, det, E, xCal, t_ns, rng, single_side_frac)
                  mapping.base(mapping.type_index(name)) + det[ok], E[ok])
 
 
-def add_recoil_hits(hits, mapping, ev, sector, dE, Er, t_ns):
-    """rdt[2s] = E, rdt[2s+1] = dE (Monitor.C's pairing)."""
+def add_recoil_hits(hits, mapping, ev, sector, dE, Er, t_ns, rng, sigma):
+    """rdt[2s] = E, rdt[2s+1] = dE (Monitor.C's pairing); a random gain per rdt channel (RDT_GAIN_RANGE),
+    then a Gaussian spread of sigma [ch]."""
     k = mapping.type_index("rdt")
     nr = mapping.detNum[k]
     bd, ch = channel_table(mapping, "rdt", nr)
+    rdtGain = rng.uniform(*RDT_GAIN_RANGE, nr)
     for off, kind, dep in ((0, KIND_RDT_E, Er), (1, KIND_RDT_DE, dE)):
         slot = 2 * sector + off
         ok = (slot < nr) & np.isfinite(dep) & (dep > 0)
         ok[ok] &= bd[slot[ok]] >= 0
-        hits.add(bd[slot[ok]], ch[slot[ok]], t_ns[ok], dep[ok] * ADC_PER_MEV, ev[ok], kind,
+        hits.add(bd[slot[ok]], ch[slot[ok]], t_ns[ok], dep[ok] * rdtGain[slot[ok]] + rng.normal(0, sigma, int(ok.sum())), ev[ok], kind,
                  mapping.base(k) + slot[ok], dep[ok])
 
 
@@ -381,31 +467,10 @@ def physics_events(path, cfg, mapping, rng, opt, notes):
     if nSec > 0 and len(rec):
         phi = np.mod(np.arctan2(T["yRecoil"][rec], T["xRecoil"][rec]), 2 * math.pi)
         sector[rec] = np.minimum((phi / (2 * math.pi / nSec)).astype(int), nSec - 1)
-        cosi = np.cos(np.radians(T["thetaB"][rec]))
-        split = None
-        try:
-            import recoil
-            tables = recoil.Tables(cfg)
-            split = "pycatima"
-        except ImportError:
-            pass
-        rIDs = T["rID"][rec]
-        for r in np.unique(rIDs):
-            m = rIDs == r
-            if split == "pycatima":
-                try:
-                    R = cfg.channels[int(r)]
-                    S = tables.si(R.heavyA, R.heavyZ, float(np.nanmax(TB[rec][m])))
-                    a, b, _ = recoil.telescope(S, TB[rec][m], cosi[m], cfg.recoil_dE_um, cfg.recoil_E_um)
-                except ImportError:
-                    split = None
-            if split != "pycatima":
-                a, b = TB[rec][m] * opt.dE_fraction, TB[rec][m] * (1 - opt.dE_fraction)
-            dE[rec[m]], Er[rec[m]] = a, b
-        if split != "pycatima":
-            notes.append(f"pycatima not available: recoil dE = {opt.dE_fraction:g} * TB (--dE-fraction)")
+        dE[rec] = TB[rec] * opt.dE_fraction                 # a fixed split, so both sides always fire
+        Er[rec] = TB[rec] * (1 - opt.dE_fraction)
         t_rec = t0[rec] + T["tB"][rec] + rng.normal(0, opt.jitter_ns, len(rec))
-        add_recoil_hits(HITS, mapping, rec, sector[rec], dE[rec], Er[rec], t_rec)
+        add_recoil_hits(HITS, mapping, rec, sector[rec], dE[rec], Er[rec], t_rec, rng, opt.rdt_sigma)
 
     ev_det = np.full(N, -1)
     ev_x = np.full(N, np.nan)
@@ -439,9 +504,50 @@ def toy_events(n, mapping, rng, opt):
         dE[r] = rng.uniform(25, 60, int(r.sum()))
         Er[r] = rng.uniform(40, 120, int(r.sum()))
         rr = np.where(r)[0]
-        add_recoil_hits(HITS, mapping, rr, sector[rr], dE[rr], Er[rr], t0[rr] + 22 + rng.normal(0, opt.jitter_ns, len(rr)))
+        add_recoil_hits(HITS, mapping, rr, sector[rr], dE[rr], Er[rr], t0[rr] + 22 + rng.normal(0, opt.jitter_ns, len(rr)), rng, opt.rdt_sigma)
     truth = dict(t0=t0, e=E, xCal=xCal, detID=det, sector=sector, rdtDE=dE, rdtE=Er)
     return truth, t0[-1] if n else opt.t_start_ns
+
+
+def alpha_events(n, mapping, rng, opt):
+    """A 228Th source: n alphas, each on a random array detector with e, xf, xn all mapped; the line drawn by
+    intensity (TH228_LINES), E smeared by --alpha-sigma; xCal ~ U(0, 1). No recoil."""
+    cand = [s for s in range(mapping.detNum[mapping.type_index("e")]) if all(mapping.locate(t, s) for t in ("e", "xf", "xn"))]
+    if not cand:
+        raise GenError("--alpha: no detID has e, xf and xn all in Mapping.h")
+    lines = np.array([e for e, _ in TH228_LINES])
+    w = np.array([i for _, i in TH228_LINES])
+    t0 = opt.t_start_ns + np.cumsum(rng.exponential(1e9 / opt.rate, n))
+    ev = np.arange(n)
+    det = rng.choice(np.array(cand), n)
+    line = rng.choice(len(lines), n, p=w / w.sum())
+    E = lines[line] + rng.normal(0, opt.alpha_sigma, n)
+    xCal = rng.uniform(0, 1, n)
+    add_array_hits(HITS, mapping, ev, det, E, xCal, t0 + 20 + rng.normal(0, opt.jitter_ns, n), rng,
+                   opt.single_side_frac)
+    truth = dict(t0=t0, e=E, xCal=xCal, detID=det, line=line, lineE=lines[line])
+    return truth, t0[-1] if n else opt.t_start_ns
+
+
+def gain_table(opt, mapping, rng, notes):
+    """--alpha: the table in --gain-table if there is one (unless --new-gain), else a new random one, written
+    there. Physics / toy: the table if there is one, else flat 250 ch/MeV (None)."""
+    n = mapping.detNum[mapping.type_index("e")]
+    path = Path(opt.gain_table) if opt.gain_table else Path(opt.out_dir) / GAIN_FILE
+    if opt.alpha and (opt.new_gain or not path.is_file()):
+        G = GainTable.random(n, rng)
+        G.save(path)
+        notes.append(f"new random gain table -> {path}: e/xf/xn of {n} detectors {GAIN_RANGE[0]:g}-{GAIN_RANGE[1]:g} "
+                     f"ch/MeV + {OFFSET_RANGE[0]:g}-{OFFSET_RANGE[1]:g} ch")
+        return G
+    if path.is_file():
+        G = GainTable.load(path, n)
+        notes.append(f"array gain and offset from {path}")
+        return G
+    if opt.gain_table:
+        raise GenError(f"--gain-table {path}: not found (make one with --alpha)")
+    notes.append(f"no {path}: array at a flat {ADC_PER_MEV:g} ch/MeV, no offset (--alpha makes a table)")
+    return None
 
 
 def add_defects(hits, mapping, rng, opt, t_end):
@@ -556,7 +662,15 @@ def write_expinfo(out_dir, exp, run):
 def generate(opt, log=print):
     """Make one synthetic run; returns (files written, truth). truth: hit_* (every hit written: bd, ch, detID,
     ts, fine, adc, event, kind, energy_mev, t, rise, decay), ev_* (every event), counts, config_used, seed."""
-    global HITS
+    global HITS, GAIN
+    if opt.toy and opt.alpha:
+        raise GenError("--toy and --alpha: pick one")
+    if opt.alpha_sigma < 0:
+        raise GenError("--alpha-sigma must be >= 0")
+    if opt.rdt_sigma < 0:
+        raise GenError("--rdt-sigma must be >= 0")
+    if not 0 < opt.dE_fraction < 1:
+        raise GenError("--dE-fraction must be between 0 and 1")
     if opt.format not in FORMATS:
         raise GenError(f"--format must be one of {list(FORMATS)}")
     if opt.format in ("all", "onetrace") and opt.trace_len <= 0:
@@ -584,21 +698,29 @@ def generate(opt, log=print):
         raise GenError(f"{len(existing)} file(s) of run {opt.run} already in {out_dir} "
                        f"(e.g. {existing[0].name}); --force to replace, or another --run")
 
+    if not opt.toy and not opt.alpha and not Path(opt.source).is_file():
+        raise GenError(f"{opt.source} not found: run `Solaris sim` first, or use --toy N / --alpha N")
     HITS = Hits()
+    GAIN = gain_table(opt, mapping, rng, notes)
+    gains = None if GAIN is None else GAIN.g.copy()
     cfg = None
-    if opt.toy:
-        truth, t_end = toy_events(opt.toy, mapping, rng, opt)
-        source = f"toy {opt.toy}"
-    else:
-        if not Path(opt.source).is_file():
-            raise GenError(f"{opt.source} not found: run `Solaris sim` first, or use --toy N")
-        cfg, cfg_from = sim_config(opt, notes)
-        notes += array_layout(mapping, cfg)
-        truth, t_end = physics_events(opt.source, cfg, mapping, rng, opt, notes)
-        source = str(opt.source)
-    add_defects(HITS, mapping, rng, opt, t_end)
-    H = HITS.merged()
-    HITS = None
+    try:
+        if opt.alpha:
+            truth, t_end = alpha_events(opt.alpha, mapping, rng, opt)
+            source = f"alpha {opt.alpha} (228Th)"
+        elif opt.toy:
+            truth, t_end = toy_events(opt.toy, mapping, rng, opt)
+            source = f"toy {opt.toy}"
+        else:
+            cfg, cfg_from = sim_config(opt, notes)
+            notes += array_layout(mapping, cfg)
+            truth, t_end = physics_events(opt.source, cfg, mapping, rng, opt, notes)
+            source = str(opt.source)
+        add_defects(HITS, mapping, rng, opt, t_end)
+        H = HITS.merged()
+    finally:
+        HITS = None
+        GAIN = None
 
     # ---- digitize: ADC (rounded), threshold, tick and fine timestamp
     adc = np.round(H["energy"])
@@ -639,7 +761,7 @@ def generate(opt, log=print):
                                      "energy_mev", "t", "rise", "decay")}
     T.update({f"ev_{k}": np.asarray(v) for k, v in truth.items()})
     T.update(counts=counts, config_used=None if cfg is None else cfg_from, seed=seed, source=source,
-             below_threshold=nThr, overflow=nOver)
+             below_threshold=nThr, overflow=nOver, gains=gains)
     notes += write_expinfo(out_dir, opt.exp, opt.run)
 
     for n in notes:
@@ -654,6 +776,12 @@ def generate(opt, log=print):
 def add_arguments(p, default_file):
     p.add_argument("file", nargs="?", help="SimTransfer output (default ./transfer.root, then working/transfer.root)")
     p.add_argument("--toy", type=int, default=0, metavar="N", help="N random events instead of a simulation")
+    p.add_argument("--alpha", type=int, default=0, metavar="N",
+                   help="N alphas of a 228Th source on the array (no recoil); writes the gain table if there is none")
+    p.add_argument("--alpha-sigma", type=float, default=0.025, help="--alpha energy spread [MeV, sigma] (default 0.025)")
+    p.add_argument("--gain-table", metavar="FILE",
+                   help=f"array gain/offset per detID (default <out-dir>/{GAIN_FILE}); used by every mode when present")
+    p.add_argument("--new-gain", action="store_true", help="--alpha: draw a new random gain table even if one exists")
     p.add_argument("--config", help="config.jsonc (array firstDetID / positions, recoil detector)")
     p.add_argument("--use-config", action="store_true",
                    help="place hits with --config, not with the config stored in transfer.root (the default)")
@@ -671,7 +799,8 @@ def add_arguments(p, default_file):
     p.add_argument("--tick-ns", type=float, default=8.0, help="board clock tick [ns] (8 = VX2745)")
     p.add_argument("--t-start-ns", type=float, default=1e6)
     p.add_argument("--jitter-ns", type=float, default=1.0, help="time spread of each hit [ns, sigma]")
-    p.add_argument("--dE-fraction", type=float, default=0.3, help="recoil dE / TB when pycatima is missing")
+    p.add_argument("--dE-fraction", type=float, default=0.5, help="recoil dE / TB (default 0.5; E gets the rest)")
+    p.add_argument("--rdt-sigma", type=float, default=100.0, help="recoil energy spread [ch, sigma] (default 100)")
     p.add_argument("--threshold", type=int, default=10, help="hits below this ADC value are not written")
     p.add_argument("--noise-rate", type=float, default=0.0, help="random singles per mapped channel [Hz]")
     p.add_argument("--unmapped-rate", type=float, default=0.0, help="hits per -1 channel of Mapping.h [Hz]")
@@ -700,7 +829,10 @@ def resolve(opt):
     opt.config = Path(opt.config) if opt.config else df("config.jsonc")
     here = opt.config.parent
     opt.mapping = Path(opt.mapping) if opt.mapping else here / "Mapping.h"
-    if not opt.toy:
+    if opt.new_gain and not opt.alpha:
+        raise GenError("--new-gain goes with --alpha")
+    opt.source = None
+    if not opt.toy and not opt.alpha:
         opt.source = Path(opt.file) if opt.file else df("transfer.root")
     return opt
 
@@ -726,7 +858,8 @@ def main(argv=None):
     opt = p.parse_args(argv)
     try:
         opt = resolve(opt)
-        print(f"solGen: {'toy ' + str(opt.toy) if opt.toy else opt.source} -> {opt.out_dir}/  "
+        what = f"alpha {opt.alpha}" if opt.alpha else f"toy {opt.toy}" if opt.toy else opt.source
+        print(f"solGen: {what} -> {opt.out_dir}/  "
               f"(mapping {opt.mapping}, format {opt.format})")
         files, _ = generate(opt)
     except (GenError, jsonc.Error) as e:

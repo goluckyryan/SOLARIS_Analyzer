@@ -67,6 +67,7 @@ public:
     std::string why;
     file_ = corrFile::Find(dir, "rdt", tag, "", why);
     gain_.clear();
+    if( file_.empty() && why == "none" ){ printf(" %s gain match: none: values are raw\n", Prefix().c_str()); return false; }
     if( file_.empty() ){ printf("\033[1;33m %s gain match: none (%s): values are raw\033[m\n", Prefix().c_str(), why.c_str()); return false; }
     gain_ = corrFile::ReadGain(file_);
     printf(" %s gain match: %s, %zu rows\n", Prefix().c_str(), file_.c_str(), gain_.size());

@@ -36,7 +36,7 @@
                                              //   XY  = true vertex (needs a beam offset or spot)
                                              //   EXY = both
                                              //   fit = a Gaussian on each level's peak, FWHM [keV] in the legend
-  "kinematicLines": false,                   // draw the kinematic curves (EZCurve) on pEZ
+  "kinematicLines": true,                   // draw the kinematic curves (EZCurve) on pEZ
   "exRange_MeV": "auto",                     // Ex axis of pExCal: "auto" or [min, max]
 
   "allChannels": false,                      // true: every channel (beam x reaction) in the same pads, no channel

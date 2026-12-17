@@ -1,0 +1,212 @@
+# SOLARIS analysis: how the pieces fit, and how to change the Monitor
+
+## 1. The pipeline
+
+Rounded boxes are the steps (commands), square boxes are files. Solid arrows carry the data; dotted arrows are the settings each step reads.
+
+```mermaid
+flowchart TD
+    DAQ["DAQ machine: *.sol"] --> S1(["① Solaris download"])
+    S1 --> RAW["data_raw/*.sol"]
+    RAW --> S2(["② Solaris run — SolBuilder"])
+    S2 --> GEN["root_data/gen_runXXX.root"]
+    GEN --> S3(["③ Solaris cali e / cali xf — Cali.C"])
+    S3 --> CORR["working/correction_*.dat"]
+    GEN --> S4(["④ Solaris monitor — Monitor.C"])
+    CORR --> S4
+    S4 --> OUT["canvases, mon_runXXX.root, PNGs"]
+
+    MAP["Mapping.h"] -.-> S2
+    AB["analysis.jsonc · build<br/>windowNs, trace, threads"] -.-> S2
+    AC["analysis.jsonc · cali<br/>source, threshold"] -.-> S3
+    AM["analysis.jsonc · monitor<br/>eTag, *Corr, rdtTag"] -.-> S4
+    CFG["config.jsonc, cuts.root"] -.-> S4
+```
+
+- `eTag` selects which e-gain file ④ loads: `correction_e_<eTag>.dat`. Step ③ (`cali e`) names that file after the source (e.g. `correction_e_228Th.dat`); `"none"` = raw e.
+- `runGroups` and `panel` in analysis.jsonc only choose *which runs* a command gets (`Solaris monitor @name`, the panel), so they feed no step.
+- `Solaris analysis` (the panel) is buttons for ①–④. `Solaris monitor` also does ② by itself for runs that are missing or out of date.
+
+| Step | Command | Code | Input → output |
+|---|---|---|---|
+| copy runs from the DAQ | `Solaris download 42` (also done by `run`) | `armory/pipeline.py` | DAQ → `data_raw/*.sol` |
+| build events | `Solaris run 42-60` | `armory/SolBuilder.cpp`, `armory/MappedEvent.h`, `working/Mapping.h` | `.sol` → `root_data/gen_runXXX.root` |
+| calibrate e (alpha runs) | `Solaris cali e 12-14` | `armory/Cali.C`, `CaliSession.h`, `ClassCali.h` | gen files → `correction_e_228Th.dat` |
+| calibrate xf, xn, x (any runs) | `Solaris cali xf @prod` | the same | gen files → `correction_xf_xn.dat`, `correction_xfxn_e.dat`, `correction_scaleX.dat` |
+| look at the data | `Solaris monitor 42-60 --e-tag 228Th` | `working/Monitor.C` + `armory/ClassMonitor.h` | gen files + corrections + config → canvases, `mon_runXXX.root` |
+| all of the above with buttons | `Solaris analysis` | `armory/anapanel.py` | — |
+
+`Solaris monitor` builds any run that is missing or out of date first, so `run` is only needed on its own to build without looking.
+
+## 2. Who does what
+
+| File | Role | Do you edit it? |
+|---|---|---|
+| `working/Monitor.C` | **Your file, per experiment** (tracked on the experiment branch). Ranges, gates, recoil cuts, beam hooks, **your own histograms and canvases**. | Yes. This is the place. |
+| `armory/ClassMonitor.h` | **The engine, shared by every experiment.** Books the standard histograms, loops over the entries, applies the corrections, reconstructs E, x, z, Ex, θCM, draws the standard canvases, saves `mon_*.root`, runs the online refill. | Only to change the standard canvases for everybody. |
+| `armory/ClassArray.h`, `ClassRecoil.h`, `ClassGroup.h` | Readers of gen_tree: an array detector's e / xf / xn hits, `Best()` combination, calibrated `ECal()`, `X()`, `Z()`; recoil telescope pairs (E, dE, sector). | Rarely. |
+| `armory/SolMonitor.cpp` → `libSolMonitor.so` | ClassMonitor.h (and the calibration code) compiled once with -O3. `Solaris monitor` loads it, so **Monitor.C runs interpreted: an edit needs no compilation**, and the event loop still runs at compiled speed. | No. `make -C armory monitor` rebuilds it, and `Solaris monitor` runs that for you when a header changed. |
+| `working/config.jsonc` | Detector geometry (array positions, firstDetID), reactions and beams: the "channels" Ex is computed for. | Yes (SolSim edits it too). |
+| `working/analysis.jsonc` | Defaults of the commands and the panel (window, corrections, run groups). | Yes, or through the panel. |
+
+
+## 3. What happens for each entry
+
+This is `ClassMonitor::Process()`. Your hooks are the shaded boxes.
+
+```mermaid
+flowchart TD
+    A["Setup(): options, config.jsonc,<br/>book standard histograms,<br/>channels and recoil cuts"] --> B["OnBook(m)<br/>book your histograms"]
+    B --> C["Process(): open the TChain,<br/>load correction_*.dat"]
+    C --> D["OnAttach(m)<br/>bind extra branches"]
+    D --> E{"next entry"}
+    E --> F["beam: BeamX/Y/E hooks<br/>(NaN = config mean)"]
+    F --> G["recoil: every hit → hrdt*, hrdt_ID<br/>telescope pairs Best() → hrdt2D (dE vs E)"]
+    G --> H["array, per detector: raw e/xf/xn → he*, hxf*, hxn*<br/>Best() combination → eCal, X, Z<br/>gates: skipDetID, eCalCut, xGate"]
+    H --> I["per good hit × recoil pair: dt → htDiff<br/>time gate + recoil cut per channel<br/>→ Ex, θCM → hEx, heCal_zGC…"]
+    I --> J["OnEvent(m)<br/>m.Hits(): this entry's array hits"]
+    J --> E
+    E -->|"done"| K["draw: Plot() (batch: every canvas → PNG)<br/>save mon_runXXX.root"]
+
+    style B fill:#ffe9a8
+    style D fill:#ffe9a8
+    style J fill:#ffe9a8
+```
+
+Online (`--online`), `Process()` runs again whenever the gen file changes. Every histogram is reset and refilled in place, and every open canvas (yours too) is redrawn. `OnBook` runs only once.
+
+## 4. How to…
+
+### 4.1 Change a range, a gate, the skipped detectors, the recoil cuts
+
+Edit `UserSettings()` in `working/Monitor.C`: `s.energyRange`, `s.exRange`, `s.timeGate`, `s.xGate`, `s.thetaCMGate`, `s.skipDetID`, `s.recoilCuts`, and so on. Each line is commented there.
+
+### 4.2 Add a histogram
+
+There are two steps, both in `working/Monitor.C`:
+
+1. **Book** it in `OnBook` with `m.Add(...)`. That way the engine resets it before each fill (online) and saves it in `mon_runXXX.root`.
+2. **Fill** it in `OnEvent`, which runs once per entry after the engine has done its own work. `m.Hits()` is this entry's reconstructed array hits.
+
+```cpp
+TH1F * hGoodPerDet = nullptr;          // file scope, so your canvas function can use it
+TH2F * hExZ = nullptr;
+
+void OnBook(ClassMonitor & m){
+  hGoodPerDet = m.Add(new TH1F("hGoodPerDet", "good hits per detector; detID; count", 60, 0, 60));
+  hExZ        = m.Add(new TH2F("hExZ", "Ex vs z, channel 0; z (mm); Ex (MeV)", 400, -600, 0, 300, -2, 10));
+}
+void OnEvent(ClassMonitor & m){
+  for( const MonHit & h : m.Hits() ){
+    if( !h.good ) continue;                                   // passed eCalCut and xGate, z valid
+    hGoodPerDet->Fill(h.id);
+    if( !h.ex.empty() && !std::isnan(h.ex[0]) ) hExZ->Fill(h.z, h.ex[0]);
+  }
+}
+```
+
+What a `MonHit` holds:
+
+| member | meaning |
+|---|---|
+| `id`, `geo` | detector ID; index of its array in config.jsonc |
+| `e`, `eCal` | raw e [ch]; calibrated e [MeV] (correction_e_&lt;tag&gt;.dat) |
+| `x`, `z` | corrected x (0–1), z [mm] |
+| `tE` | e timestamp [ns] |
+| `good` | passed the gates, so `z` is valid |
+| `pass[c]` | in channel c's recoil cut and time gate |
+| `ex[c]`, `thetaCM[c]` | Ex [MeV] and θCM [deg] under channel c (NaN if not computed) |
+
+The channel index `c` is the order of the reactions × beams in config.jsonc. The engine prints the list at the start ("Monitor: channels").
+
+To get more than `m.Hits()`, use these from inside `OnEvent`:
+- `m.ArrayReader()`: every raw array hit, `Detectors()`, `Best()` (`ClassArray.h`);
+- `m.RecoilReader().Best(window)`: the recoil telescope pairs, each with `ECal()`, `DECal()`, `sector`, `T()` (`ClassRecoil.h`);
+- `m.Channels()[c].name`: the channel's name;
+- `m.Cfg()`: config.jsonc.
+
+### 4.3 Use a branch the engine does not read
+
+Bind it in `OnAttach`. It runs after every (re)open of the chain, because the reader is new each time.
+
+```cpp
+std::unique_ptr<TTreeReaderValue<ULong64_t>> evID;
+void OnAttach(ClassMonitor & m){ evID.reset(new TTreeReaderValue<ULong64_t>(m.Reader(), "evID")); }
+void OnEvent(ClassMonitor & m){ ULong64_t id = **evID; /* ... */ }
+```
+
+### 4.4 Make your own canvas
+
+Write a function in `working/Monitor.C`. ROOT loads every function in the file, so **you can call it at the ROOT prompt** like `raw()` or `ez()`:
+
+```cpp
+void mine(){
+  TCanvas * c = new TCanvas("cMine", "my plots", 900, 400);
+  c->Divide(3, 1);
+  c->cd(1); hGoodPerDet->Draw();
+  c->cd(2); hExZ->Draw("colz");
+  c->cd(3); gMonitor->Find("heCal_z_0")->Draw("colz");     // a standard histogram, by name
+}
+```
+
+then type `root [1] mine()`. Online refills redraw it on their own (same histogram objects).
+
+Two optional extras, both done in `Monitor()` at the bottom of the file, after `StartMonitor(...)`:
+- **open it at start:** add `if( gMonitor && !gMonitor->Batch() ) mine();`
+- **include it in batch PNGs:** add `if( gMonitor && gMonitor->Batch() ){ mine(); gMonitor->SavePNG(); }`
+
+### 4.5 Standard histograms, by name
+
+For `gMonitor->Find("name")` (or `m.Find` in a hook):
+- `_N` is the array's index in config.jsonc (`_0`, `_1`);
+- `ID` is the detector ID;
+- `_cK` is channel K.
+
+| name | what |
+|---|---|
+| `he_ID_N`, `hxf_ID_N`, `hxn_ID_N` | raw e / xf / xn vs ID |
+| `heID_N`, `hxfID_N`, `hxnID_N` | raw e / xf / xn of one detector (e.g. `he7_0`) |
+| `hxf_xnID_N`, `he_xsID_N` | raw xf vs xn; e vs xf+xn |
+| `hxfCal_xnCalID_N`, `he_xsCalID_N` | the same, corrected |
+| `he_xID_N`, `heCalID_N` | e vs raw x; calibrated e |
+| `heCal_ID_N`, `heCal_z_N`, `heCal_zGC_N` | E vs ID; E vs z; E vs z recoil-gated |
+| `htDiff_N`, `htDiffg_N` | t_recoil − t_e, all / in a recoil cut |
+| `hArrayMulti_N` | array multiplicity |
+| `hrdtI`, `hrdt_ID`, `hrdtMulti` | recoil single ID I; recoil vs ID; multiplicity |
+| `hrdt2DS`, `hrdt2DgS` | recoil dE vs E of sector S; the same in time with an array hit |
+| `hEx_cK`, `hEx_ThetaCM_cK` | Ex; Ex vs θCM of channel K |
+| `hExiID_cK`, `hEx_xCalID_cK` | Ex of one detector; Ex vs x |
+
+`TBrowser b` on `root_data/mon_runXXX.root` lists them all, yours included.
+
+### 4.6 Change a standard canvas (`Plot()`, `raw()`, `ez()`, …)
+
+These live in `armory/ClassMonitor.h` (functions `Plot`, `Raw`, `Cal`, `EZ`, `RDT`, `Excite`). Changing them changes them **for every experiment branch**, and the library is recompiled (about 30 s, done for you by the next `Solaris monitor`).
+
+For something only this experiment needs, prefer your own canvas in Monitor.C (4.4).
+
+### 4.7 Heavy code in a hook
+
+Hooks run interpreted (cling JIT, unoptimised). That is fine for a few fills per hit. If a hook does real work per event (fits, loops over traces), run with ACLiC so Monitor.C is compiled too. Each edit then costs about 30 s of compiling:
+
+```
+cd working && root -l 'Monitor.C+("42-60", "eTag=228Th")'
+```
+
+## 5. At the ROOT prompt
+
+| command | what |
+|---|---|
+| `Plot()` | the overview: E-z, E-z gated, t_recoil − t_e, Ex (per array) |
+| `raw(isLog, array)` | raw e, xf, xn vs ID and per detector; xf vs xn; e vs xf+xn |
+| `cal(array)` | e vs x; corrected xf+xn; calibrated e per detector; E vs ID |
+| `ez(array)` | E vs z, all and recoil-gated |
+| `rdt(isLog)` | recoil dE vs E per sector (with the cuts drawn), gated, vs ID, singles |
+| `excite(channel)` | Ex, Ex vs θCM, Ex per detector, Ex vs x |
+| `Process()` | refill (e.g. after the gen file grew) |
+| `StopOnline()` | stop the online refill |
+| your functions | anything you defined in Monitor.C, e.g. `mine()` |
+
+Recoil cuts: draw one on an `rdt()` pad (View → Toolbar, the scissors), then
+`TFile f("cuts.root", "UPDATE"); cutg->Write("cut_dp");`
+and point `s.recoilCuts` in Monitor.C at `"cuts.root:cut_dp"`.

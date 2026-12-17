@@ -1,4 +1,4 @@
-"""Pipeline steps for `Solaris download / info` (and `Solaris run` with SolBuilder, greatPlan.md Phase 2b).
+"""Pipeline steps for `Solaris download / info / run / monitor` (greatPlan.md Phase 2, 7b).
 
 download: rsync a run's .sol files, expInfo.jsonc and RunTimeStamp.* from the DAQ (daq.jsonc) into the
 local data_raw. Nothing is copied when daq.jsonc has no daqHost, or when data_raw already is the DAQ's
@@ -27,26 +27,17 @@ def ssh_cmd():
         "-o", "BatchMode=yes", "-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}"]
 
 
-def parse_runs(words, last=None):
-    """["42", "40-45", "last"] -> sorted unique run numbers; "last" needs last (expInfo runID)."""
-    runs = set()
-    for w in words:
-        for tok in w.replace(",", " ").split():
-            if tok == "last":
-                if last is None or last < 0:
-                    raise PipelineError("'last': no run yet (expInfo.jsonc runID < 0, or no expInfo.jsonc)")
-                runs.add(last)
-                continue
-            m = re.fullmatch(r"(\d+)(?:-(\d+))?", tok)
-            if not m:
-                raise PipelineError(f"not a run, range or 'last': {tok!r}")
-            a, b = int(m.group(1)), int(m.group(2) or m.group(1))
-            if b < a:
-                raise PipelineError(f"range {tok}: the end is before the start")
-            if b - a > 10000:
-                raise PipelineError(f"range {tok}: more than 10000 runs")
-            runs.update(range(a, b + 1))
-    return sorted(runs)
+def parse_runs(words, last=None, groups=None):
+    """["42", "40-45", "last", "@alpha", "!45"] -> sorted unique run numbers (runspec.py: the syntax);
+    "last" needs last (expInfo runID), @name needs groups (analysis.jsonc runGroups)."""
+    import runspec
+    try:
+        runs = runspec.parse(",".join(words), last, groups)
+    except runspec.Error as e:
+        raise PipelineError(str(e)) from None
+    if not runs:
+        raise PipelineError(f"no runs in {' '.join(words)!r}")
+    return runs
 
 
 def experiment(repo):
@@ -152,6 +143,229 @@ def builder_state(repo):
     if p.stdout == cur:
         return "same", "built with this working/Mapping.h"
     return "differs", "built with a different Mapping.h than working/Mapping.h: make -C armory rebuilds it"
+
+
+#================================================================ Solaris run: SolBuilder per run
+def make_builder(repo, mapping=None, log=print):
+    """`make -C armory` (rebuilds only when a source or the Mapping.h changed); returns the SolBuilder path.
+    mapping = another Mapping.h: built as armory/variants/<name>/SolBuilder, beside the main binary."""
+    repo = Path(repo)
+    armory = repo / "armory"
+    cmd = ["make", "-C", str(armory), "--no-print-directory", "builder"]
+    exe = armory / "SolBuilder"
+    if mapping:
+        m = Path(mapping).resolve()
+        if not m.is_file():
+            raise PipelineError(f"--mapping {mapping}: no such file")
+        if m == (repo / "working" / "Mapping.h").resolve():
+            mapping = None
+        else:
+            name = re.sub(r"[^A-Za-z0-9._-]", "_", m.stem)
+            exe = armory / "variants" / name / "SolBuilder"
+            cmd += [f"MAPPING={m}", f"OUT=variants/{name}/SolBuilder"]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise PipelineError("make -C armory failed:\n" + (p.stdout + p.stderr).strip()[-2000:])
+    if "SolBuilder.cpp" in p.stdout:
+        log(f"built {exe.relative_to(repo)}" + (f" with {mapping}" if mapping else ""))
+    return exe
+
+
+def make_monitor(repo, log=print):
+    """`make -C armory monitor`: libSolMonitor.so, the Monitor engine (rebuilt only when one of its headers
+    changed; ~30 s then). Returns its path."""
+    armory = Path(repo) / "armory"
+    lib = armory / "libSolMonitor.so"
+    stale = subprocess.run(["make", "-C", str(armory), "-q", "monitor"], capture_output=True).returncode != 0
+    if stale:
+        log("building armory/libSolMonitor.so (the Monitor engine; after a change of ClassMonitor.h or a "
+            "header it includes, ~30 s) ...")
+    p = subprocess.run(["make", "-C", str(armory), "--no-print-directory", "monitor"], capture_output=True, text=True)
+    if p.returncode != 0 or not lib.is_file():
+        raise PipelineError("make -C armory monitor failed:\n" + (p.stdout + p.stderr).strip()[-2000:])
+    return lib
+
+
+def gen_path(repo, run):
+    return Path(repo) / "root_data" / f"gen_run{run:03d}.root"
+
+
+def built_info(exe, path):
+    """{key: value or [values]} of a SolBuilder output (SolBuilder --info); None when it is not one."""
+    p = subprocess.run([str(exe), "--info", str(path)], capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    d = {}
+    for line in p.stdout.splitlines():
+        if " = " in line:
+            k, v = line.split(" = ", 1)
+            d.setdefault(k, []).append(v)
+    return {k: v[0] if len(v) == 1 else v for k, v in d.items()}
+
+
+def _inputs(info):
+    """{basename: size} of the 'input' lines ("path (N bytes)")"""
+    v = info.get("input", [])
+    out = {}
+    for s in [v] if isinstance(v, str) else v:
+        m = re.fullmatch(r"(.*) \((\d+) bytes\)", s)
+        if m:
+            out[Path(m.group(1)).name] = int(m.group(2))
+    return out
+
+
+def up_to_date(exe, out, sols, window, trace):
+    """(True, "") when out was built from exactly these files (names and sizes), with this window, trace
+    mode and Mapping.h; else (False, why)."""
+    out = Path(out)
+    if not out.is_file():
+        return False, "not built"
+    info = built_info(exe, out)
+    if info is None:
+        return False, "not a SolBuilder file"
+    if info.get("windowNs") != str(window):
+        return False, f"window {info.get('windowNs')} ns -> {window} ns"
+    if info.get("trace") != trace:
+        return False, f"trace {info.get('trace')} -> {trace}"
+    if info.get("mappingSame") != "1":
+        return False, "built with another Mapping.h"
+    have = {f.name: f.stat().st_size for f in sols}
+    if _inputs(info) != have:
+        return False, "the .sol files changed"
+    return True, ""
+
+
+def build_run(exe, out, sols, window, trace, threads=0, quiet=True, log=print):
+    """SolBuilder into a temporary name, renamed over out when done (a reader never sees a half-written
+    file). Returns (status, message): status "built", "damaged" (written, some input damaged) or "failed"."""
+    out = Path(out)
+    tmp = out.with_name("." + out.stem + ".building.root")
+    cmd = [str(exe), "-w", str(window), "-T", trace] + (["-t", str(threads)] if threads > 0 else []) \
+        + (["-q"] if quiet else []) + [str(tmp)] + [str(f) for f in sorted(sols)]
+    try:
+        if quiet:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            text = p.stdout + p.stderr
+        else:
+            p = subprocess.run(cmd)
+            text = ""
+    except OSError as e:
+        return "failed", str(e)
+    if p.returncode not in (0, 2) or not tmp.is_file():
+        tmp.unlink(missing_ok=True)
+        return "failed", f"SolBuilder exit {p.returncode}" + (": " + text.strip()[-800:] if text.strip() else "")
+    os.replace(tmp, out)
+    if p.returncode == 2:
+        dmg = [ln.strip() for ln in text.splitlines() if "damaged" in ln.lower() or "skipped" in ln.lower()]
+        return "damaged", "written; some input was damaged" + (": " + dmg[0] if dmg else "")
+    return "built", ""
+
+
+def run_builds(repo, runs, exe, exp_name, window, trace, threads=0, jobs=1, force=False, log=print):
+    """Build each run's gen_runXXX.root unless up to date. Returns {run: (status, message)} with status
+    "built", "damaged", "skipped" (up to date), "nofiles" or "failed"."""
+    from concurrent.futures import ThreadPoolExecutor
+    repo = Path(repo)
+    root = repo / "root_data"
+    if not root.is_dir():
+        raise PipelineError("root_data does not exist (or its target is missing): `Solaris exp switch` first")
+    have = local_runs(repo / "data_raw", exp_name)
+    result, todo = {}, []
+    for r in runs:
+        sols = have.get(r, [])
+        if not sols:
+            result[r] = ("nofiles", f"no {exp_name}_{r:03d}_*.sol in data_raw")
+            continue
+        ok, why = (False, "--force") if force else up_to_date(exe, gen_path(repo, r), sols, window, trace)
+        if ok:
+            result[r] = ("skipped", "up to date")
+        else:
+            todo.append((r, sols, why))
+    per = threads if threads > 0 else 0
+    if jobs > 1 and trace == "fit" and per == 0:
+        per = max(1, (os.cpu_count() or 1) // jobs)       # share the cores between the runs
+    quiet = jobs > 1 or len(todo) > 1 or not os.isatty(1)
+
+    def one(item):
+        r, sols, why = item
+        log(f"run {r:03d}: building ({why}; {len(sols)} file(s), {human(du(sols))})")
+        res = build_run(exe, gen_path(repo, r), sols, window, trace, per, quiet=quiet)
+        log(f"run {r:03d}: {res[0]}" + (f" ({res[1]})" if res[1] else ""))
+        return r, res
+
+    if jobs > 1 and len(todo) > 1:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            for r, res in pool.map(one, todo):
+                result[r] = res
+    else:
+        for item in todo:
+            r, res = one(item)
+            result[r] = res
+    return dict(sorted(result.items()))
+
+
+def run_times(repo):
+    """{run: {"start", "stop", "comment"}} from data_raw/RunTimeStamp.dat (the DAQ's "Start Run | N | date |
+    comment" / " Stop Run | N | date | comment" lines); {} when there is none."""
+    out = {}
+    p = Path(repo) / "data_raw" / "RunTimeStamp.dat"
+    if not p.is_file():
+        return out
+    for line in p.read_text(errors="replace").splitlines():
+        parts = [x.strip() for x in line.split("|")]
+        if len(parts) < 3 or not parts[1].isdigit():
+            continue
+        d = out.setdefault(int(parts[1]), {"start": "", "stop": "", "comment": ""})
+        if parts[0].startswith("Start"):
+            d["start"] = parts[2]
+            d["comment"] = "|".join(parts[3:]).replace("Start Comment:", "").strip()
+        elif parts[0].startswith("Stop"):
+            d["stop"] = parts[2]
+    return out
+
+
+def _minutes(start, stop):
+    import datetime
+    try:
+        a = datetime.datetime.strptime(start, "%Y.%m.%d %H:%M:%S")
+        b = datetime.datetime.strptime(stop, "%Y.%m.%d %H:%M:%S")
+        return (b - a).total_seconds() / 60
+    except ValueError:
+        return None
+
+
+def run_table(repo, exe, exp_name, window, trace):
+    """One row per run with .sol files or a gen file: {"run", "files", "bytes", "start", "comment",
+    "minutes", "state", "why"}; state = "built" (up to date), "outdated" (why), "notbuilt", "nosol" (only the
+    root file). minutes from RunTimeStamp.dat, else the built file's time span."""
+    repo = Path(repo)
+    sols = local_runs(repo / "data_raw", exp_name)
+    gens = {}
+    root = repo / "root_data"
+    if root.is_dir():
+        for f in root.glob("gen_run*.root"):
+            m = re.fullmatch(r"gen_run(\d+)\.root", f.name)
+            if m:
+                gens[int(m.group(1))] = f
+    times = run_times(repo)
+    rows = []
+    for r in sorted(set(sols) | set(gens)):
+        files = sols.get(r, [])
+        t = times.get(r, {})
+        row = {"run": r, "files": len(files), "bytes": du(files), "start": t.get("start", ""),
+               "comment": t.get("comment", ""), "minutes": _minutes(t.get("start", ""), t.get("stop", "")),
+               "state": "notbuilt", "why": ""}
+        if r in gens:
+            info = built_info(exe, gens[r]) or {}
+            if row["minutes"] is None and info.get("firstTs", "").isdigit() and info.get("lastTs", "").isdigit():
+                row["minutes"] = (int(info["lastTs"]) - int(info["firstTs"])) * 1e-9 / 60
+            if not files:
+                row["state"] = "nosol"
+            else:
+                ok, why = up_to_date(exe, gens[r], files, window, trace)
+                row["state"], row["why"] = ("built", "") if ok else ("outdated", why)
+        rows.append(row)
+    return rows
 
 
 def du(files):

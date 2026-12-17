@@ -21,6 +21,7 @@ daq.jsonc
 !requirements.txt
 *.csv
 *.dat
+*.prev
 
 
 tests/
@@ -48,6 +49,9 @@ EventBuilder
 armory/SolBuilder
 armory/.mapping.stamp
 armory/.mapping_text.inc
+armory/libSolMonitor.so
+armory/.libSolMonitor.d
+armory/variants/
 
 __pycache__
 *.DS_Store

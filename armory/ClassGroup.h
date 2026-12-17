@@ -141,11 +141,13 @@ namespace corrFile {
     return tags;
   }
 
-  /// Picks correction_<stem>_<tag>.dat. tag given: that file ("" when missing). No tag: <prefer> when
-  /// present ("kinematic" for e), else the only file of the stem; several = "" and why says which.
+  /// Picks correction_<stem>_<tag>.dat. tag "none": no file (why = "none"). tag given: that file ("" when
+  /// missing). No tag: <prefer> when present ("kinematic" for e), else the only file of the stem; several =
+  /// "" and why says which.
   inline std::string Find(const std::string & dir, const std::string & stem, const std::string & tag,
                           const std::string & prefer, std::string & why){
     why.clear();
+    if( tag == "none" ){ why = "none"; return ""; }
     const std::vector<std::string> tags = Tags(dir, stem);
     auto has = [&](const std::string & t){ return std::find(tags.begin(), tags.end(), t) != tags.end(); };
     auto name = [&](const std::string & t){ return Path(dir, "correction_" + stem + "_" + t + ".dat"); };

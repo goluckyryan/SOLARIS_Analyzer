@@ -1,0 +1,30 @@
+// Defaults of `Solaris run` and `Solaris monitor` for this experiment (tracked with the branch).
+// A command-line option wins over these. `Solaris analysis` (the panel) saves its choices here.
+{
+  "type": "analysis",
+  "build": {
+    "windowNs": 1000,       // SolBuilder event window from the event's first hit [ns]
+    "trace": "none",        // "none" | "save" | "fit" (fit: traces fitted, results in <group>TraceE/T/Rise/Chi2)
+    "threads": 0,           // fit threads per run; 0 = all cores
+    "jobs": 1               // runs built at the same time
+  },
+  "monitor": {
+    "eTag": "228Th",        // e gain match correction_e_<eTag>.dat; "none" = raw e
+    "xfxnCorr": true,       // xf-xn correction, correction_xf_xn.dat
+    "xfxneCorr": true,      // xf+xn = e correction, correction_xfxn_e.dat
+    "xScaleCorr": true,     // x-scale correction, correction_scaleX.dat
+    "rdtTag": "none",       // recoil gain match correction_rdt_<rdtTag>.dat; "none" = raw
+    "onlineEverySec": 30    // --online: download + rebuild the current run every N s
+  },
+  "panel": {
+    "runs": "8",            // the runs picked in the panel, e.g. "42-60,64"
+    "followLatest": true    // online: follow the run being recorded (expInfo.jsonc runID)
+  },
+  // Which runs to use and why (the panel's Run groups table). runs: 42, 40-45, !45 or ^45 = leave out.
+  // Use: Solaris monitor @name (a unique start of the name is enough), or click the group in the panel.
+  //   { "name": "good alpha (228Th)", "runs": "3-9,12,!5", "comment": "source on the ladder" },
+  "runGroups": [
+    { "name": "test run", "runs": "5-7", "comment": "" }
+  ],
+  "cali": { "source": "228Th", "threshold": 0.05 }
+}
