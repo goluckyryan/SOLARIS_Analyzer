@@ -7,13 +7,22 @@ type is an error (the file is edited by hand, and written by the panel).
       "type": "analysis",
       "build":   { "windowNs": 100, "trace": "none", "threads": 0, "jobs": 1 },
       "monitor": { "eTag": "none", "xfxnCorr": true, "xfxneCorr": true, "xScaleCorr": true,
-                   "rdtTag": "none", "onlineEverySec": 30 },
+                   "rdtTag": "none", "onlineEverySec": 30,
+                   "ranges": {...}, "gates": {...}, "beamAtMidTarget": true,
+                   "recoilCuts": { "16N(d,p)17N": "rdtCuts.root:cut_dp" } },
       "cali":    { "source": "228Th", "threshold": 0.05 },
       "panel":   { "runs": "", "followLatest": true },
       "runGroups": [ { "name": "good alpha", "runs": "3-9,12,!5", "comment": "228Th" } ]
     }
 
 load() gives runGroups as [{"name", "runs" (a string; an array [1, "3-9"] in the file is joined), "comment"}].
+
+"monitor" holds EVERY setting of the Monitor (Ryan, 2026-12-18: one settings file; working/Monitor.C keeps
+only code, the hooks): the corrections, the histogram ranges, the gates, the recoil cut per channel. The
+Monitor reads this file itself (ClassMonitor MonSettings::LoadAnalysis); the two sets of defaults are the same.
+Nested defaults: a dict of fixed keys (ranges, gates) is checked key by key; a list of numbers keeps its
+length (an empty default list = any length of integers: skipDetID); recoilCuts (an empty default dict) maps
+any channel name to a cut string.
 
 save() changes the text as little as it can, so hand-written comments stay: a setting's value is replaced
 inside its own section; in runGroups an entry whose value did not change keeps its text (and the
@@ -34,7 +43,14 @@ FILE_NAME = "analysis.jsonc"
 DEFAULTS = {
     "build": {"windowNs": 100, "trace": "none", "threads": 0, "jobs": 1},
     "monitor": {"eTag": "none", "xfxnCorr": True, "xfxneCorr": True, "xScaleCorr": True,
-                "rdtTag": "none", "onlineEverySec": 30.0},
+                "rdtTag": "none", "onlineEverySec": 30.0,
+                "ranges": {"rawE": [0, 3000], "eCal": [0, 10], "rdtE": [0, 8000], "rdtDE": [0, 8000],
+                           "thetaCM": [0, 50], "coinTime": [-200, 200],
+                           "ex": {"binKeV": 100.0, "min": -2.0, "max": 10.0}},
+                "gates": {"timeGateOn": True, "time": [-50, 50], "eCal": [0.5, 20], "x": 0.9, "thetaCM": 10.0,
+                          "skipDetID": [], "simpleOnly": False},
+                "beamAtMidTarget": True,
+                "recoilCuts": {}},
     "cali": {"source": "228Th", "threshold": 0.05},
     "panel": {"runs": "", "followLatest": True},
 }
@@ -53,9 +69,55 @@ def path_in(repo):
 
 
 def defaults():
-    out = {k: dict(v) for k, v in DEFAULTS.items()}
+    import copy
+    out = copy.deepcopy(DEFAULTS)
     out["runGroups"] = []
     return out
+
+
+def _check(v, want, where):
+    """v against the default want (see the module doc); returns v normalized; Error on a mismatch"""
+    if isinstance(want, dict):
+        if not isinstance(v, dict):
+            raise Error(f'"{where}" must be an object')
+        if not want:                                 # free mapping: recoilCuts
+            for k, x in v.items():
+                if not isinstance(x, str) or not x.strip():
+                    raise Error(f'"{where}" "{k}" must be a cut: "file.root:name", "file.root" or "none"')
+            return dict(v)
+        bad = set(v) - set(want)
+        if bad:
+            raise Error(f'"{where}": unknown key(s) ' + ", ".join(sorted(bad)))
+        out = {}
+        for k, d in want.items():
+            out[k] = _check(v[k], d, f"{where}.{k}") if k in v else _copy(d)
+        return out
+    if isinstance(want, list):
+        num = (int, float)
+        if not isinstance(v, list) or any(not isinstance(x, num) or isinstance(x, bool) for x in v):
+            raise Error(f'"{where}" must be a list of numbers')
+        if not want:                                 # any length, integers: skipDetID
+            if any(isinstance(x, float) and not x.is_integer() for x in v):
+                raise Error(f'"{where}" must be a list of integers')
+            return [int(x) for x in v]
+        if len(v) != len(want):
+            raise Error(f'"{where}" must be [{", ".join(["number"] * len(want))}]')
+        return list(v)
+    if isinstance(want, bool):
+        ok = isinstance(v, bool)
+    elif isinstance(want, (int, float)):
+        ok = isinstance(v, (int, float)) and not isinstance(v, bool)
+    else:
+        ok = isinstance(v, str)
+    if not ok or (type(want) is int and isinstance(v, float) and not v.is_integer()):
+        kind = "true or false" if isinstance(want, bool) else "a number" if isinstance(want, (int, float)) else "a string"
+        raise Error(f'"{where}" must be {kind}')
+    return int(v) if type(want) is int else v
+
+
+def _copy(d):
+    import copy
+    return copy.deepcopy(d)
 
 
 def check_groups(groups, where="runGroups"):
@@ -106,21 +168,10 @@ def load(repo):
         given = d.get(sec, {})
         if not isinstance(given, dict):
             raise Error(f'{p}: "{sec}" must be an object')
-        bad = set(given) - set(defs)
-        if bad:
-            raise Error(f'{p}: "{sec}": unknown key(s) ' + ", ".join(sorted(bad)))
-        for k, v in given.items():
-            want = type(defs[k])
-            if want is bool:
-                ok = isinstance(v, bool)
-            elif want in (int, float):
-                ok = isinstance(v, (int, float)) and not isinstance(v, bool)
-            else:
-                ok = isinstance(v, want)
-            if not ok or (want is int and isinstance(v, float) and not v.is_integer()):
-                kind = {bool: "true or false", int: "a number", float: "a number"}.get(want, "a string")
-                raise Error(f'{p}: "{sec}.{k}" must be {kind}')
-            out[sec][k] = int(v) if want is int else v
+        try:
+            out[sec] = _check(given, defs, sec)
+        except Error as e:
+            raise Error(f"{p}: {e}") from None
     b, m = out["build"], out["monitor"]
     if b["trace"] not in TRACE_MODES:
         raise Error(f'{p}: "build.trace" must be one of {", ".join(TRACE_MODES)}')
@@ -132,6 +183,16 @@ def load(repo):
                         f'without spaces, commas, quotes or /')
     if not m["onlineEverySec"] > 0:
         raise Error(f'{p}: "monitor.onlineEverySec" must be > 0')
+    for k, (lo, hi) in ((k, v) for k, v in m["ranges"].items() if k != "ex"):
+        if not lo < hi:
+            raise Error(f'{p}: "monitor.ranges.{k}" must be [low, high] with low < high')
+    ex = m["ranges"]["ex"]
+    if not (ex["binKeV"] > 0 and ex["min"] < ex["max"]):
+        raise Error(f'{p}: "monitor.ranges.ex" needs binKeV > 0 and min < max')
+    g = m["gates"]
+    for k in ("time", "eCal"):
+        if not g[k][0] < g[k][1]:
+            raise Error(f'{p}: "monitor.gates.{k}" must be [low, high] with low < high')
     c = out["cali"]
     if c["source"] not in CALI_SOURCES:
         raise Error(f'{p}: "cali.source" must be one of {", ".join(CALI_SOURCES)}')
@@ -161,7 +222,31 @@ TEMPLATE = """\
     "xfxneCorr": true,      // xf+xn = e correction, correction_xfxn_e.dat
     "xScaleCorr": true,     // x-scale correction, correction_scaleX.dat
     "rdtTag": "none",       // recoil gain match correction_rdt_<rdtTag>.dat; "none" = raw
-    "onlineEverySec": 30    // --online: download + rebuild the current run every N s
+    "onlineEverySec": 30,   // --online: download + rebuild the current run every N s
+    "ranges": {             // histogram ranges
+      "rawE": [0, 3000],        // e, xf, xn [ch]
+      "eCal": [0, 10],          // eCal [MeV], E-z
+      "rdtE": [0, 8000],        // recoil E (calibrated with correction_rdt_*.dat, else raw)
+      "rdtDE": [0, 8000],       // recoil dE
+      "thetaCM": [0, 50],       // deg
+      "coinTime": [-200, 200],  // t_recoil - t_e [ns]
+      "ex": { "binKeV": 100, "min": -2, "max": 10 }   // Ex [MeV]
+    },
+    "gates": {
+      "timeGateOn": true,
+      "time": [-50, 50],        // t_recoil - t_e [ns]
+      "eCal": [0.5, 20],        // MeV
+      "x": 0.9,                 // keep |X - 0.5| <= x / 2 (cuts out the detector edges)
+      "thetaCM": 10,            // deg; Ex filled above it
+      "skipDetID": [],          // array detIDs left out
+      "simpleOnly": false       // only detectors with exactly 1 e, 1 xf, 1 xn
+    },
+    "beamAtMidTarget": true,    // beam energy at mid-target (needs `Solaris stopping` tables)
+    // recoil cut per channel of config.jsonc (`Solaris rdtcut`, or the panel). A key without the beam's
+    // [Ex] ("16N(d,p)17N") also covers "16N[0.16](d,p)17N". "file.root:name" = a TCutG (every sector) or a
+    // TObjArray of TCutG (one per sector; x = E, y = dE); "file.root" = its "cutList"; "none" = no recoil
+    // requirement. A channel without an entry gets no Ex.
+    "recoilCuts": {}
   },
   "cali": {
     "source": "228Th",      // alpha source of `Solaris cali e`: "228Th" | "148Gd244Cm"
@@ -373,7 +458,8 @@ def _same_json(valueText, want, group=False):
 
 def save(repo, conf):
     """write conf (as load() gives; any part may be missing) into working/analysis.jsonc, changing as
-    little text as it can. Returns the path."""
+    little text as it can: only the values that differ from the file are rewritten, found level by level
+    (so ranges.eCal and gates.eCal are told apart). Returns the path."""
     import fileio
     p = path_in(repo)
     text = p.read_text() if p.is_file() else TEMPLATE
@@ -381,27 +467,97 @@ def save(repo, conf):
         if sec not in conf:
             continue
         span = _top_value(text, sec)
-        for k in defs:
-            v = _literal(conf[sec].get(k, defs[k]))
-            pat = re.compile(r'("' + re.escape(k) + r'"\s*:\s*)("(?:[^"\\]|\\.)*"|true|false|-?[0-9.eE+-]+)'
-                             r'(,?)([ \t]*)')
-            m = pat.search(text, span[0], span[1]) if span else None
-            if m:                                    # the // comment after the value keeps its column
-                pad = m.group(4)
-                if text.startswith("//", m.end()):
-                    pad = " " * max(1, len(m.group(2)) + len(pad) - len(v))
-                text = text[:m.start()] + m.group(1) + v + m.group(3) + pad + text[m.end():]
-            elif span:                               # add the key at the start of its section
-                text = text[:span[0] + 1] + f'\n    "{k}": {v},' + text[span[0] + 1:]
-            else:                                    # add the section before the final }
-                end = text.rstrip().rfind("}")
-                body = ", ".join(f'"{kk}": {_literal(conf[sec].get(kk, dd))}' for kk, dd in defs.items())
-                head = text[:end].rstrip()
-                text = head + ("," if not head.endswith("{") else "") + f'\n  "{sec}": {{ {body} }}\n' + text[end:]
+        if span is None:                             # add the section before the final }
+            end = text.rstrip().rfind("}")
+            head = text[:end].rstrip()
+            text = head + ("," if not head.endswith("{") else "") + f'\n  "{sec}": {{}}\n' + text[end:]
             span = _top_value(text, sec)
+        text = _save_object(text, span[0], defs, conf[sec])
     text = _save_lists(text, conf)
     parsed = jsonc.loads(text, str(p))               # never write a file that does not parse
     if not isinstance(parsed, dict):
         raise Error(f"{p}: would not be an object")
     fileio.replace_text(p, text)
     return p
+
+
+def _save_object(text, vs, defs, want):
+    """the object whose { is at text[vs]: each key of defs that want has, set where it differs"""
+    for k, d in defs.items():
+        if k not in want:
+            continue
+        v = want[k]
+        ve = _value_end(text, vs)
+        old = _members(text, vs + 1, ve - 1, True)
+        mem = {key: (s, e) for key, s, e, _ in old}
+        if k not in mem:
+            if old:                                  # add the key last, indented like the others
+                ind = _indent_of(text, old[0][3])
+                e = old[-1][2]
+                j = e
+                while j < ve - 1 and text[j] in " \t":
+                    j += 1
+                hasComma = j < ve - 1 and text[j] == ","
+                if hasComma:
+                    j += 1
+                k2 = j
+                while k2 < ve - 1 and text[k2] in " \t":
+                    k2 += 1
+                if text.startswith("//", k2):        # past the comment after the last value
+                    nl = text.find("\n", k2)
+                    j = ve - 1 if nl < 0 or nl > ve - 1 else nl
+                if not hasComma:                     # the comma takes a space, so a comment keeps its column
+                    eat = 1 if text.startswith("  ", e) else 0
+                    text, j = text[:e] + "," + text[e + eat:], j + 1 - eat
+                text = text[:j] + f'\n{ind}"{k}": {_render(v)}' + text[j:]
+            else:                                    # {} -> { "k": v } on its own lines
+                ind = _indent_of(text, vs)
+                text = text[:vs + 1] + f'\n{ind}  "{k}": {_render(v)}\n{ind}' + text[ve - 1:]
+            continue
+        s, e = mem[k]
+        try:
+            old = jsonc.loads(text[s:e], "<value>")
+        except Exception:                            # noqa: BLE001
+            old = object()
+        if _equal(old, v):
+            continue
+        if isinstance(d, dict) and d and isinstance(v, dict) and text[s] == "{":
+            text = _save_object(text, s, d, v)          # ranges, gates: key by key
+        elif isinstance(d, dict) and text[s] == "{":                    # recoilCuts: entry by entry
+            items = list(v.items())
+            text = _rewrite_container(
+                text, s, e, True, items, ident=lambda it: it[0],
+                render=lambda it: f"{json.dumps(it[0], ensure_ascii=False)}: {_render(it[1])}",
+                same=lambda it, vt: _same_json(vt, it[1]))
+        else:
+            lit = _render(v)
+            j = e
+            while j < len(text) and text[j] in " \t,":
+                j += 1
+            pad = text[e:j]
+            if text.startswith("//", j):             # the // comment after the value keeps its column
+                comma = "," if "," in pad else ""
+                pad = comma + " " * max(1, (e - s) + len(pad) - len(comma) - len(lit))
+            text = text[:s] + lit + pad + text[j:]
+    return text
+
+
+def _render(v):
+    """compact JSON text of a value: [0, 3000], { "binKeV": 100, ... }"""
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{json.dumps(k, ensure_ascii=False)}: {_render(x)}" for k, x in v.items()) + " }" if v else "{}"
+    if isinstance(v, list):
+        return "[" + ", ".join(_render(x) for x in v) + "]"
+    return _literal(v)
+
+
+def _equal(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return float(a) == float(b)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_equal(a[k], b[k]) for k in a)
+    return a == b

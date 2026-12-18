@@ -42,12 +42,12 @@ flowchart TD
 
 | File | Role | Do you edit it? |
 |---|---|---|
-| `working/Monitor.C` | **Your file, per experiment** (tracked on the experiment branch). Ranges, gates, recoil cuts, beam hooks, **your own histograms and canvases**. | Yes. This is the place. |
+| `working/Monitor.C` | **Your code, per experiment** (tracked on the experiment branch). Beam hooks, **your own histograms, filling and canvases**. No settings. | Yes, for code. |
 | `armory/ClassMonitor.h` | **The engine, shared by every experiment.** Books the standard histograms, loops over the entries, applies the corrections, reconstructs E, x, z, Ex, θCM, draws the standard canvases, saves `mon_*.root`, runs the online refill. | Only to change the standard canvases for everybody. |
 | `armory/ClassArray.h`, `ClassRecoil.h`, `ClassGroup.h` | Readers of gen_tree: an array detector's e / xf / xn hits, `Best()` combination, calibrated `ECal()`, `X()`, `Z()`; recoil telescope pairs (E, dE, sector). | Rarely. |
 | `armory/SolMonitor.cpp` → `libSolMonitor.so` | ClassMonitor.h (and the calibration code) compiled once with -O3. `Solaris monitor` loads it, so **Monitor.C runs interpreted: an edit needs no compilation**, and the event loop still runs at compiled speed. | No. `make -C armory monitor` rebuilds it, and `Solaris monitor` runs that for you when a header changed. |
 | `working/config.jsonc` | Detector geometry (array positions, firstDetID), reactions and beams: the "channels" Ex is computed for. | Yes (SolSim edits it too). |
-| `working/analysis.jsonc` | Defaults of the commands and the panel (window, corrections, run groups). | Yes, or through the panel. |
+| `working/analysis.jsonc` | **Every setting**: build window, corrections, the Monitor's ranges, gates, skipped detectors and recoil cuts (`"monitor"`), calibration, run groups. | Yes, or through the panel. |
 
 
 ## 3. What happens for each entry
@@ -56,7 +56,7 @@ This is `ClassMonitor::Process()`. Your hooks are the shaded boxes.
 
 ```mermaid
 flowchart TD
-    A["Setup(): options, config.jsonc,<br/>book standard histograms,<br/>channels and recoil cuts"] --> B["OnBook(m)<br/>book your histograms"]
+    A["Setup(): analysis.jsonc, options, config.jsonc,<br/>book standard histograms,<br/>channels and recoil cuts"] --> B["OnBook(m)<br/>book your histograms"]
     B --> C["Process(): open the TChain,<br/>load correction_*.dat"]
     C --> D["OnAttach(m)<br/>bind extra branches"]
     D --> E{"next entry"}
@@ -79,7 +79,7 @@ Online (`--online`), `Process()` runs again whenever the gen file changes. Every
 
 ### 4.1 Change a range, a gate, the skipped detectors, the recoil cuts
 
-Edit `UserSettings()` in `working/Monitor.C`: `s.energyRange`, `s.exRange`, `s.timeGate`, `s.xGate`, `s.thetaCMGate`, `s.skipDetID`, `s.recoilCuts`, and so on. Each line is commented there.
+Edit the `"monitor"` section of `working/analysis.jsonc`: `ranges` (rawE, eCal, rdtE, rdtDE, thetaCM, coinTime, ex), `gates` (time, eCal, x, thetaCM, skipDetID, simpleOnly), `beamAtMidTarget` and `recoilCuts`. Each line is commented there; a wrong key or type is an error, said at the start. The panel sets the corrections and the recoil cut of each channel. For one run only, the options win over the file, e.g. `Solaris monitor 42 --recoil-cut "16N(d,p)17N=none"`.
 
 ### 4.2 Add a histogram
 
@@ -151,9 +151,11 @@ void mine(){
 
 then type `root [1] mine()`. Online refills redraw it on their own (same histogram objects).
 
-Two optional extras, both done in `Monitor()` at the bottom of the file, after `StartMonitor(...)`:
-- **open it at start:** add `if( gMonitor && !gMonitor->Batch() ) mine();`
-- **include it in batch PNGs:** add `if( gMonitor && gMonitor->Batch() ){ mine(); gMonitor->SavePNG(); }`
+Two optional extras:
+- **include it in batch PNGs:** call it from the `OnDraw` hook (`void OnDraw(ClassMonitor & m){ mine(); }`, set as `s.onDraw` in `Monitor()`); the engine calls it with the standard canvases, before the PNGs are written.
+- **open it at start:** in `Monitor()`, after `StartMonitor(...)`, add `if( gMonitor && !gMonitor->Batch() ) mine();`
+
+A worked example is in Monitor.C: the recoil rate vs time per recoil ID (`hRdtRate<ID>`, `hRdtRateAll`, in Hz), booked in `OnBook` / `OnAttach`, filled in `OnEvent`, drawn by `rdtRate()`. Its time axis is the engine's: `m.TimeSec(t)` (a timestamp of the current entry → seconds, the chained runs laid end to end), `m.DurationSec()`, and `m.Spans()` (per file: run, first / last timestamp, start on the axis).
 
 ### 4.5 Standard histograms, by name
 
@@ -207,6 +209,7 @@ cd working && root -l 'Monitor.C+("42-60", "eTag=228Th")'
 | `StopOnline()` | stop the online refill |
 | your functions | anything you defined in Monitor.C, e.g. `mine()` |
 
-Recoil cuts: draw one on an `rdt()` pad (View → Toolbar, the scissors), then
-`TFile f("cuts.root", "UPDATE"); cutg->Write("cut_dp");`
-and point `s.recoilCuts` in Monitor.C at `"cuts.root:cut_dp"`.
+Recoil cuts: `Solaris rdtcut 21 --channel "16N(d,p)17N"` (or the panel's "Recoil cuts" button) draws one cut per
+telescope, saves them to `working/rdtCuts.root` and sets `monitor.recoilCuts` in analysis.jsonc. By hand: draw one
+on an `rdt()` pad (View → Toolbar, the scissors), `TFile f("cuts.root", "UPDATE"); cutg->Write("cut_dp");`, and set
+`"recoilCuts": { "16N(d,p)17N": "cuts.root:cut_dp" }` in analysis.jsonc (or pick it in the panel).

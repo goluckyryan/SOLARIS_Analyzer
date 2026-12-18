@@ -17,7 +17,11 @@
 ///          it minE= is in raw channels (default 5 % of the raw e range)
 /// both:    bins=N (raw e histogram; default 2000; at most N: each bin is a whole number of ADC channels, so
 ///          N and emax are rounded to fit), emax=CH (its top; default from the data), entries=N,
-///          corrDir=D (default here), png=DIR (batch: the canvases go there), batch, save (batch: write the files)
+///          corrDir=D (default here), png=DIR (batch: the canvases go there), batch, save (batch: write the files;
+///          save=xfxn+x: only those steps' files),
+///          config=F (default config.jsonc): the canvas layout, one canvas per enabled detectors.arrays entry,
+///          rowDet rows x size of relPos_mm columns, its detIDs from firstDetID (rows = sides, columns =
+///          positions); without a readable config, one canvas with a near-square grid
 ///
 /// At the prompt (the steps of the session's mode):
 ///   show("e")  show("xfxn")  show("xfxne")  show("x")     review: the calibrated histograms of a step
@@ -28,6 +32,8 @@
 ///   skip(7)  unskip(7)                the identity for detector 7 (not calibrated), or back
 ///   summary()                         the table; failed channels in yellow
 ///   save()                            the files of the mode (a file replaced is kept as .prev)
+///   save("xfxn")  save("xfxne")  save("x")  save("e")
+///                                     one step's file only: each step is saved on its own
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +51,7 @@
 #include "TTreeReader.h"
 
 #include "ClassCali.h"
+#include "../cleopatra/Jsonc.h"
 
 namespace caliDetail {
   inline std::vector<std::string> Split(const std::string & s, const char * seps = ","){
@@ -82,11 +89,12 @@ namespace caliDetail {
 class CaliSession {
 public:
   //--- settings (options)
-  std::string mode = "", source = "228Th", eTag = "", corrDir = "", pngDir = "";
+  std::string mode = "", source = "228Th", eTag = "", corrDir = "", pngDir = "", configFile = "config.jsonc";
   double threshold = 0.05, sigma = 4, eMax = 0, minE = NAN;
   int bins = 2000;
   long long entries = -1;
   bool batch = false, saveFiles = false;
+  std::string saveSteps = "";      /// save=a+b: the steps written in batch ("" = all of the mode)
 
   bool Setup(const std::string & files, const std::string & options){
     for( auto & kv : caliDetail::Options(options) ){
@@ -102,9 +110,10 @@ public:
       else if( k == "entries" ) entries = atoll(v.c_str());
       else if( k == "corrDir" ) corrDir = v;
       else if( k == "png" ) pngDir = v;
+      else if( k == "config" ) configFile = v;
       else if( k == "batch" ) batch = true;
-      else if( k == "save" ) saveFiles = true;
-      else { printf("\033[31m Cali: unknown option \"%s\"\033[m (mode= source= threshold= sigma= eTag= minE= bins= emax= entries= corrDir= png= batch save)\n", k.c_str()); return false; }
+      else if( k == "save" ){ saveFiles = true; saveSteps = v; }
+      else { printf("\033[31m Cali: unknown option \"%s\"\033[m (mode= source= threshold= sigma= eTag= minE= bins= emax= entries= corrDir= png= config= batch save)\n", k.c_str()); return false; }
     }
     /// batch = the option only: ROOT without a display (gROOT->IsBatch()) still gives a session at the prompt
     if( mode != "e" && mode != "xf" ){ printf("\033[31m Cali: mode=e (e gain, alpha runs) or mode=xf (xf-xn, xf+xn=e, x-scale; any runs)\033[m\n"); return false; }
@@ -151,6 +160,7 @@ public:
            mode == "e" ? "e gain" : "xf-xn, xf+xn=e, x-scale", files_.size(), chain_->GetEntries(), nCh, eMax, bins, width);
     fflush(stdout);                                /// the panel shows the progress (a pipe is block buffered)
     cal_.reset(new ClassCali(nCh, bins, -0.5, eMax - 0.5, "cali"));
+    cal_->SetPanels(ArrayPanels());
     if( CaliFillArray(*reader_, *arr_, *cal_, entries) <= 0 ){ printf("\033[31m Cali: no Simple() array hits\033[m\n"); return false; }
     if( mode == "e" ){
       printf("e gain match to %s (%zu lines): peaks threshold %g, sigma %g bins\n", source.c_str(), ref_.levels.size(), threshold, sigma);
@@ -247,26 +257,80 @@ public:
     for( int s = 0; s < 4; s++ ) if( shown_[s] ) Show(std::vector<std::string>{"e", "xfxn", "xfxne", "x"}[s]);
   }
   void Summary(){ if( cal_ ) cal_->PrintSummary(); }
-  /// keepPrev: a replaced file is kept as <name>.prev; false (the panel's Save): overwritten, old .prev deleted
-  std::vector<std::string> Save(bool keepPrev = true){
+  /// keepPrev: a replaced file is kept as <name>.prev; false (the panel's Save): overwritten, old .prev deleted.
+  /// step: "" = every file of the mode; else one step's file only ("e" | "xfxn" | "xfxne" | "x"), or several
+  /// joined by '+' ("xfxn+x"): each step is saved on its own.
+  std::vector<std::string> Save(bool keepPrev = true, const std::string & step = ""){
     if( !cal_ ) return {};
-    const auto bad = cal_->Failed();
-    if( !bad.empty() ){
-      std::string list;
-      for( int c : bad ) list += " " + std::to_string(c);
-      printf("\033[1;33m Cali: channel(s)%s have a failed step: the identity is written for it (redo, or skip to say so)\033[m\n", list.c_str());
+    std::vector<int> steps;
+    if( step.empty() ){
+      steps.push_back(-1);
+    }else{
+      for( auto & t : caliDetail::Split(step, "+ ") ){
+        const int s = caliDetail::StepOf(t);
+        if( s < 0 || !HasStep(s) || !cal_->StepDone(s) ){
+          printf("\033[31m Cali: save(\"%s\"): not a step of this session (%s); nothing written\033[m\n", t.c_str(), StepList().c_str());
+          return {};
+        }
+        steps.push_back(s);
+      }
     }
-    return cal_->Save("e", corrDir, keepPrev);     /// mode e: the e file only (no step 2 - 4 run); xf: no tag, so not the e file
+    std::vector<std::string> out;
+    for( int s : steps ){
+      const auto bad = cal_->Failed(s);
+      if( !bad.empty() ){
+        std::string list;
+        for( int c : bad ) list += " " + std::to_string(c);
+        const std::string what = s < 0 ? "step" : std::string("step ") + StepName(s);
+        printf("\033[1;33m Cali: channel(s)%s have a failed %s: the identity is written for it (redo, or skip to say so)\033[m\n",
+               list.c_str(), what.c_str());
+      }
+      /// mode e: the e file only (no step 2 - 4 run); xf: no tag, so not the e file
+      for( auto & f : cal_->Save("e", corrDir, keepPrev, s) ) out.push_back(f);
+    }
+    return out;
+  }
+  static const char * StepName(int s){
+    switch( s ){ case ClassCali::kStepE: return "e"; case ClassCali::kStepXfXn: return "xfxn";
+                 case ClassCali::kStepXfXnE: return "xfxne"; case ClassCali::kStepX: return "x"; default: return ""; }
   }
   /// batch: the review canvases of the mode to PNG in pngDir
   void SavePNG(){
     if( pngDir.empty() || !cal_ ) return;
     gSystem->mkdir(pngDir.c_str(), true);
-    std::vector<std::pair<std::string, TCanvas *>> cs;
-    if( mode == "e" ) cs = {{"peaks", cal_->DrawPeaks()}, {"ecal", cal_->DrawECal()}, {"gain", cal_->DrawGain()}};
-    else cs = {{"xfxn", cal_->DrawXfXn()}, {"xfxne", cal_->DrawXfXnE()}, {"scalex", cal_->DrawScaleX()}};
-    for( auto & c : cs ) c.second->SaveAs((pngDir + "/cali_" + c.first + ".png").c_str());
+    std::vector<TCanvas *> cs;
+    auto add = [&](const std::vector<TCanvas *> & v){ cs.insert(cs.end(), v.begin(), v.end()); };
+    if( mode == "e" ){ add(cal_->DrawPeaks()); add(cal_->DrawECal()); cs.push_back(cal_->DrawGain()); }
+    else { add(cal_->DrawXfXn()); add(cal_->DrawXfXnE()); add(cal_->DrawScaleX()); }
+    for( TCanvas * c : cs ) c->SaveAs((pngDir + "/" + c->GetName() + ".png").c_str());   /// cali_<what>[_<array>].png
     printf(" Cali: %zu PNGs in %s\n", cs.size(), pngDir.c_str());
+  }
+
+  /// the canvas layout from configFile's enabled detectors.arrays (ClassCali::SetPanels); {} = one square canvas.
+  /// Reads only that block, so a problem elsewhere in the config does not stop a calibration.
+  std::vector<ClassCali::Panel> ArrayPanels() const {
+    std::vector<ClassCali::Panel> out;
+    try{
+      const jsonc::json root = jsonc::ParseFile(configFile);
+      const jsonc::json & arrs = root.at("detectors").at("arrays");
+      for( size_t i = 0; i < arrs.size(); i++ ){
+        const jsonc::json & a = arrs[i];
+        if( !a.value("enabled", true) ) continue;
+        ClassCali::Panel p;
+        p.name  = a.value("name", "array" + std::to_string(i));
+        p.first = a.at("firstDetID").get<int>();
+        p.rows  = a.at("rowDet").get<int>();
+        p.cols  = (int) a.at("relPos_mm").size();
+        if( p.first < 0 || p.rows <= 0 || p.cols <= 0 ) throw std::runtime_error("array \"" + p.name + "\": firstDetID, rowDet or relPos_mm");
+        out.push_back(p);
+      }
+    }catch( const std::exception & e ){
+      printf("\033[33m Cali: canvas layout: %s; one canvas, square grid\033[m\n", e.what());
+      return {};
+    }
+    for( auto & p : out ) printf(" Cali: canvas \"%s\": detIDs %d - %d, %d rows (sides) x %d columns (positions)\n",
+                                p.name.c_str(), p.first, p.first + p.rows * p.cols - 1, p.rows, p.cols);
+    return out;
   }
 
   ClassCali * Cali(){ return cal_.get(); }
@@ -323,7 +387,7 @@ inline CaliSession * StartCali(const std::string & files, const std::string & op
   if( !gCali->Setup(files, options) || !gCali->Run() ){ delete gCali; gCali = nullptr; fflush(stdout); return nullptr; }
   if( gCali->Batch() ){
     gCali->SavePNG();
-    if( gCali->saveFiles ) gCali->Save();
+    if( gCali->saveFiles ) gCali->Save(true, gCali->saveSteps);
     fflush(stdout);
     return gCali;
   }
@@ -333,7 +397,7 @@ inline CaliSession * StartCali(const std::string & files, const std::string & op
   printf("------------------- Cali: review, fix, save -------------------\n");
   if( e ) printf("  show(\"e\")   redo(7, \"e\", \"threshold=0.02\")   redo(7, \"e\", \"peaks=1210 1480 1630\")\n");
   else printf("  show(\"xfxn\")  show(\"xfxne\")  show(\"x\")   redo(7, \"xfxn\", \"minE=2\")   redo(7, \"x\", \"peak=-0.9\")\n");
-  printf("  skip(7)  unskip(7)  summary()  save()\n");
+  printf("  skip(7)  unskip(7)  summary()  save()%s\n", e ? "" : "   save(\"xfxn\")  save(\"xfxne\")  save(\"x\")   (each step on its own)");
   fflush(stdout);                                  /// a pipe (the panel) is block buffered: show the prompt's text now
   return gCali;
 }
@@ -345,5 +409,7 @@ inline void skip(int det){ if( gCali ) gCali->Skip(det, true); fflush(stdout); }
 inline void unskip(int det){ if( gCali ) gCali->Skip(det, false); fflush(stdout); }
 inline void summary(){ if( gCali ) gCali->Summary(); fflush(stdout); }
 inline void save(bool keepPrev = true){ if( gCali ) gCali->Save(keepPrev); fflush(stdout); }
+/// one step's file only ("e" | "xfxn" | "xfxne" | "x", or "xfxn+x"): each step is saved on its own
+inline void save(const char * step, bool keepPrev = true){ if( gCali ) gCali->Save(keepPrev, step); fflush(stdout); }
 
 #endif

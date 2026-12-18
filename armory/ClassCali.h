@@ -15,8 +15,10 @@
 ///   cal.MatchXfXnToE();
 ///   cal.ScaleX();                                 /// x-scale (Cali_scale_x.C)
 ///   cal.PrintSummary();  cal.DrawECal();  cal.DrawXfXn();  cal.DrawXfXnE();  cal.DrawScaleX();
+///   cal.SetPanels({{"upstream", 0, 4, 6}});      /// optional: one canvas per array, rows x cols (else one, square)
 ///   cal.Save("e", "working/");                    /// correction_e_228Th.dat, correction_xf_xn.dat, correction_xfxn_e.dat,
 ///                                                 /// correction_scaleX.dat (the files replaced kept as .prev)
+///   cal.Save("e", "working/", true, ClassCali::kStepX);   /// one step's file only: correction_scaleX.dat
 ///
 /// Redo one channel (review, then fix): FindPeaksCh / SetPeaks, MatchCh, MatchXnToXfCh, MatchXfXnToECh,
 /// ScaleXCh / ScaleXAt, each with its own settings; Redo(ch, fromStep) recomputes the later steps of that
@@ -56,6 +58,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -501,8 +504,10 @@ public:
   /// (MatchXnToXf), correction_xfxn_e.dat (MatchXfXnToE), correction_scaleX.dat (ScaleX), into dir.
   /// Failed or skipped channels: the identity. keepPrev: a file replaced is first renamed to <name>.prev;
   /// false: it is overwritten, and an old <name>.prev of each file written is deleted.
+  /// step: one step's file only (kStepE, kStepXfXn, kStepXfXnE, kStepX; each step saved on its own); -1 = all.
   /// Returns the files written.
-  std::vector<std::string> Save(const std::string & stem, const std::string & dir = "", bool keepPrev = true) const {
+  std::vector<std::string> Save(const std::string & stem, const std::string & dir = "", bool keepPrev = true, int step = -1) const {
+    auto want = [step](int s){ return step < 0 || step == s; };
     std::vector<std::string> out;
     auto open = [&](const std::string & name) -> FILE * {
       const std::string p = corrFile::Path(dir, name);
@@ -519,25 +524,25 @@ public:
       out.push_back(p);
       return f;
     };
-    if( !tag_.empty() ){
+    if( want(kStepE) && !tag_.empty() ){
       if( FILE * f = open("correction_" + stem + "_" + tag_ + ".dat") ){
         for( auto & g : gain_ ) fprintf(f, "%14.8f\t%9.6f\n", g.ok && g.a1 != 0 ? 1.0 / g.a1 : 1.0, g.ok ? g.a0 : 0.0);
         fclose(f);
       }
     }
-    if( xnDone_ ){
+    if( want(kStepXfXn) && xnDone_ ){
       if( FILE * f = open("correction_xf_xn.dat") ){
         for( auto & r : xnxf_ ) fprintf(f, "%9.6f\n", r.ok ? r.xnCorr : 1.0);
         fclose(f);
       }
     }
-    if( xfeDone_ ){
+    if( want(kStepXfXnE) && xfeDone_ ){
       if( FILE * f = open("correction_xfxn_e.dat") ){
         for( auto & r : xfxne_ ) fprintf(f, "%9.6f  %9.6f\n", r.ok ? r.c0 : 0.0, r.ok ? r.c1 : 1.0);
         fclose(f);
       }
     }
-    if( xDone_ ){
+    if( want(kStepX) && xDone_ ){
       if( FILE * f = open("correction_scaleX.dat") ){
         for( auto & r : xs_ ) fprintf(f, "%9.6f\n", r.ok ? r.scale : 1.0);
         fclose(f);
@@ -547,11 +552,15 @@ public:
     return out;
   }
 
-  /// channels with a failed (not skipped) step
-  std::vector<int> Failed() const {
+  /// channels with a failed (not skipped) step; step >= 0: that step only
+  std::vector<int> Failed(int step = -1) const {
     std::vector<int> out;
-    for( int i = 0; i < nCh_; i++ ) if( !skip_[i] && !Notes(i).empty() ) out.push_back(i);
+    for( int i = 0; i < nCh_; i++ ) if( !skip_[i] && !Notes(i, step).empty() ) out.push_back(i);
     return out;
+  }
+  /// the step has results to save (Match / MatchXnToXf / MatchXfXnToE / ScaleX run)
+  bool StepDone(int step) const {
+    return step == kStepE ? !tag_.empty() : step == kStepXfXn ? xnDone_ : step == kStepXfXnE ? xfeDone_ : step == kStepX ? xDone_ : false;
   }
 
   void PrintSummary() const {
@@ -566,27 +575,44 @@ public:
   }
 
   //--- drawing (one pad per channel); the canvases own what is drawn. A failed channel's title is red.
+  /// The per-channel canvases: one per panel (SetPanels), else one with a near-square grid.
+  /// A panel = a detector array: channels first .. first + rows * cols - 1, filled row by row (a row = a side
+  /// of the array, a column = a position along the axis: detID - first = row * cols + col). Channels in
+  /// no panel go to one more canvas, "<what>_other". Each canvas is named <name>_<what>[_<panel>].
+  struct Panel { std::string name; int first = 0, rows = 1, cols = 1; };
+  void SetPanels(const std::vector<Panel> & p){ panels_ = p; }
+  const std::vector<Panel> & Panels() const { return panels_; }
+
   /// raw e of every channel, the peaks found marked
-  TCanvas * DrawPeaks(){
-    TCanvas * c = NewCanvas("peaks");
-    for( int i = 0; i < nCh_; i++ ){ c->cd(i + 1); DrawPeaksPad(i); }
-    c->Update();
-    return c;
-  }
+  std::vector<TCanvas *> DrawPeaks(){ return DrawPads("peaks", [this](int i){ DrawPeaksPad(i); }); }
   /// review of step 1: every channel's calibrated e, the reference levels drawn (green: matched)
-  TCanvas * DrawECal(){
-    TCanvas * c = NewCanvas("ecal");
-    for( int i = 0; i < nCh_; i++ ){ c->cd(i + 1); DrawECalPad(i); }
-    c->Update();
-    return c;
-  }
-  /// calibrated e vs channel (needs a gain), with the reference levels
+  std::vector<TCanvas *> DrawECal(){ return DrawPads("ecal", [this](int i){ DrawECalPad(i); }); }
+  /// calibrated e vs channel (needs a gain), with the reference levels. 1000 x 800; y = the reference's levels
+  /// with 15 % of their span added on each side (one level: +-10 % of it), else the calibrated raw range
   TCanvas * DrawGain(){
-    TCanvas * c = NewCanvas("gain", 1, 1);
+    TCanvas * c = NewCanvas("gain", 1, 1, 1000 + 4, 800 + 28);   /// TCanvas sizes include the window frame (4 x 28)
     double lo = 1e300, hi = -1e300;
-    for( int i = 0; i < nCh_; i++ ){ lo = std::min(lo, ECal(i, eMin_)); hi = std::max(hi, ECal(i, eMax_)); }
+    const std::vector<double> lv = Levels();
+    for( double y : lv ) if( std::isfinite(y) ){ lo = std::min(lo, y); hi = std::max(hi, y); }
+    if( lo <= hi ){
+      const double m = hi > lo ? 0.15 * (hi - lo) : (lo != 0 ? 0.1 * std::fabs(lo) : 1.0);
+      lo -= m; hi += m;
+    }else{
+      for( int i = 0; i < nCh_; i++ ){ lo = std::min(lo, ECal(i, eMin_)); hi = std::max(hi, ECal(i, eMax_)); }
+    }
+    /// y bins no finer than one raw bin once calibrated (median over the channels), else empty rows (a comb)
+    std::vector<double> dE;
+    for( int i = 0; i < nCh_; i++ ){
+      const double d = std::fabs(ECal(i, eMax_) - ECal(i, eMin_)) / nBin_;
+      if( std::isfinite(d) && d > 0 ) dE.push_back(d);
+    }
+    int nY = nBin_;
+    if( !dE.empty() ){
+      std::nth_element(dE.begin(), dE.begin() + dE.size() / 2, dE.end());
+      nY = std::max(10, std::min(nBin_, (int) std::ceil((hi - lo) / dE[dE.size() / 2])));
+    }
     TH2F * h = new TH2F(Form("%s_gain", name_.c_str()), Form("%s calibrated (%s);channel;E", name_.c_str(), tag_.c_str()),
-                        nCh_, 0, nCh_, nBin_, lo, hi);
+                        nCh_, 0, nCh_, nY, lo, hi);
     h->SetDirectory(nullptr); h->SetBit(TObject::kCanDelete);
     for( int i = 0; i < nCh_; i++ )
       for( int b = 1; b <= nBin_; b++ ) h->Fill(i + 0.5, ECal(i, hist_[i]->GetBinCenter(b)), hist_[i]->GetBinContent(b));
@@ -597,26 +623,11 @@ public:
     return c;
   }
   /// review of step 2: xf vs xnCorr xn of the events in the e gate (corrected: a line of slope -1), the fit
-  TCanvas * DrawXfXn(){
-    TCanvas * c = NewCanvas("xfxn");
-    for( int i = 0; i < nCh_; i++ ){ c->cd(i + 1); DrawXfXnPad(i); }
-    c->Update();
-    return c;
-  }
+  std::vector<TCanvas *> DrawXfXn(){ return DrawPads("xfxn", [this](int i){ DrawXfXnPad(i); }); }
   /// review of step 3: e vs xf + xnCorr xn, with the fit
-  TCanvas * DrawXfXnE(){
-    TCanvas * c = NewCanvas("xfxne");
-    for( int i = 0; i < nCh_; i++ ){ c->cd(i + 1); DrawXfXnEPad(i); }
-    c->Update();
-    return c;
-  }
+  std::vector<TCanvas *> DrawXfXnE(){ return DrawPads("xfxne", [this](int i){ DrawXfXnEPad(i); }); }
   /// review of step 4: u of every channel, the fitted peak and +-xScale marked
-  TCanvas * DrawScaleX(){
-    TCanvas * c = NewCanvas("scalex");
-    for( int i = 0; i < nCh_; i++ ){ c->cd(i + 1); DrawScaleXPad(i); }
-    c->Update();
-    return c;
-  }
+  std::vector<TCanvas *> DrawScaleX(){ return DrawPads("scalex", [this](int i){ DrawScaleXPad(i); }); }
   /// one channel, one step, large (after a redo): kStepE draws the raw peaks and the calibrated e
   TCanvas * DrawCh(int ch, int step){
     const std::string what = Form("ch%d", ch);
@@ -632,14 +643,15 @@ public:
 private:
   struct Triple { float e, xf, xn; };
 
-  std::string Notes(int i) const {
+  std::string Notes(int i, int step = -1) const {
     std::string notes;
     if( skip_[i] ) return "";
+    auto want = [step](int s){ return step < 0 || step == s; };
     const Gain & g = gain_[i];
-    if( hasGain_ && !g.ok ) notes += " gain: " + g.note;
-    if( xnDone_ && !xnxf_[i].ok ) notes += " xf-xn: " + xnxf_[i].note;
-    if( xfeDone_ && !xfxne_[i].ok ) notes += " xf+xn=e: " + xfxne_[i].note;
-    if( xDone_ && !xs_[i].ok ) notes += " x-scale: " + xs_[i].note;
+    if( want(kStepE) && hasGain_ && !g.ok ) notes += " gain: " + g.note;
+    if( want(kStepXfXn) && xnDone_ && !xnxf_[i].ok ) notes += " xf-xn: " + xnxf_[i].note;
+    if( want(kStepXfXnE) && xfeDone_ && !xfxne_[i].ok ) notes += " xf+xn=e: " + xfxne_[i].note;
+    if( want(kStepX) && xDone_ && !xs_[i].ok ) notes += " x-scale: " + xs_[i].note;
     return notes;
   }
   void PrintHeader() const {
@@ -853,6 +865,39 @@ private:
     g.ok = true; g.a0 = a; g.a1 = b; g.rms = s; g.nMatch = (int) x.size(); g.x = x; g.y = y;
   }
 
+  std::vector<TCanvas *> DrawPads(const std::string & what, const std::function<void(int)> & pad){
+    std::vector<TCanvas *> out;
+    if( panels_.empty() ){
+      TCanvas * c = NewCanvas(what);
+      for( int i = 0; i < nCh_; i++ ){ c->cd(i + 1); pad(i); }
+      c->Update();
+      out.push_back(c);
+      return out;
+    }
+    std::vector<char> shown(nCh_, 0);
+    for( const Panel & p : panels_ ){
+      TCanvas * c = NewCanvas(what + "_" + p.name, p.cols, p.rows);
+      for( int k = 0; k < p.rows * p.cols; k++ ){
+        const int ch = p.first + k;
+        if( ch < 0 || ch >= nCh_ ) continue;
+        c->cd(k + 1); pad(ch); shown[ch] = 1;
+      }
+      c->Update();
+      out.push_back(c);
+    }
+    std::vector<int> rest;
+    for( int i = 0; i < nCh_; i++ ) if( !shown[i] ) rest.push_back(i);
+    if( !rest.empty() ){
+      const int n = (int) rest.size();
+      const int nx = (int) std::ceil(std::sqrt((double) n));
+      TCanvas * c = NewCanvas(what + "_other", nx, (n + nx - 1) / nx);
+      for( int k = 0; k < n; k++ ){ c->cd(k + 1); pad(rest[k]); }
+      c->Update();
+      out.push_back(c);
+    }
+    return out;
+  }
+
   TCanvas * NewCanvas(const std::string & what, int nx = 0, int ny = 0, int w = 0, int hgt = 0){
     const std::string n = name_ + "_" + what;
     if( TObject * old = gROOT->GetListOfCanvases()->FindObject(n.c_str()) ) delete old;
@@ -868,6 +913,7 @@ private:
   }
 
   int nCh_, nBin_;
+  std::vector<Panel> panels_;      /// SetPanels(); empty = one canvas, near-square grid
   double eMin_, eMax_;
   std::string name_;
   std::vector<TH1F *> hist_;

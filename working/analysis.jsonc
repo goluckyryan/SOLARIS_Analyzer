@@ -12,12 +12,38 @@
     "eTag": "228Th",        // e gain match correction_e_<eTag>.dat; "none" = raw e
     "xfxnCorr": true,       // xf-xn correction, correction_xf_xn.dat
     "xfxneCorr": true,      // xf+xn = e correction, correction_xfxn_e.dat
-    "xScaleCorr": true,     // x-scale correction, correction_scaleX.dat
+    "xScaleCorr": false,    // x-scale correction, correction_scaleX.dat
     "rdtTag": "none",       // recoil gain match correction_rdt_<rdtTag>.dat; "none" = raw
-    "onlineEverySec": 30    // --online: download + rebuild the current run every N s
+    "onlineEverySec": 30,   // --online: download + rebuild the current run every N s
+    "ranges": {             // histogram ranges
+      "rawE": [0, 3000],        // e, xf, xn [ch]
+      "eCal": [0, 10],          // eCal [MeV], E-z
+      "rdtE": [0, 2000],        // recoil E (calibrated with correction_rdt_*.dat, else raw)
+      "rdtDE": [0, 1000],       // recoil dE
+      "thetaCM": [0, 50],       // deg
+      "coinTime": [-200, 200],  // t_recoil - t_e [ns]
+      "ex": { "binKeV": 100, "min": -2, "max": 10 }   // Ex [MeV]
+    },
+    "gates": {
+      "timeGateOn": true,
+      "time": [-50, 50],        // t_recoil - t_e [ns]
+      "eCal": [0.5, 20],        // MeV
+      "x": 0.9,                 // keep |X - 0.5| <= x / 2 (cuts out the detector edges)
+      "thetaCM": 10,            // deg; Ex filled above it
+      "skipDetID": [11],        // array detIDs left out
+      "simpleOnly": false       // only detectors with exactly 1 e, 1 xf, 1 xn
+    },
+    "beamAtMidTarget": true,    // beam energy at mid-target (needs `Solaris stopping` tables)
+    // recoil cut per channel of config.jsonc (`Solaris rdtcut`, or the panel). A key without the beam's
+    // [Ex] ("16N(d,p)17N") also covers "16N[0.16](d,p)17N". "file.root:name" = a TCutG (every sector) or a
+    // TObjArray of TCutG (one per sector; x = E, y = dE); "file.root" = its "cutList"; "none" = no recoil
+    // requirement. A channel without an entry gets no Ex.
+    "recoilCuts": {
+      "16N(d,p)17N": "rdtCuts.root"
+    }
   },
   "panel": {
-    "runs": "8",            // the runs picked in the panel, e.g. "42-60,64"
+    "runs": "10",           // the runs picked in the panel, e.g. "42-60,64"
     "followLatest": true    // online: follow the run being recorded (expInfo.jsonc runID)
   },
   // Which runs to use and why (the panel's Run groups table). runs: 42, 40-45, !45 or ^45 = leave out.

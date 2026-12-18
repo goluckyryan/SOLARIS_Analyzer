@@ -54,6 +54,8 @@ STATE_COLOR = {"built": "#2e7d32", "outdated": "#e65100", "notbuilt": "#757575",
 NEW_RUN = re.compile(r"\[online\] run (\d+) has started")
 CALI_WROTE = re.compile(r"ClassCali: wrote (\S+)")
 CALI_STEPS = (("e", "e gain"), ("xfxn", "xf-xn"), ("xfxne", "xf+xn = e"), ("x", "x-scale"))
+CALI_FILES = {"e": "correction_e_<source>.dat", "xfxn": "correction_xf_xn.dat", "xfxne": "correction_xfxn_e.dat",
+              "x": "correction_scaleX.dat"}
 CALI_REDO_HINT = {"e": "threshold=0.02  sigma=3  peaks=1210 1480 1630  tol=0.005",
                   "xfxn": "minE=2  nsigma=2", "xfxne": "nsigma=2.5", "x": "peak=-0.9  threshold=0.3  width=0.04"}
 
@@ -82,6 +84,54 @@ def correction_tags(work, stem):
     for f in sorted(Path(work).glob(f"correction_{stem}_*.dat")):
         out.append(f.name[len(f"correction_{stem}_"):-4])
     return out
+
+
+def recoil_channels(work):
+    """the names a recoilCuts key can take: each enabled config.jsonc channel, and, for a reaction with
+    several beams, its name without the beam [Ex] (= every beam). [] when config.jsonc does not load."""
+    try:
+        import configcheck
+        cfg = configcheck.load_file(str(Path(work) / "config.jsonc"))
+    except Exception:                                # noqa: BLE001  the Monitor says what is wrong
+        return []
+    out = []
+    for R in cfg.channels:
+        if not R.enabled:
+            continue
+        bare = re.sub(r"\[[^\]]*\]", "", R.name, count=1)
+        for n in ((bare, R.name) if bare != R.name else (R.name,)):
+            if n not in out:
+                out.append(n)
+    return out
+
+
+def cut_objects(work):
+    """the recoil cut specs in working/*.root: "file.root:name" for each TCutG and TObjArray (the
+    TObjArray "cutList": "file.root")"""
+    try:
+        import uproot
+    except ImportError:
+        return []
+    out = []
+    for f in sorted(Path(work).glob("*.root")):
+        try:
+            with uproot.open(f) as r:
+                names = r.classnames(recursive=False)
+        except Exception:                            # noqa: BLE001  not a ROOT file we can read: skipped
+            continue
+        for key, cls in names.items():
+            name = key.split(";")[0]
+            if cls in ("TCutG", "TObjArray"):
+                spec = f.name if name == "cutList" and cls == "TObjArray" else f"{f.name}:{name}"
+                if spec not in out:
+                    out.append(spec)
+    return out
+
+
+def same_cut(a, b):
+    """two recoilCuts values naming the same cut ("x.root" = "x.root:cutList")"""
+    norm = lambda v: v[:-len(":cutList")] if v and v.endswith(":cutList") else v   # noqa: E731
+    return norm(a) == norm(b)
 
 
 #================================================================ a command and its output
@@ -492,27 +542,34 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.caliXfBtn.setToolTip("on the runs picked, any runs -> correction_xf_xn.dat, correction_xfxn_e.dat, "
                                   "correction_scaleX.dat; the energy cut uses the Monitor group's e corr. (none: raw)")
         self.caliXfBtn.clicked.connect(lambda: self.do_cali("xf"))
-        self.caliSaveBtn = QtWidgets.QPushButton("Save")
-        self.caliSaveBtn.setToolTip("save(false): the session's correction files in working/, overwritten "
-                                    "(no .prev kept; an old .prev of each file is deleted)")
-        self.caliSaveBtn.clicked.connect(lambda: self.cali_send("save(false)"))
         cb.addWidget(self.caliEBtn, 2)
         cb.addWidget(self.caliXfBtn, 2)
-        cb.addWidget(self.caliSaveBtn, 1)
         cl.addLayout(cb, 1, 0, 1, 5)
-        rv = QtWidgets.QHBoxLayout()
-        rv.addWidget(QtWidgets.QLabel("Review"))
+        # Review and Save in one grid, so each step's two buttons are in the same column
+        rs = QtWidgets.QGridLayout()
+        rs.setVerticalSpacing(2)
+        rs.addWidget(QtWidgets.QLabel("Review"), 0, 0)
+        rs.addWidget(QtWidgets.QLabel("Save"), 1, 0)
         self.caliShow = {}
-        for key, label in CALI_STEPS:
+        self.caliSave = {}                     # one per step: each step's file is saved on its own
+        for col, (key, label) in enumerate(CALI_STEPS, 1):
             b = QtWidgets.QPushButton(label)
             b.setToolTip(f'show("{key}"): the calibrated histograms of this step, every detector')
             b.clicked.connect(lambda _, k=key: self.cali_send(f'show("{k}")'))
             self.caliShow[key] = b
-            rv.addWidget(b)
+            rs.addWidget(b, 0, col)
+            b = QtWidgets.QPushButton(label)
+            b.setToolTip(f'save("{key}", false): this step\'s correction file only ({CALI_FILES[key]}) in '
+                         'working/, overwritten (no .prev kept; an old .prev is deleted)')
+            b.clicked.connect(lambda _, k=key: self.cali_send(f'save("{k}", false)'))
+            self.caliSave[key] = b
+            rs.addWidget(b, 1, col)
+            rs.setColumnStretch(col, 1)
         self.caliSumBtn = QtWidgets.QPushButton("Summary")
         self.caliSumBtn.clicked.connect(lambda: self.cali_send("summary()"))
-        rv.addWidget(self.caliSumBtn)
-        cl.addLayout(rv, 2, 0, 1, 5)
+        rs.addWidget(self.caliSumBtn, 0, len(CALI_STEPS) + 1)
+        rs.setColumnStretch(len(CALI_STEPS) + 1, 1)
+        cl.addLayout(rs, 2, 0, 1, 5)
         rd = QtWidgets.QHBoxLayout()
         rd.addWidget(QtWidgets.QLabel("Det"))
         self.caliDet = QtWidgets.QSpinBox(minimum=0, maximum=999)
@@ -536,7 +593,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         cl.addLayout(rd, 3, 0, 1, 5)
         self.caliStep.currentIndexChanged.connect(self._cali_hint)
         self._cali_steps(None)
-        self.caliPrompt = [self.caliSumBtn, self.caliSaveBtn, self.caliRedoBtn, self.caliSkipBtn, self.caliUnskipBtn]
+        self.caliPrompt = [self.caliSumBtn, self.caliRedoBtn, self.caliSkipBtn, self.caliUnskipBtn]
         side.addWidget(cBox, 4)
 
         #--- monitor
@@ -560,7 +617,19 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             fr.addWidget(cb)
         fr.addStretch(1)
         ml.addLayout(fr, 1, 1, 1, 3)
-        r = 2
+        self.recoilCuts = {}                         # analysis.jsonc monitor.recoilCuts, as the panel edits it
+        self.cutChan = QtWidgets.QComboBox()
+        self.cutChan.setToolTip("the config.jsonc channel (reaction x beam); a name without the beam's [Ex] covers "
+                                "every beam of that reaction")
+        self.cutSpec = QtWidgets.QComboBox()
+        self.cutSpec.setToolTip("its recoil cut (analysis.jsonc monitor.recoilCuts): a TCutG or TObjArray of TCutG "
+                                "(one per sector) in working/*.root; none = no recoil requirement; no cut = no Ex")
+        ml.addWidget(QtWidgets.QLabel("recoil cut"), 2, 0)
+        ml.addWidget(self.cutChan, 2, 1)
+        ml.addWidget(self.cutSpec, 2, 2, 1, 2)
+        self.cutChan.currentIndexChanged.connect(lambda *_: self._show_cut())
+        self.cutSpec.currentIndexChanged.connect(self._cut_changed)
+        r = 3
         mb = QtWidgets.QHBoxLayout()
         self.processBtn = QtWidgets.QPushButton("Process")
         self.processBtn.setToolTip("build what is missing, then ROOT canvases of the runs chained")
@@ -570,8 +639,14 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.batchBtn.clicked.connect(self.do_batch)
         self.editBtn = QtWidgets.QPushButton("Edit Monitor.C")
         self.editBtn.clicked.connect(self.edit_monitor)
+        self.rdtCutBtn = QtWidgets.QPushButton("Recoil cuts")
+        self.rdtCutBtn.setToolTip("draw the recoil dE-E cuts (one per telescope) on the runs picked, with the rdt corr. "
+                                  "above, for the recoil-cut channel -> working/rdtCuts.root, set as its recoil cut "
+                                  "(Solaris rdtcut --channel)")
+        self.rdtCutBtn.clicked.connect(self.do_rdtcut)
         mb.addWidget(self.processBtn)
         mb.addWidget(self.batchBtn)
+        mb.addWidget(self.rdtCutBtn)
         mb.addWidget(self.editBtn)
         ml.addLayout(mb, r, 0, 1, 4)
         ob = QtWidgets.QHBoxLayout()
@@ -644,10 +719,59 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self._fill_tags(self.rdtTag, "rdt", m["rdtTag"])
         for key, cb in self.fixedCorr.items():
             cb.setChecked(bool(m[key]))
+        self.recoilCuts = dict(m["recoilCuts"])
+        self._fill_cut_widgets()
         self._update_corr_files()
         self.groups = [dict(g) for g in self.conf["runGroups"]]
         self._fill_groups()
         self._update_run_extras()
+
+    def _fill_cut_widgets(self):
+        """the channel list (config.jsonc, and keys of the file that match none) and the cut files"""
+        self._cutSpecs = cut_objects(self.work)
+        cur = self.cutChan.currentData()
+        names = recoil_channels(self.work)
+        self.cutChan.blockSignals(True)
+        self.cutChan.clear()
+        for n in names:
+            self.cutChan.addItem(n, n)
+        for n in self.recoilCuts:
+            if n not in names:
+                self.cutChan.addItem(f"{n}  (not in config)", n)
+        i = self.cutChan.findData(cur)
+        if i < 0:                                    # first: a channel that has a cut
+            i = next((k for k in range(self.cutChan.count()) if self.cutChan.itemData(k) in self.recoilCuts), 0)
+        self.cutChan.setCurrentIndex(i)
+        self.cutChan.blockSignals(False)
+        self._show_cut()
+
+    def _show_cut(self):
+        chan = self.cutChan.currentData()
+        spec = self.recoilCuts.get(chan) if chan else None
+        self.cutSpec.blockSignals(True)
+        self.cutSpec.clear()
+        self.cutSpec.addItem("no cut (no Ex)", None)
+        self.cutSpec.addItem("none (no recoil requirement)", "none")
+        for sp in getattr(self, "_cutSpecs", []):
+            self.cutSpec.addItem(sp, sp)
+        i = next((k for k in range(self.cutSpec.count()) if same_cut(self.cutSpec.itemData(k), spec)), -1)
+        if i < 0:
+            self.cutSpec.addItem(f"{spec}  (not found)", spec)
+            i = self.cutSpec.count() - 1
+        self.cutSpec.setCurrentIndex(i)
+        self.cutSpec.setEnabled(chan is not None)
+        self.cutSpec.blockSignals(False)
+
+    def _cut_changed(self, *a):
+        chan = self.cutChan.currentData()
+        if not chan:
+            return
+        spec = self.cutSpec.currentData()
+        if spec is None:
+            self.recoilCuts.pop(chan, None)
+        elif not same_cut(self.recoilCuts.get(chan), spec):
+            self.recoilCuts[chan] = spec
+        self._changed()
 
     def _update_corr_files(self):
         """a fixed-name correction file missing from working/: said on its checkbox (it is then the identity)"""
@@ -665,7 +789,8 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             "monitor": {"eTag": self.eTag.currentData() or "none",
                         **{k: cb.isChecked() for k, cb in self.fixedCorr.items()},
                         "rdtTag": self.rdtTag.currentData() or "none",
-                        "onlineEverySec": float(self.every.value())},
+                        "onlineEverySec": float(self.every.value()),
+                        "recoilCuts": dict(self.recoilCuts)},
             "cali": {"source": self.caliSource.currentData(), "threshold": float(self.caliThr.value())},
             "panel": {"runs": self.runsEdit.text().strip(), "followLatest": self.follow.isChecked()},
             "runGroups": [dict(g) for g in self.groups],
@@ -753,6 +878,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self._update_header()
         self._fill_tags(self.eTag, "e", self.eTag.currentData() or self.conf["monitor"]["eTag"])
         self._fill_tags(self.rdtTag, "rdt", self.rdtTag.currentData() or self.conf["monitor"]["rdtTag"])
+        self._fill_cut_widgets()
         self._update_corr_files()
         self.refreshBtn.setEnabled(False)
         self._worker = TableWorker(self.repo, self.window.value(), self.trace.currentText(), self)
@@ -1107,6 +1233,19 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.buildLog.start(solaris_cmd("monitor", *runs, "--batch", *self._monitor_opts()))
         self._update_buttons()
 
+    def do_rdtcut(self):
+        """the cut window on the runs picked (in the Build log: the ROOT tab stays free)"""
+        runs = self.runs_arg()
+        if runs is None or self.buildLog.running():
+            return
+        self.save_settings()
+        self.tabs.setCurrentWidget(self.buildLog)
+        a = ["rdtcut", *runs, "--rdt-tag", self.rdtTag.currentData() or "none"]
+        if self.cutChan.currentData():
+            a += ["--channel", self.cutChan.currentData()]
+        self.buildLog.start(solaris_cmd(*a))
+        self._update_buttons()
+
     def do_process(self):
         runs = self.runs_arg()
         if runs is None or self.rootLog.running():
@@ -1160,8 +1299,9 @@ class AnalysisPanel(QtWidgets.QMainWindow):
                 self.caliStep.addItem(label, key)
         self.caliStep.blockSignals(False)
         self._cali_hint()
-        for key, b in self.caliShow.items():
-            b.setEnabled(key in keys and self.cali_session())
+        for d in (self.caliShow, self.caliSave):
+            for key, b in d.items():
+                b.setEnabled(key in keys and self.cali_session())
 
     def cali_session(self):
         return self.rootLog.running() and getattr(self, "_rootKind", None) == "cali"
@@ -1262,7 +1402,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         line = 1
         try:
             for i, ln in enumerate(f.read_text().splitlines(), 1):
-                if "User settings" in ln:
+                if "Hooks" in ln:
                     line = i
                     break
         except OSError:
@@ -1285,6 +1425,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         b, r = self.buildLog.running(), self.rootLog.running()
         self.buildBtn.setEnabled(not b)
         self.batchBtn.setEnabled(not b)
+        self.rdtCutBtn.setEnabled(not b)
         self.processBtn.setEnabled(not r)
         for w in (self.caliEBtn, self.caliXfBtn):
             w.setEnabled(not (b if self.caliBatch.isChecked() else r))
@@ -1292,8 +1433,9 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             w.setEnabled(self.cali_session())
         if hasattr(self, "_caliMode"):
             keys = {"e": ("e",), "xf": ("xfxn", "xfxne", "x")}.get(self._caliMode, ())
-            for key, w in self.caliShow.items():
-                w.setEnabled(key in keys and self.cali_session())
+            for d in (self.caliShow, self.caliSave):
+                for key, w in d.items():
+                    w.setEnabled(key in keys and self.cali_session())
         if not r and self.onlineBtn.isChecked() and not getattr(self, "_onlineActive", False):
             self.onlineBtn.setChecked(False)
         self.onlineBtn.setText("Online ■" if self.onlineBtn.isChecked() else "Online ▶")

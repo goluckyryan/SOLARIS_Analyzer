@@ -1,5 +1,7 @@
-/// Monitor for this experiment: the user settings and hooks only. The engine (histograms, filling, canvases)
-/// is armory/ClassMonitor.h, common to every experiment branch.
+/// Monitor for this experiment: the hooks only (extra histograms, filling, beam per entry). The engine
+/// (histograms, filling, canvases) is armory/ClassMonitor.h, common to every experiment branch. The
+/// settings (ranges, gates, recoil cuts, correction tags) are in analysis.jsonc "monitor" (also set by the
+/// panel; `Solaris rdtcut` writes the recoil cuts there).
 ///
 ///   Solaris monitor 42 / 42-60,64 --e-tag 228Th / --online / --batch     (or the panel, Solaris analysis)
 ///
@@ -11,58 +13,11 @@
 ///                                                      for heavy per-event code in OnEvent
 ///   root -l -b -q 'Monitor.C+("42", "batch")'          canvases to PNG + histograms to mon_run042.root
 ///
-/// Options: eTag= rdtTag= xfxnCorr= xfxneCorr= xScaleCorr= corrDir= config= dir= online every= batch nosave entries=  (see ClassMonitor.h)
+/// Options (override analysis.jsonc): analysis= eTag= rdtTag= xfxnCorr= xfxneCorr= xScaleCorr= recoilCut=NAME=SPEC
+///   corrDir= config= dir= online every= batch nosave entries=  (see ClassMonitor.h)
 /// At the prompt: raw(), cal(), rdt(), ez(), excite(), Plot(), Process().
 
 #include "../armory/ClassMonitor.h"
-
-//^############################################ User settings
-void UserSettings(MonSettings & s){
-
-  //--- histogram ranges
-  s.rawEnergyRange = {     0,   3000};    /// e, xf, xn [ch]
-  s.energyRange    = {     0,     10};    /// eCal [MeV], E-z
-  s.rdtERange      = {     0,   8000};    /// recoil E  (calibrated with correction_rdt_*.dat, else raw)
-  s.rdtDERange     = {     0,   8000};    /// recoil dE
-  s.thetaCMRange   = {     0,     50};    /// deg
-  s.exRange        = {   100,     -2, 10};/// bin [keV], low [MeV], high [MeV]
-  s.coinTimeRange  = {  -200,    200};    /// t_recoil - t_e [ns]
-
-  //--- which hits
-  s.arrayWindowNs  = -1;                  /// e x xf x xn window [ns]; -1 = SolBuilder's event window
-  s.recoilWindowNs = -1;                  /// recoil E x dE window [ns]
-  s.simpleOnly     = false;               /// only detectors with exactly 1 e, 1 xf, 1 xn
-
-  //--- gates
-  s.isTimeGateOn = true;
-  s.timeGate     = {-50, 50};             /// t_recoil - t_e [ns]
-  s.eCalCut      = {0.5, 20};             /// MeV
-  s.xGate        = 0.9;                   /// cut out the detector edges
-  s.thetaCMGate  = 10;                    /// deg
-  s.skipDetID    = {11};
-
-  /// recoil cut per channel of config.jsonc, by name. "16N(d,p)17N" also covers "16N[0.16](d,p)17N"
-  /// (every beam of that reaction) unless that one has its own entry.
-  ///   "cuts.root:cut_dp"  a TCutG (every sector) or a TObjArray of TCutG (one per sector); x = E, y = dE
-  ///   "cuts.root"         the object "cutList"
-  ///   "none"              no recoil requirement
-  /// A channel without an entry gets no Ex spectrum. Draw cuts on the rdt() canvases (View -> Toolbar, the
-  /// scissors), then save them: TFile f("cuts.root", "UPDATE"); cutg->Write("cut_dp");
-  s.recoilCuts = {
-    // {"16N(d,p)17N", "cuts.root:cut_dp"},
-  };
-
-  s.beamAtMidTarget = true;               /// beam energy at mid-target (needs `Solaris stopping` tables)
-
-  //--- defaults of the options (`Solaris monitor` and the panel pass these from analysis.jsonc)
-  s.configFile = "config.jsonc";
-  s.corrDir    = "";                      /// correction_*.dat here
-  s.eTag       = "none";                  /// correction_e_<eTag>.dat; "none" = raw e
-  s.rdtTag     = "none";                  /// correction_rdt_<rdtTag>.dat; "none" = raw
-  s.xfxnCorr   = true;                    /// correction_xf_xn.dat
-  s.xfxneCorr  = true;                    /// correction_xfxn_e.dat
-  s.xScaleCorr = true;                    /// correction_scaleX.dat
-}
 
 //^############################################ Hooks (optional)
 /// Beam per entry: a calibrated measurement, or NaN = the config mean (each falls back on its own).
@@ -72,18 +27,94 @@ double BeamY(ClassMonitor & m){ return NAN; }   /// mm
 double BeamE(ClassMonitor & m){ return NAN; }   /// MeV/u before the target
 
 /// extra histograms: book with m.Add(new TH1F(...)) (reset and saved with the others), fill in OnEvent.
-void OnBook(ClassMonitor & m){}
-void OnAttach(ClassMonitor & m){}
-void OnEvent(ClassMonitor & m){
-  // for( const MonHit & h : m.Hits() ) if( h.good ) ...   /// h.id, h.eCal, h.x, h.z, h.ex[channel]
+
+//--- recoil rate vs time, per recoil ID (rate [Hz] = counts per bin / bin width). rdtRate() at the prompt.
+/// The time axis is the engine's: m.TimeSec(t), m.DurationSec() (chained runs laid end to end).
+std::vector<TH1F *> hRdtRate;                    /// [recoil ID]
+TH1F * hRdtRateAll = nullptr;                    /// every recoil hit
+double rateBinSec = 1;
+
+void OnBook(ClassMonitor & m){
+  hRdtRateAll = m.Add(new TH1F("hRdtRateAll", "recoil rate, all IDs; time [s]; rate [Hz]", 1, 0, 1));
 }
 
-//^############################################ end of user settings
+void OnAttach(ClassMonitor & m){                 /// every (re)open: online the run grows, so the axis too
+  ClassRecoil & r = m.RecoilReader();
+  for( int id = (int) hRdtRate.size(); r.Present() && id < r.NDet(); id++ ){
+    hRdtRate.push_back(m.Add(new TH1F(Form("hRdtRate%d", id), Form("recoil ID %d rate; time [s]; rate [Hz]", id), 1, 0, 1)));
+  }
+  rateBinSec = std::max(1.0, std::ceil(m.DurationSec() / 1000));   /// <= ~1000 bins, at least 1 s
+  const int nBin = (int) std::ceil(m.DurationSec() / rateBinSec) + 1;
+  for( TH1F * h : hRdtRate ) h->SetBins(nBin, 0, nBin * rateBinSec);
+  hRdtRateAll->SetBins(nBin, 0, nBin * rateBinSec);
+  hRdtRateAll->SetTitle(Form("recoil rate, all IDs (%g s bins); time [s]; rate [Hz]", rateBinSec));
+}
+
+void OnEvent(ClassMonitor & m){
+  // for( const MonHit & h : m.Hits() ) if( h.good ) ...   /// h.id, h.eCal, h.x, h.z, h.ex[channel]
+  ClassRecoil & r = m.RecoilReader();
+  if( !r.Present() ) return;
+  for( int i = 0; i < r.N(); i++ ){
+    const double x = m.TimeSec(r.T(i));
+    hRdtRateAll->Fill(x, 1.0 / rateBinSec);
+    if( r.ID(i) < (int) hRdtRate.size() ) hRdtRate[r.ID(i)]->Fill(x, 1.0 / rateBinSec);
+  }
+}
+
+/// the recoil rates: all IDs on top, then one pad per telescope (E = ID 2s, dE = ID 2s+1)
+void rdtRate(bool isLog = false){
+  if( !hRdtRateAll ) return;
+  const int nSec = ((int) hRdtRate.size() + 1) / 2;
+  TCanvas * c = (TCanvas *) gROOT->GetListOfCanvases()->FindObject("cRdtRate");
+  if( c ) c->Clear(); else c = new TCanvas("cRdtRate", "Recoil rate", 500, 50, 1200, 300 * (1 + (nSec + 1) / 2));
+  c->Divide(1, 2, 0.001, 0.001);
+  c->cd(1); gPad->SetLogy(isLog); gPad->SetGrid();
+  hRdtRateAll->SetLineColor(kBlack);
+  hRdtRateAll->SetStats(0);
+  hRdtRateAll->Draw("hist");
+  TVirtualPad * lower = c->cd(2);
+  lower->Divide(2, (nSec + 1) / 2, 0.001, 0.001);
+  for( int s = 0; s < nSec; s++ ){
+    lower->cd(s + 1); gPad->SetLogy(isLog); gPad->SetGrid();
+    gPad->SetLeftMargin(0.08); gPad->SetBottomMargin(0.14);
+    double top = 0;
+    for( int id : {2 * s, 2 * s + 1} ) if( id < (int) hRdtRate.size() ) top = std::max(top, hRdtRate[id]->GetMaximum());
+    bool first = true;
+    for( int id : {2 * s, 2 * s + 1} ){
+      if( id >= (int) hRdtRate.size() ) continue;
+      TH1F * h = hRdtRate[id];
+      h->SetLineColor(id % 2 == 0 ? kBlue : kRed);
+      h->SetStats(0);
+      h->SetTitle(Form("sector %d; time [s]; rate [Hz]", s));
+      h->SetMaximum(isLog ? top * 2 : top * 1.1);
+      for( TAxis * ax : {h->GetXaxis(), h->GetYaxis()} ){ ax->SetLabelSize(0.06); ax->SetTitleSize(0.06); }
+      h->GetYaxis()->SetTitleOffset(0.6);
+      h->Draw(first ? "hist" : "hist same");
+      first = false;
+    }
+    for( int id : {2 * s, 2 * s + 1} ){          /// the labels in the line colours (on top of the histograms)
+      if( id >= (int) hRdtRate.size() ) continue;
+      TLatex * t = new TLatex(id % 2 == 0 ? 0.70 : 0.84, 0.92, Form("ID %d %s", id, id % 2 == 0 ? "E" : "dE"));
+      t->SetNDC(); t->SetTextSize(0.07); t->SetTextColor(hRdtRate[id]->GetLineColor());
+      t->Draw();
+    }
+  }
+  c->Modified(); c->Update();
+}
+
+void OnDraw(ClassMonitor & m){ rdtRate(); }     /// batch: into the PNGs
+
+//^############################################ end of hooks
 
 void Monitor(TString runs = "", TString options = ""){
-  MonSettings s;
-  UserSettings(s);
-  s.beamX = BeamX; s.beamY = BeamY; s.beamE = BeamE;
-  s.onBook = OnBook; s.onAttach = OnAttach; s.onEvent = OnEvent;
-  StartMonitor(runs.Data(), options.Data(), s);
+  MonSettings s;          /// filled from analysis.jsonc by StartMonitor
+  s.beamX = BeamX; 
+  s.beamY = BeamY; 
+  s.beamE = BeamE;
+  s.onBook = OnBook; 
+  s.onAttach = OnAttach; 
+  s.onEvent = OnEvent; 
+  s.onDraw = OnDraw;
+  if( StartMonitor(runs.Data(), options.Data(), s) && !gROOT->IsBatch() )
+    printf("\033[1;33m   rdtRate(isLog = false)           recoil rate vs time (Monitor.C)\033[0m\n");
 }

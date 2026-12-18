@@ -8,13 +8,16 @@
 //  Units are in the key names (_mm, _T, _MeVu, ...). An unknown or misspelled key is an error,
 //  so a typo can never be silently ignored. Order of entries in a list never matters.
 //  Check a file with any program that reads it, e.g. SimTransfer; errors name the key.
+//
+//  h097_16N_dp (HELIOS, 16N(d,p)17N), from ~/digios_master branch h097_16N_dp, analysis/working/
+//  detectorGeo.txt, reactionConfig.txt, Ex.txt. The previous config is config.jsonc.bak.
 // ============================================================================================
 {
   "type": "config",                          // always "config" for this file
 
   //------------------------------------------------------------------ magnet
   "field": {
-    "B_T": -3.00,                            // field in tesla; the sign is the field direction
+    "B_T": -2.85,                            // field in tesla; the sign is the field direction
     "bore_mm": 462.5                        // bore radius
   },
 
@@ -23,16 +26,18 @@
   //  runs with every beam. "Ex_MeV" and "fractions" have one entry per isotope. An isotope listed
   //  twice (with different Ex) carries its Ex in the reaction names, e.g. "26Al[0.228](d,p)27Al".
   "beam": {
-    "isotopes": ["16N", "16N"],                    // mass table names, e.g. "32Si", "d", "p", "3He", "a"
-    "Ex_MeV": [0.0, 0.16],                         // excitation energy of each beam (optional, default 0)
-    "fractions": [0.9, 0.1],                      // relative intensity of each beam (optional, default 1)
+    "isotopes": ["16N"],                           // mass table names, e.g. "32Si", "d", "p", "3He", "a"
+    "Ex_MeV": [0.0],                               // excitation energy of each beam (optional, default 0)
+                                                   //   (digios Ex.txt: ground-state beam, 16N g.s. 2-, only)
+    "fractions": [1.0],                           // relative intensity of each beam (optional, default 1)
                                              //   the rest of the block is shared by all beams:
-    "E_MeVu": 8.8,       "E_sigma_MeVu": 0.0,      // energy per nucleon and its spread (1 sigma)
+    "E_MeVu": 7.5,       "E_sigma_MeVu": 0.0,      // energy per nucleon and its spread (1 sigma)
     "theta_mrad": 0.0,   "theta_sigma_mrad": 0.0,  // beam tilt in the x-z plane, and the angular spread
                                                    //   (1 sigma, applied in both x-z and y-z)
     "phi_mrad": 0.0,                               // beam tilt in the y-z plane
-    "x_mm": 0.0,         "x_sigma_mm": 1.0,        // beam spot: centre and width (1 sigma) in x
-    "y_mm": 0.0,         "y_sigma_mm": 1.0        //            centre and width (1 sigma) in y
+    "x_mm": 0.0,         "x_sigma_mm": 0.0,        // beam spot: centre and width (1 sigma) in x
+    "y_mm": 0.0,         "y_sigma_mm": 0.0        //            centre and width (1 sigma) in y
+                                                   //   (digios reactionConfig: point beam, no width)
   },
 
   //------------------------------------------------------------------ target
@@ -63,9 +68,9 @@
         "enabled": true,
         "firstDetID": 0,                     // Mapping.h detIDs of this array: firstDetID ..
                                              //   firstDetID + rowDet * (number of relPos_mm) - 1
-        "firstPos_mm": -81.0,                 // position of the array edge nearest the target;
+        "firstPos_mm": -100.0,                // position of the array edge nearest the target;
                                              //   < 0 = upstream, > 0 = downstream
-        "relPos_mm": [0.0, 58.6, 117.9, 176.8, 235.8, 294.0],  // detector positions along the axis,
+        "relPos_mm": [0.0, 58.6, 117.9, 176.8, 235.8, 290.0],  // detector positions along the axis,
                                              //   relative to firstPos_mm, increasing
         "rowDet": 4,                         // detectors around the axis at each position
         "distanceFromAxis_mm": 11.5,
@@ -94,7 +99,7 @@
     ],
 
     "recoil": {                              // the recoil detector (one, shared by all arrays)
-      "pos_mm": 400.0,
+      "pos_mm": 1000.0,
       "innerR_mm": 10.0,
       "outerR_mm": 40.2,
       "requireCoincidence": false,          // simulation: count an array hit only with a recoil hit
@@ -102,7 +107,7 @@
     },
 
     "extraRecoil": {                         // extra recoil planes (simulation: tree branches only)
-      "enabled": true,
+      "enabled": false,
       "pos_mm": [500, 1300]                 // up to 2 planes, z in mm
     },
     "elum": {                                // luminosity detector: one, downstream. Not simulated by SimTransfer:
@@ -140,26 +145,20 @@
       "levels": [                            // states of the heavy recoil, one row each; the simulated
                                              //   states (IAEA levels: SolSim's Kinematics tab)
         //  Ex[MeV]  xsec   SF    sigma[MeV] = natural width (0 for a bound state)
-        [ 0.000,    1.0,   1.0,  0.0 ]
-      ]
-    },
-    {
-      "light": "3He",
-      "enabled": false,
-      "side": "downstream",
-      "weight": 1.0,
-      "decay": { "enabled": false, "light": "n" },
-      "levels": [
-        [ 0.000, 1.0, 1.0, 0.0 ],
-        [ 1.000, 1.0, 1.0, 0.0 ],
-        [ 2.000, 1.0, 1.0, 0.0 ]
+        //  17N states (ENSDF/TUNL), from digios Ex.txt
+        [ 0.000,    1.0,   0.5,  0.0100 ],   // 1/2-  g.s.
+        [ 1.374,    0.8,   0.4,  0.0100 ],   // 3/2-  1373.9 keV
+        [ 1.850,    0.5,   0.3,  0.0100 ],   // 1/2+  1849.6 keV
+        [ 1.907,    0.5,   0.3,  0.0100 ],   // 5/2-  1906.8 keV
+        [ 2.526,    0.4,   0.2,  0.0100 ],   // 5/2+  2526.0 keV
+        [ 3.129,    0.3,   0.1,  0.0100 ]    // 7/2-  3128.9 keV
       ]
     }
   ],
 
   //------------------------------------------------------------------ simulation
   "simulation": {
-    "events": 1000000,
+    "events": 100000,
     "redoUntilHit": false,                   // regenerate each event until it hits an array
     "seed": 0                               // 0 = a new random seed every run; > 0 = reproducible
   }

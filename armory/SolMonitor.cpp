@@ -7,3 +7,4 @@
 /// A change of any header here rebuilds the library (make tracks them, -MMD).
 #include "ClassMonitor.h"
 #include "CaliSession.h"      /// the calibration sessions (ClassCali), Cali.C
+#include "RecoilCutData.h"    /// the recoil dE-E pairs for rdtcut.py (the cut drawing window)

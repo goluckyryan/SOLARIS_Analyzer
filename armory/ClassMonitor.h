@@ -2,8 +2,8 @@
 #define ClassMonitor_H
 
 /// The Monitor engine (greatPlan Phase 7a): histograms, filling and canvases for SolBuilder's gen_tree.
-/// Common to every experiment branch (B5): working/Monitor.C keeps only the user settings and hooks, then
-/// calls StartMonitor(). `Solaris monitor` loads libSolMonitor.so (this header compiled once, SolMonitor.cpp)
+/// Common to every experiment branch (B5): working/Monitor.C keeps only the hooks (extra histograms and
+/// filling), then calls StartMonitor(). `Solaris monitor` loads libSolMonitor.so (this header compiled once, SolMonitor.cpp)
 /// and runs Monitor.C interpreted, so an edit of Monitor.C needs no compilation. By hand, from working/
 /// (ACLiC; or interpreted after gSystem->Load("../armory/libSolMonitor.so")):
 ///
@@ -12,21 +12,23 @@
 ///   root -l 'Monitor.C+("last", "online")'             the run in data_raw/expInfo.jsonc, refilled when its file changes
 ///   root -l -b -q 'Monitor.C+("42", "batch")'          no screen: canvases to PNG, then exit
 ///
-/// options (comma or space separated): eTag=T rdtTag=T (the correction_e_T.dat / correction_rdt_T.dat;
-/// "none" = raw; default the auto rule of corrFile::Find), xfxnCorr=0|1 xfxneCorr=0|1 xScaleCorr=0|1 (use
-/// correction_xf_xn.dat / correction_xfxn_e.dat / correction_scaleX.dat; default 1), corrDir=D (default:
-/// here), config=F (default config.jsonc),
-/// dir=D (where gen_runXXX.root are; default $SOLARISANADIR/root_data, else ../root_data), online,
-/// every=S (online check period, s; default 5), batch, nosave, entries=N (stop after N entries).
+/// Settings (ranges, gates, recoil cuts, correction tags) come from working/analysis.jsonc "monitor" (see
+/// armory/anaconf.py TEMPLATE); the options override them. Options (comma or space separated; commas inside
+/// () and [] are kept): analysis=F (default analysis.jsonc; "analysis=" = none), eTag=T rdtTag=T (the
+/// correction_e_T.dat / correction_rdt_T.dat; "none" = raw), xfxnCorr=0|1 xfxneCorr=0|1 xScaleCorr=0|1 (use
+/// correction_xf_xn.dat / correction_xfxn_e.dat / correction_scaleX.dat), recoilCut=NAME=SPEC (one
+/// channel's recoil cut, repeatable; NAME= removes it), corrDir=D (default: here), config=F (default
+/// config.jsonc), dir=D (where gen_runXXX.root are; default $SOLARISANADIR/root_data, else ../root_data),
+/// online, every=S (online check period, s), batch, nosave, entries=N (stop after N entries).
 /// Run tokens: N, N-M, last, or a path to a .root file.
 ///
 /// What is filled, per entry:
 ///   array (ClassArray): per detector, every raw hit (he, hxf, hxn and vs ID); then ONE combination,
-///     Best(arrayWindowNs) (or only Simple() detectors with simpleOnly), calibrated with the loaded
+///     Best() in the event window (or only Simple() detectors with simpleOnly), calibrated with the loaded
 ///     correction_*.dat: eCal, X, Z. Gates: skipDetID, eCalCut, |X - 0.5| <= xGate / 2. Each hit's array
 ///     comes from config.jsonc's firstDetID; E-z is per array.
 ///   recoil (ClassRecoil): every hit (calibrated with correction_rdt_<tag>.dat, raw without it); the
-///     telescopes as Best(recoilWindowNs) pairs, E = ID 2s, dE = ID 2s+1; dE-E per sector.
+///     telescopes as Best() pairs, E = ID 2s, dE = ID 2s+1; dE-E per sector.
 ///   Ex / thetaCM: each array hit under EACH enabled config.jsonc channel (reaction x beam) whose side
 ///     allows that array, when a telescope inside that channel's recoil cut is in the time gate
 ///     (t_recoil - t_e, the dE time when there is one). recoilCuts are keyed by channel name; a key without
@@ -38,6 +40,7 @@
 ///
 /// Prompt functions after a run: raw(), cal(), rdt(), ez(), excite(), Plot(), and Process() to refill.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -45,6 +48,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -87,7 +91,9 @@ private:
   ClassMonitor * m_;
 };
 
-/// working/Monitor.C fills this (UserSettings); the options string overrides the file and tag entries.
+/// The engine's settings. Setup() fills them from working/analysis.jsonc "monitor" (analysisFile; the one
+/// file of user settings, also written by the panel), then the options string overrides; Monitor.C only
+/// sets the hooks. The defaults below match armory/anaconf.py DEFAULTS["monitor"].
 struct MonSettings {
   //--- histogram ranges
   std::array<double, 2> rawEnergyRange = {0, 3000};     /// e, xf, xn [ch]
@@ -98,9 +104,7 @@ struct MonSettings {
   std::array<double, 3> exRange        = {100, -2, 10}; /// bin [keV], low, high [MeV]
   std::array<double, 2> coinTimeRange  = {-200, 200};   /// t_recoil - t_e [ns], 1 ns bins
 
-  //--- which hits
-  double arrayWindowNs  = -1;     /// e x xf x xn time window for Best(); -1 = SolBuilder's event window
-  double recoilWindowNs = -1;     /// E x dE window for the telescope pairs
+  //--- which hits (Best() within SolBuilder's event window; rebuild with a smaller windowNs if crowded)
   bool simpleOnly = false;        /// only detectors with exactly 1 e, 1 xf, 1 xn
 
   //--- gates
@@ -114,21 +118,32 @@ struct MonSettings {
   bool beamAtMidTarget = true;
 
   //--- files (options override)
+  std::string analysisFile = "analysis.jsonc";   /// "" = do not read one (tests set every field)
   std::string configFile = "config.jsonc";
   std::string corrDir    = "";
-  std::string eTag       = "";
-  std::string rdtTag     = "";
+  std::string eTag       = "none";
+  std::string rdtTag     = "none";
   bool xfxnCorr          = true;     /// correction_xf_xn.dat
   bool xfxneCorr         = true;     /// correction_xfxn_e.dat
   bool xScaleCorr        = true;     /// correction_scaleX.dat
   std::string rootDir    = "";       /// "" = $SOLARISANADIR/root_data, else ../root_data
-  double onlineEverySec  = 5;
+  double onlineEverySec  = 30;
 
   //--- hooks (all optional)
   std::function<double(ClassMonitor &)> beamX, beamY, beamE;   /// mm, mm, MeV/u before the target; NaN = config mean
   std::function<void(ClassMonitor &)> onBook;    /// once: book extra histograms (m.Add(h) to save / reset them)
   std::function<void(ClassMonitor &)> onAttach;  /// after every (re)open of the chain: bind extra readers to m.Reader()
   std::function<void(ClassMonitor &)> onEvent;   /// every entry, after the engine filled its own
+  std::function<void(ClassMonitor &)> onDraw;    /// draw your canvases with the standard ones (batch: into the PNGs)
+};
+
+/// one file of the chain (m.Spans(), in chain order): its run and timestamps, from SolBuilder's "timeStamp"
+struct MonSpan {
+  std::string file;
+  int runID = -1;                 /// -1: the file has no timeStamp
+  ULong64_t first = 0, last = 0;  /// [ns]
+  double startSec = 0;            /// where it starts on the chain's time axis (the files laid end to end)
+  double Sec() const { return last > first ? (last - first) * 1e-9 : 0; }
 };
 
 /// one reconstructed array hit of the current entry (m.Hits(), for onEvent)
@@ -142,11 +157,15 @@ struct MonHit {
 };
 
 namespace monDetail {
+  /// split on , space tab ; outside () and [] (so "recoilCut=16N(d,p)17N=cuts.root" stays one token)
   inline std::vector<std::string> Split(const std::string & s){
     std::vector<std::string> out;
     std::string cur;
+    int depth = 0;
     for( char c : s ){
-      if( c == ',' || c == ' ' || c == '\t' || c == ';' ){ if( !cur.empty() ) out.push_back(cur); cur.clear(); }
+      if( c == '(' || c == '[' ) depth++;
+      else if( (c == ')' || c == ']') && depth > 0 ) depth--;
+      if( depth == 0 && (c == ',' || c == ' ' || c == '\t' || c == ';') ){ if( !cur.empty() ) out.push_back(cur); cur.clear(); }
       else cur += c;
     }
     if( !cur.empty() ) out.push_back(cur);
@@ -219,10 +238,19 @@ public:
   //=========================================================== set-up
   /// parse runs and options, load config.jsonc, book. false = nothing to do (message printed).
   bool Setup(const std::string & runs, const std::string & options){
-    for( const std::string & o : monDetail::Split(options) ){
+    const std::vector<std::string> opts = monDetail::Split(options);
+    for( const std::string & o : opts ) if( o.rfind("analysis=", 0) == 0 ) s_.analysisFile = o.substr(9);
+    if( !LoadAnalysis(s_.analysisFile) ) return false;
+    for( const std::string & o : opts ){
       size_t eq = o.find('=');
       std::string k = o.substr(0, eq), v = eq == std::string::npos ? "" : o.substr(eq + 1);
-      if( k == "eTag" ) s_.eTag = v;
+      if( k == "analysis" ) continue;
+      else if( k == "recoilCut" ){      /// recoilCut=NAME=SPEC sets one channel's cut; NAME= (empty) removes it
+        size_t e2 = v.rfind('=');
+        if( e2 == std::string::npos || e2 == 0 ){ printf("\033[31m Monitor: recoilCut=NAME=SPEC, got \"%s\"\033[m\n", o.c_str()); return false; }
+        SetRecoilCut(v.substr(0, e2), v.substr(e2 + 1));
+      }
+      else if( k == "eTag" ) s_.eTag = v;
       else if( k == "rdtTag" ) s_.rdtTag = v;
       else if( k == "xfxnCorr" ) s_.xfxnCorr = v != "0";
       else if( k == "xfxneCorr" ) s_.xfxneCorr = v != "0";
@@ -235,7 +263,7 @@ public:
       else if( k == "batch" ) batch_ = true;
       else if( k == "nosave" ) save_ = false;
       else if( k == "entries" ) maxEntries_ = atoll(v.c_str());
-      else { printf("\033[31m Monitor: unknown option \"%s\"\033[m (eTag= rdtTag= xfxnCorr= xfxneCorr= xScaleCorr= corrDir= config= dir= online every= batch nosave entries=)\n", o.c_str()); return false; }
+      else { printf("\033[31m Monitor: unknown option \"%s\"\033[m (analysis= eTag= rdtTag= xfxnCorr= xfxneCorr= xScaleCorr= recoilCut=NAME=SPEC corrDir= config= dir= online every= batch nosave entries=)\n", o.c_str()); return false; }
     }
     if( gROOT->IsBatch() ) batch_ = true;
     if( batch_ ) online_ = false;
@@ -270,19 +298,26 @@ public:
     chain_.reset(new TChain("gen_tree"));
     runIDs_.clear();
     minutes_ = 0;
+    spans_.clear();
     for( const std::string & f : files_ ){
       if( gSystem->AccessPathName(f.c_str()) ){ printf("\033[33m Monitor: %s not found: skipped\033[m\n", f.c_str()); continue; }
       std::unique_ptr<TFile> tf(TFile::Open(f.c_str()));
       if( !tf || tf->IsZombie() || !tf->Get("gen_tree") ){ printf("\033[33m Monitor: %s has no gen_tree: skipped\033[m\n", f.c_str()); continue; }
+      MonSpan sp;
+      sp.file = f;
+      sp.startSec = minutes_ * 60;
       if( TMacro * ts = (TMacro *) tf->Get("timeStamp") ){
         TList * L = ts->GetListOfLines();
         if( L->GetSize() >= 3 ){
           /// first, last [ns], runID
-          runIDs_.push_back(atoi(L->At(2)->GetName()));
-          ULong64_t t1 = std::stoull(L->At(0)->GetName()), t2 = std::stoull(L->At(1)->GetName());
-          if( t2 > t1 ) minutes_ += (t2 - t1) * 1e-9 / 60.;
+          sp.runID = atoi(L->At(2)->GetName());
+          runIDs_.push_back(sp.runID);
+          sp.first = std::stoull(L->At(0)->GetName());
+          sp.last = std::stoull(L->At(1)->GetName());
+          minutes_ += sp.Sec() / 60.;
         }
       }
+      spans_.push_back(sp);
       chain_->Add(f.c_str());
     }
     title_ = "Run:" + (runIDs_.empty() ? std::string("?") : monDetail::RangeString(runIDs_)) + Form(" | %.1f min", minutes_);
@@ -301,7 +336,7 @@ public:
     }
     if( !arr_->Present() ) printf("\033[33m Monitor: no array branches in the tree\033[m\n");
     if( !rdt_->Present() ) printf("\033[33m Monitor: no recoil branches: no recoil gate (only \"none\" channels get Ex)\033[m\n");
-    arr_->LoadCorrections(s_.corrDir, s_.eTag, true, s_.xfxnCorr, s_.xfxneCorr, s_.xScaleCorr);
+    arr_->LoadCorrections(s_.corrDir, s_.eTag, false, s_.xfxnCorr, s_.xfxneCorr, s_.xScaleCorr);
     if( rdt_->Present() ) rdt_->LoadCorrections(s_.corrDir, s_.rdtTag);
     if( s_.onAttach ) s_.onAttach(*this);
     UpdateTitles();
@@ -345,7 +380,7 @@ public:
           if( id >= 0 && id < (int) hrdt_.size() ) hrdt_[id]->Fill(v);
         }
         hrdtMulti_->Fill(n);
-        pairs = rdt_->Best(s_.recoilWindowNs);
+        pairs = rdt_->Best();
         for( auto & p : pairs )
           if( p.HasE() && p.HasDE() && p.sector < (int) hrdt2D_.size() ) hrdt2D_[p.sector]->Fill(p.ECal(), p.DECal());
       }
@@ -365,7 +400,7 @@ public:
           for( int i : d.XnHits() ){ A.hxn_ID->Fill(id, arr_->E(i)); A.hxn[k]->Fill(arr_->E(i)); }
 
           if( s_.simpleOnly && !d.Simple() ) continue;
-          ArrayHit c = d.Best(s_.arrayWindowNs);
+          ArrayHit c = d.Best();
           if( !c.Valid() || skip.count(id) ) continue;
           if( !c.HasXf() && !c.HasXn() ) continue;
           multi[geoToHist_[g]]++;
@@ -534,7 +569,7 @@ public:
       }
     }
   }
-  void DrawAll(){ Plot(); Raw(); Cal(); EZ(); if( !hrdt_.empty() ) RDT(); Excite(); }
+  void DrawAll(){ Plot(); Raw(); Cal(); EZ(); if( !hrdt_.empty() ) RDT(); Excite(); if( s_.onDraw ) s_.onDraw(*this); }
 
   /// refresh every open canvas in place (online: the same histogram objects are refilled)
   void UpdateCanvases(){
@@ -613,11 +648,128 @@ public:
   const Config & Cfg() const { return *cfg_; }
   const DetGeo & Geo() const { return *geo_; }
   MonSettings & Settings(){ return s_; }
+
+  /// the "monitor" section of analysis.jsonc into s_ (missing keys keep their default). Unknown keys and
+  /// wrong types are errors, as in armory/anaconf.py. "" = skip; a missing file = defaults, with a notice.
+  bool LoadAnalysis(const std::string & file){
+    if( file.empty() ){ printf(" Monitor: settings from the caller (no analysis.jsonc)\n"); return true; }
+    if( gSystem->AccessPathName(file.c_str()) ){
+      printf("\033[33m Monitor: %s not found: default settings\033[m\n", file.c_str());
+      return true;
+    }
+    using jsonc::json;
+    auto fail = [&](const std::string & what){ throw std::runtime_error(file + ": \"monitor" + what); };
+    auto keys = [&](const json & o, const std::string & where, std::set<std::string> ok){
+      if( !o.is_object() ) fail(where + "\" must be an object");
+      for( auto it = o.begin(); it != o.end(); ++it )
+        if( !ok.count(it.key()) ) fail(where + "\": unknown key " + it.key());
+    };
+    auto num = [&](const json & v, const std::string & where){
+      if( !v.is_number() ) fail(where + "\" must be a number");
+      return v.get<double>();
+    };
+    auto flag = [&](const json & v, const std::string & where){
+      if( !v.is_boolean() ) fail(where + "\" must be true or false");
+      return v.get<bool>();
+    };
+    auto str = [&](const json & v, const std::string & where){
+      if( !v.is_string() ) fail(where + "\" must be a string");
+      return v.get<std::string>();
+    };
+    auto pair = [&](const json & v, const std::string & where, bool ordered){
+      if( !v.is_array() || v.size() != 2 || !v[0].is_number() || !v[1].is_number() ) fail(where + "\" must be [number, number]");
+      std::array<double, 2> r = {v[0].get<double>(), v[1].get<double>()};
+      if( ordered && !(r[0] < r[1]) ) fail(where + "\" needs low < high");
+      return r;
+    };
+    try{
+      const json root = jsonc::ParseFile(file);
+      if( !root.is_object() ) throw std::runtime_error(file + ": not an object");
+      if( !root.contains("monitor") ){ printf(" Monitor: settings: defaults (%s has no \"monitor\")\n", file.c_str()); return true; }
+      const json & m = root["monitor"];
+      keys(m, "", {"eTag", "xfxnCorr", "xfxneCorr", "xScaleCorr", "rdtTag", "onlineEverySec", "ranges", "gates", "beamAtMidTarget", "recoilCuts"});
+      if( m.contains("eTag") ) s_.eTag = str(m["eTag"], ".eTag");
+      if( m.contains("rdtTag") ) s_.rdtTag = str(m["rdtTag"], ".rdtTag");
+      if( m.contains("xfxnCorr") ) s_.xfxnCorr = flag(m["xfxnCorr"], ".xfxnCorr");
+      if( m.contains("xfxneCorr") ) s_.xfxneCorr = flag(m["xfxneCorr"], ".xfxneCorr");
+      if( m.contains("xScaleCorr") ) s_.xScaleCorr = flag(m["xScaleCorr"], ".xScaleCorr");
+      if( m.contains("onlineEverySec") ) s_.onlineEverySec = num(m["onlineEverySec"], ".onlineEverySec");
+      if( m.contains("beamAtMidTarget") ) s_.beamAtMidTarget = flag(m["beamAtMidTarget"], ".beamAtMidTarget");
+      if( m.contains("ranges") ){
+        const json & r = m["ranges"];
+        keys(r, ".ranges", {"rawE", "eCal", "rdtE", "rdtDE", "thetaCM", "coinTime", "ex"});
+        if( r.contains("rawE") ) s_.rawEnergyRange = pair(r["rawE"], ".ranges.rawE", true);
+        if( r.contains("eCal") ) s_.energyRange = pair(r["eCal"], ".ranges.eCal", true);
+        if( r.contains("rdtE") ) s_.rdtERange = pair(r["rdtE"], ".ranges.rdtE", true);
+        if( r.contains("rdtDE") ) s_.rdtDERange = pair(r["rdtDE"], ".ranges.rdtDE", true);
+        if( r.contains("thetaCM") ) s_.thetaCMRange = pair(r["thetaCM"], ".ranges.thetaCM", true);
+        if( r.contains("coinTime") ) s_.coinTimeRange = pair(r["coinTime"], ".ranges.coinTime", true);
+        if( r.contains("ex") ){
+          const json & x = r["ex"];
+          keys(x, ".ranges.ex", {"binKeV", "min", "max"});
+          if( x.contains("binKeV") ) s_.exRange[0] = num(x["binKeV"], ".ranges.ex.binKeV");
+          if( x.contains("min") ) s_.exRange[1] = num(x["min"], ".ranges.ex.min");
+          if( x.contains("max") ) s_.exRange[2] = num(x["max"], ".ranges.ex.max");
+          if( !(s_.exRange[0] > 0 && s_.exRange[1] < s_.exRange[2]) ) fail(".ranges.ex\" needs binKeV > 0 and min < max");
+        }
+      }
+      if( m.contains("gates") ){
+        const json & g = m["gates"];
+        keys(g, ".gates", {"timeGateOn", "time", "eCal", "x", "thetaCM", "skipDetID", "simpleOnly"});
+        if( g.contains("timeGateOn") ) s_.isTimeGateOn = flag(g["timeGateOn"], ".gates.timeGateOn");
+        if( g.contains("time") ) s_.timeGate = pair(g["time"], ".gates.time", true);
+        if( g.contains("eCal") ) s_.eCalCut = pair(g["eCal"], ".gates.eCal", true);
+        if( g.contains("x") ) s_.xGate = num(g["x"], ".gates.x");
+        if( g.contains("thetaCM") ) s_.thetaCMGate = num(g["thetaCM"], ".gates.thetaCM");
+        if( g.contains("simpleOnly") ) s_.simpleOnly = flag(g["simpleOnly"], ".gates.simpleOnly");
+        if( g.contains("skipDetID") ){
+          const json & v = g["skipDetID"];
+          if( !v.is_array() ) fail(".gates.skipDetID\" must be a list of integers");
+          s_.skipDetID.clear();
+          for( const json & d : v ){
+            if( !d.is_number() || d.get<double>() != std::floor(d.get<double>()) ) fail(".gates.skipDetID\" must be a list of integers");
+            s_.skipDetID.push_back((int) d.get<double>());
+          }
+        }
+      }
+      if( m.contains("recoilCuts") ){
+        const json & c = m["recoilCuts"];
+        if( !c.is_object() ) fail(".recoilCuts\" must be an object");
+        s_.recoilCuts.clear();
+        for( auto it = c.begin(); it != c.end(); ++it ){
+          const std::string v = str(it.value(), ".recoilCuts." + it.key());
+          if( v.find_first_not_of(" \t") == std::string::npos ) fail(".recoilCuts." + it.key() + "\" is empty");
+          s_.recoilCuts.push_back({it.key(), v});
+        }
+      }
+    }catch( const std::exception & e ){
+      printf("\033[31m Monitor: %s\033[m\n", e.what());
+      return false;
+    }
+    printf(" Monitor: settings from %s\n", file.c_str());
+    return true;
+  }
+  /// one channel's recoil cut (the recoilCut= option); spec "" removes it
+  void SetRecoilCut(const std::string & name, const std::string & spec){
+    auto & v = s_.recoilCuts;
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const std::pair<std::string, std::string> & kv){ return kv.first == name; }), v.end());
+    if( !spec.empty() ) v.push_back({name, spec});
+  }
   const std::vector<MonHit> & Hits() const { return hits_; }
   std::vector<Channel> & Channels(){ return chan_; }
   std::vector<ArrayHists> & Arrays(){ return ah_; }
   const std::vector<std::string> & Files() const { return files_; }
   const std::string & Title() const { return title_; }
+  /// the chain's files with their runs and timestamps; the time axis lays them end to end (each run's
+  /// clock may restart), 0 = the first file's first timestamp
+  const std::vector<MonSpan> & Spans() const { return spans_; }
+  double DurationSec() const { return minutes_ * 60; }
+  /// a timestamp [ns] of the current entry on that axis [s]; NaN when its file has no timeStamp
+  double TimeSec(ULong64_t t) const {
+    const int k = reader_ && reader_->GetTree() ? reader_->GetTree()->GetTreeNumber() : -1;
+    if( k < 0 || k >= (int) spans_.size() || spans_[k].runID < 0 ) return NAN;
+    return spans_[k].startSec + ((double) t - (double) spans_[k].first) * 1e-9;
+  }
   Long64_t Entry() const { return nEntry_ - 1; }
   int Fills() const { return nFill_; }             /// how many times Process() ran
   int Ticks() const { return tick_ ? tick_->ticks : 0; }   /// online timer calls
@@ -639,6 +791,7 @@ private:
   std::string outDir_;
   std::vector<int> runIDs_;
   double minutes_ = 0;
+  std::vector<MonSpan> spans_;     /// per tree of chain_
   std::string title_;
 
   std::unique_ptr<Config> cfg_;
@@ -813,7 +966,7 @@ private:
       std::string why;
       if( c.cutSpec == "none" ) c.noCut = true;
       else if( !c.cutSpec.empty() && !LoadCut(c, why) ){ printf("\033[31m   %-24s cut %s: %s: no Ex\033[m\n", c.name.c_str(), c.cutSpec.c_str(), why.c_str()); continue; }
-      if( c.cutSpec.empty() ){ printf("\033[33m   %-24s no recoil cut in Monitor.C (recoilCuts): no Ex spectrum\033[m\n", c.name.c_str()); continue; }
+      if( c.cutSpec.empty() ){ printf("\033[33m   %-24s no recoil cut (analysis.jsonc monitor.recoilCuts): no Ex spectrum\033[m\n", c.name.c_str()); continue; }
       if( !anyArray ){ printf("\033[33m   %-24s side \"%s\" has no enabled array: no Ex\033[m\n", c.name.c_str(), r.side.c_str()); continue; }
       c.active = true;
 
@@ -966,7 +1119,7 @@ inline ClassMonitor * StartMonitor(const std::string & runs, const std::string &
   }
   gMonitor->Save();
   if( gMonitor->Online() ) gMonitor->StartOnline();
-  printf("------------------- Monitor: plots -------------------\n");
+  printf("\033[1;33m------------------- Monitor: plots -------------------\n");
   printf("   raw(isLog = false, array = -1)   raw e, xf, xn\n");
   printf("   cal(array = -1)                  calibrated\n");
   printf("   rdt(isLog = false)               recoil dE-E\n");
@@ -974,7 +1127,7 @@ inline ClassMonitor * StartMonitor(const std::string & runs, const std::string &
   printf("   excite(channel = -1)             Ex, per channel\n");
   printf("   Plot()  Process()  StopOnline()\n");
   printf("   %s\n", gMonitor->Title().c_str());
-  printf("------------------------------------------------------\n");
+  printf("------------------------------------------------------\033[0m\n");
   return gMonitor;
 }
 

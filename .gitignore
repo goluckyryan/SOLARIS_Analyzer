@@ -27,6 +27,7 @@ daq.jsonc
 tests/
 working/iaea/
 solgen
+convertedSol
 
 *.out
 *.Xsec.txt
