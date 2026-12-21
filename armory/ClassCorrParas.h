@@ -13,7 +13,6 @@ public:
     is_xfxne_OK = false;
     is_e_OK = false;
     is_xScale_OK = false;
-    is_rdt_OK = false;
 
     this->defaultSize = defaultSize;
   };
@@ -23,10 +22,9 @@ public:
     LoadXFXN2ECorr();
     LoadECorr();
     LoadXScaleCorr();
-    LoadRDTCorr();
   }
 
-  void CheckCorrParasSize(size_t arraySize, size_t rdtSize){
+  void CheckCorrParasSize(size_t arraySize){
     printf("------------ Check Correction parameter sizes\n");
 
     if( is_xn_OK && xnCorr.size() < arraySize ) {
@@ -49,11 +47,6 @@ public:
       for( int i = 0; i < defaultSize; i++ ) xScale.push_back(1.0);
       is_xScale_OK = false;
     }
-    if( is_rdt_OK && rdtCorr.size() < rdtSize ) {
-      printf("   rdtCorr [%zu] < array size %zu. Set   rdtScale[1..99] = (0.0, 1.0) \n", rdtCorr.size(), arraySize);
-      for( int i = 0; i < defaultSize; i++ ) rdtCorr.push_back({0.0, 1.0});
-      is_rdt_OK = false;
-    }
 
     printf("------------ Done Check Corr. Para. Size.\n");
   }
@@ -62,13 +55,11 @@ public:
   bool is_xfxne_OK;
   bool is_e_OK;
   bool is_xScale_OK;
-  bool is_rdt_OK;
 
   std::vector<float> xnCorr;                 //correction of xn to match xf
   std::vector<std::vector<float>> xfxneCorr; //correction of xn and xf to match e
   std::vector<std::vector<float>> eCorr;     // correction to e, ch -> MeV
   std::vector<float> xScale;                 // correction of x to be (0,1)
-  std::vector<std::vector<float>> rdtCorr;   // correction of rdt, ch -> MeV
 
   //~========================================= xf = xn correction
   void LoadXNCorr(bool verbose = false, const char * fileName = "correction_xf_xn.dat"){
@@ -148,26 +139,6 @@ public:
     }
     file.close();
     if( verbose ) for(int i = 0; i < (int) eCorr.size(); i++) printf("%2d | %10.3f, %10.3f\n", i, eCorr[i][0], eCorr[i][1]);
-  }
-
-  //~========================================= rdt correction
-  void LoadRDTCorr(bool verbose = false, const char * fileName = "correction_rdt.dat"){
-    printf(" loading rdt correction.");
-    rdtCorr.clear();
-    std::ifstream file;
-    file.open(fileName);
-    if( file.is_open() ){
-      float a, b;
-      while( file >> a >> b) rdtCorr.push_back({a, b});
-      printf("............ done. size:%zu\n", rdtCorr.size());
-      is_rdt_OK = true;
-    }else{
-      for( int i = 0; i < defaultSize; i++ ) rdtCorr.push_back( {0.0, 1.0} );
-      printf("............ fail.   rdtCorr[1..99] = (0.0, 1.0)\n");
-      is_rdt_OK = false;
-    }
-    file.close();
-    if( verbose ) for(int i = 0; i < (int) rdtCorr.size(); i++) printf("%2d | %10.3f, %10.3f\n", i, rdtCorr[i][0], rdtCorr[i][1]);
   }
 
 };

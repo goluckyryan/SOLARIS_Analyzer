@@ -144,7 +144,7 @@ void alpha( int numEvent = 100000, std::string configFile = "config.jsonc", std:
     
     e = helios.GetEnergy() + gRandom->Gaus(0, helios.GetDetectorGeometry().array[geoID].eSigma);
 
-    trajectory orb = helios.GetTrajectory_b();
+    Trajectory orb = helios.GetTrajectory_b();
 
     z = orb.z + gRandom->Gaus(0,  helios.GetDetectorGeometry().array[geoID].zSigma);
     t = orb.t;

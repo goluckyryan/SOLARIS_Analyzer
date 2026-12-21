@@ -19,7 +19,7 @@ flowchart TD
     MAP["Mapping.h"] -.-> S2
     AB["analysis.jsonc · build<br/>windowNs, trace, threads"] -.-> S2
     AC["analysis.jsonc · cali<br/>source, threshold"] -.-> S3
-    AM["analysis.jsonc · monitor<br/>eTag, *Corr, rdtTag"] -.-> S4
+    AM["analysis.jsonc · monitor<br/>eTag, *Corr"] -.-> S4
     CFG["config.jsonc, cuts.root"] -.-> S4
 ```
 
@@ -43,7 +43,7 @@ flowchart TD
 | File | Role | Do you edit it? |
 |---|---|---|
 | `working/Monitor.C` | **Your code, per experiment** (tracked on the experiment branch). Beam hooks, **your own histograms, filling and canvases**. No settings. | Yes, for code. |
-| `armory/ClassMonitor.h` | **The engine, shared by every experiment.** Books the standard histograms, loops over the entries, applies the corrections, reconstructs E, x, z, Ex, θCM, draws the standard canvases, saves `mon_*.root`, runs the online refill. | Only to change the standard canvases for everybody. |
+| `armory/ClassMonitor.h` | **The engine, shared by every experiment.** Creates the standard histograms, loops over the entries, applies the corrections, reconstructs E, x, z, Ex, θCM, draws the standard canvases, saves `mon_*.root`, runs the online refill. | Only to change the standard canvases for everybody. |
 | `armory/ClassArray.h`, `ClassRecoil.h`, `ClassGroup.h` | Readers of gen_tree: an array detector's e / xf / xn hits, `Best()` combination, calibrated `ECal()`, `X()`, `Z()`; recoil telescope pairs (E, dE, sector). | Rarely. |
 | `armory/SolMonitor.cpp` → `libSolMonitor.so` | ClassMonitor.h (and the calibration code) compiled once with -O3. `Solaris monitor` loads it, so **Monitor.C runs interpreted: an edit needs no compilation**, and the event loop still runs at compiled speed. | No. `make -C armory monitor` rebuilds it, and `Solaris monitor` runs that for you when a header changed. |
 | `working/config.jsonc` | Detector geometry (array positions, firstDetID), reactions and beams: the "channels" Ex is computed for. | Yes (SolSim edits it too). |
@@ -56,7 +56,7 @@ This is `ClassMonitor::Process()`. Your hooks are the shaded boxes.
 
 ```mermaid
 flowchart TD
-    A["Setup(): analysis.jsonc, options, config.jsonc,<br/>book standard histograms,<br/>channels and recoil cuts"] --> B["OnBook(m)<br/>book your histograms"]
+    A["Setup(): analysis.jsonc, options, config.jsonc,<br/>create standard histograms,<br/>channels and recoil cuts"] --> B["OnCreateHistograms(m)<br/>create your histograms"]
     B --> C["Process(): open the TChain,<br/>load correction_*.dat"]
     C --> D["OnAttach(m)<br/>bind extra branches"]
     D --> E{"next entry"}
@@ -73,7 +73,7 @@ flowchart TD
     style J fill:#ffe9a8
 ```
 
-Online (`--online`), `Process()` runs again whenever the gen file changes. Every histogram is reset and refilled in place, and every open canvas (yours too) is redrawn. `OnBook` runs only once.
+Online (`--online`), `Process()` runs again whenever the gen file changes. Every histogram is reset and refilled in place, and every open canvas (yours too) is redrawn. `OnCreateHistograms` runs only once.
 
 ## 4. How to…
 
@@ -85,14 +85,14 @@ Edit the `"monitor"` section of `working/analysis.jsonc`: `ranges` (rawE, eCal, 
 
 There are two steps, both in `working/Monitor.C`:
 
-1. **Book** it in `OnBook` with `m.Add(...)`. That way the engine resets it before each fill (online) and saves it in `mon_runXXX.root`.
+1. **Create** it in `OnCreateHistograms` with `m.Add(...)`. That way the engine resets it before each fill (online) and saves it in `mon_runXXX.root`.
 2. **Fill** it in `OnEvent`, which runs once per entry after the engine has done its own work. `m.Hits()` is this entry's reconstructed array hits.
 
 ```cpp
 TH1F * hGoodPerDet = nullptr;          // file scope, so your canvas function can use it
 TH2F * hExZ = nullptr;
 
-void OnBook(ClassMonitor & m){
+void OnCreateHistograms(ClassMonitor & m){
   hGoodPerDet = m.Add(new TH1F("hGoodPerDet", "good hits per detector; detID; count", 60, 0, 60));
   hExZ        = m.Add(new TH2F("hExZ", "Ex vs z, channel 0; z (mm); Ex (MeV)", 400, -600, 0, 300, -2, 10));
 }
@@ -121,8 +121,8 @@ The channel index `c` is the order of the reactions × beams in config.jsonc. Th
 
 To get more than `m.Hits()`, use these from inside `OnEvent`:
 - `m.ArrayReader()`: every raw array hit, `Detectors()`, `Best()` (`ClassArray.h`);
-- `m.RecoilReader().Best(window)`: the recoil telescope pairs, each with `ECal()`, `DECal()`, `sector`, `T()` (`ClassRecoil.h`);
-- `m.Channels()[c].name`: the channel's name;
+- `m.RecoilReader().Best(window)`: the recoil telescope pairs, each with `E()`, `DE()` (raw), `sector`, `T()` (`ClassRecoil.h`);
+- `m.ReactChannels()[c].name`: the reaction channel's name;
 - `m.Cfg()`: config.jsonc.
 
 ### 4.3 Use a branch the engine does not read
@@ -155,7 +155,7 @@ Two optional extras:
 - **include it in batch PNGs:** call it from the `OnDraw` hook (`void OnDraw(ClassMonitor & m){ mine(); }`, set as `s.onDraw` in `Monitor()`); the engine calls it with the standard canvases, before the PNGs are written.
 - **open it at start:** in `Monitor()`, after `StartMonitor(...)`, add `if( gMonitor && !gMonitor->Batch() ) mine();`
 
-A worked example is in Monitor.C: the recoil rate vs time per recoil ID (`hRdtRate<ID>`, `hRdtRateAll`, in Hz), booked in `OnBook` / `OnAttach`, filled in `OnEvent`, drawn by `rdtRate()`. Its time axis is the engine's: `m.TimeSec(t)` (a timestamp of the current entry → seconds, the chained runs laid end to end), `m.DurationSec()`, and `m.Spans()` (per file: run, first / last timestamp, start on the axis).
+A worked example is in Monitor.C: the recoil rate vs time per recoil ID (`hRdtRate<ID>`, `hRdtRateAll`, in Hz), created in `OnCreateHistograms` (one per recoil detector of Mapping.h: `monDetail::MappingNDet("recoil")`), binned in `OnAttach`, filled in `OnEvent`, drawn by `rdtRate()`. Its time axis is the engine's: `m.TimeSec(t)` (a timestamp of the current entry → seconds, the chained runs laid end to end), `m.DurationSec()`, and `m.Spans()` (per file: run, first / last timestamp, start on the axis).
 
 ### 4.5 Standard histograms, by name
 

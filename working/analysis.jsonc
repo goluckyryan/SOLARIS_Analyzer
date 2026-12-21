@@ -13,16 +13,15 @@
     "xfxnCorr": true,       // xf-xn correction, correction_xf_xn.dat
     "xfxneCorr": true,      // xf+xn = e correction, correction_xfxn_e.dat
     "xScaleCorr": false,    // x-scale correction, correction_scaleX.dat
-    "rdtTag": "none",       // recoil gain match correction_rdt_<rdtTag>.dat; "none" = raw
     "onlineEverySec": 30,   // --online: download + rebuild the current run every N s
-    "ranges": {             // histogram ranges
-      "rawE": [0, 3000],        // e, xf, xn [ch]
-      "eCal": [0, 10],          // eCal [MeV], E-z
-      "rdtE": [0, 2000],        // recoil E (calibrated with correction_rdt_*.dat, else raw)
-      "rdtDE": [0, 1000],       // recoil dE
-      "thetaCM": [0, 50],       // deg
-      "coinTime": [-200, 200],  // t_recoil - t_e [ns]
-      "ex": { "binKeV": 100, "min": -2, "max": 10 }   // Ex [MeV]
+    "ranges": {             // histograms: [nBin, min, max] (nBin for the 1D and 2D axes of that quantity)
+      "rawE":     [400,    0, 3000], // e, xf, xn [ch]
+      "eCal":     [400,    0,   10], // eCal [MeV], E-z
+      "rdtE":     [500,    0, 2000], // recoil E (raw)
+      "rdtDE":    [500,    0, 1000], // recoil dE
+      "thetaCM":  [200,    0,   50], // deg
+      "coinTime": [400, -200,  200], // t_recoil - t_e [ns]
+      "ex":       [100,   -2,   10]  // Ex: [bin keV, min MeV, max MeV]
     },
     "gates": {
       "timeGateOn": true,

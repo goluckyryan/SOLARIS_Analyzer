@@ -131,10 +131,10 @@ public:
   /// the array detectors with hits in the current entry, in ID order
   const std::vector<ArrayDetector> & Detectors(){
     Update();
-    return dets_;
+    return dets;
   }
 
-  const std::vector<int> & None() const { return none_; }
+  const std::vector<int> & None() const { return none; }
 
   //--- corrections
   /// Loads the array corrections from dir ("" = the current directory, normally working/):
@@ -149,50 +149,50 @@ public:
                       bool xn = true, bool xfxne = true, bool xScale = true){
     auto path = [&](const char * f){ return corrFile::Path(dir, f); };
     auto off = [](const char * f){ printf(" %s: off\n", f); };
-    corr_ = CorrParas();
+    corr = CorrParas();
     printf("------------ %s corrections from %s\n", Prefix().c_str(), dir.empty() ? "./" : dir.c_str());
-    if( xn ) corr_.LoadXNCorr(verbose, path("correction_xf_xn.dat").c_str()); else off("correction_xf_xn.dat");
-    if( xfxne ) corr_.LoadXFXN2ECorr(verbose, path("correction_xfxn_e.dat").c_str()); else off("correction_xfxn_e.dat");
+    if( xn ) corr.LoadXNCorr(verbose, path("correction_xf_xn.dat").c_str()); else off("correction_xf_xn.dat");
+    if( xfxne ) corr.LoadXFXN2ECorr(verbose, path("correction_xfxn_e.dat").c_str()); else off("correction_xfxn_e.dat");
     std::string why;
-    eFile_ = corrFile::Find(dir, "e", eTag, "kinematic", why);
-    if( !eFile_.empty() ){
-      printf(" e gain match: %s\n", eFile_.c_str());
-      corr_.LoadECorr(verbose, eFile_.c_str());
+    eFile = corrFile::Find(dir, "e", eTag, "kinematic", why);
+    if( !eFile.empty() ){
+      printf(" e gain match: %s\n", eFile.c_str());
+      corr.LoadECorr(verbose, eFile.c_str());
     }else if( why == "none" ){
       printf(" e gain match: none: e is raw\n");
     }else{
       printf("\033[1;33m e gain match: none (%s): e is raw\033[m\n", why.c_str());
     }
-    if( xScale ) corr_.LoadXScaleCorr(verbose, path("correction_scaleX.dat").c_str()); else off("correction_scaleX.dat");
+    if( xScale ) corr.LoadXScaleCorr(verbose, path("correction_scaleX.dat").c_str()); else off("correction_scaleX.dat");
     const size_t n = NDet();
     auto shortTable = [&](bool ok, size_t size, const char * name){
       if( ok && size < n ) printf("\033[1;33m    %s has %zu rows < %zu detectors: the identity for ID %zu and above\033[m\n", name, size, n, size);
     };
-    shortTable(corr_.is_xn_OK,     corr_.xnCorr.size(),    "correction_xf_xn.dat");
-    shortTable(corr_.is_xfxne_OK,  corr_.xfxneCorr.size(), "correction_xfxn_e.dat");
-    shortTable(corr_.is_e_OK,      corr_.eCorr.size(),     eFile_.c_str());
-    shortTable(corr_.is_xScale_OK, corr_.xScale.size(),    "correction_scaleX.dat");
-    return corr_.is_xn_OK + corr_.is_xfxne_OK + corr_.is_e_OK + corr_.is_xScale_OK;
+    shortTable(corr.is_xn_OK,     corr.xnCorr.size(),    "correction_xf_xn.dat");
+    shortTable(corr.is_xfxne_OK,  corr.xfxneCorr.size(), "correction_xfxn_e.dat");
+    shortTable(corr.is_e_OK,      corr.eCorr.size(),     eFile.c_str());
+    shortTable(corr.is_xScale_OK, corr.xScale.size(),    "correction_scaleX.dat");
+    return corr.is_xn_OK + corr.is_xfxne_OK + corr.is_e_OK + corr.is_xScale_OK;
   }
   /// use these corrections (e.g. made in memory by a calibration step)
-  void SetCorrections(const CorrParas & c){ corr_ = c; }
+  void SetCorrections(const CorrParas & c){ corr = c; }
   /// back to no corrections (identity)
-  void ClearCorrections(){ corr_ = CorrParas(); eFile_.clear(); }
-  const std::string & EFile() const { return eFile_; }
-  const CorrParas & Corrections() const { return corr_; }
-  CorrParas & Corrections(){ return corr_; }
+  void ClearCorrections(){ corr = CorrParas(); eFile.clear(); }
+  const std::string & EFile() const { return eFile; }
+  const CorrParas & Corrections() const { return corr; }
+  CorrParas & Corrections(){ return corr; }
 
 protected:
   void OnNewEntry() override {
-    dets_.clear();
-    for( auto & d : ClassGroup::Detectors() ) dets_.push_back(ArrayDetector{this, &d});
+    dets.clear();
+    for( auto & d : ClassGroup::Detectors() ) dets.push_back(ArrayDetector{this, &d});
   }
 
 private:
-  std::vector<ArrayDetector> dets_;
-  const std::vector<int> none_;
-  CorrParas corr_;                    /// empty = identity until LoadCorrections / SetCorrections
-  std::string eFile_;
+  std::vector<ArrayDetector> dets;
+  const std::vector<int> none;
+  CorrParas corr;                    /// empty = identity until LoadCorrections / SetCorrections
+  std::string eFile;
 
   friend struct ArrayHit;
   friend struct ArrayDetector;
@@ -250,11 +250,11 @@ inline double ArrayHit::Z(const DetGeo & geo, const CorrParas * c) const {
                         : A.detLength * (x - 1.0) + A.detPos[col];
 }
 
-inline double ArrayHit::ECal()  const { return ECal(&a->corr_); }
-inline double ArrayHit::XfCal() const { return XfCal(&a->corr_); }
-inline double ArrayHit::XnCal() const { return XnCal(&a->corr_); }
-inline double ArrayHit::X()     const { return X(&a->corr_); }
-inline double ArrayHit::Z(const DetGeo & geo) const { return Z(geo, &a->corr_); }
+inline double ArrayHit::ECal()  const { return ECal(&a->corr); }
+inline double ArrayHit::XfCal() const { return XfCal(&a->corr); }
+inline double ArrayHit::XnCal() const { return XnCal(&a->corr); }
+inline double ArrayHit::X()     const { return X(&a->corr); }
+inline double ArrayHit::Z(const DetGeo & geo) const { return Z(geo, &a->corr); }
 
 //^============================================================================ ArrayDetector methods
 inline int ArrayDetector::NE()  const { return d->N(a->kE); }

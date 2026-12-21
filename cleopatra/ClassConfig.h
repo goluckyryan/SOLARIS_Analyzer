@@ -50,23 +50,23 @@ inline size_t EditDistance(const std::string & a, const std::string & b){
 /// Every error names the source file and the key path, e.g. "detectors.arrays[1] (downstream).rowDet".
 class Obj {
 public:
-  Obj(const json & j, const std::string & path, const std::string & source) : j_(j), path_(path), src_(source) {
-    if( !j_.is_object() ) Fail(path_.empty() ? "the file must contain one { } object" : "must be an object { }");
+  Obj(const json & node, const std::string & keyPath, const std::string & source) : j(node), path(keyPath), src(source) {
+    if( !j.is_object() ) Fail(path.empty() ? "the file must contain one { } object" : "must be an object { }");
   }
 
-  [[noreturn]] void Fail(const std::string & msg) const { throw jsonc::Error(src_, 0, 0, (path_.empty() ? "" : path_ + ": ") + msg); }
+  [[noreturn]] void Fail(const std::string & msg) const { throw jsonc::Error(src, 0, 0, (path.empty() ? "" : path + ": ") + msg); }
   [[noreturn]] void FailKey(const std::string & key, const std::string & msg) const {
-    throw jsonc::Error(src_, 0, 0, Key(key) + ": " + msg);
+    throw jsonc::Error(src, 0, 0, Key(key) + ": " + msg);
   }
-  std::string Key(const std::string & key) const { return path_.empty() ? key : path_ + "." + key; }
+  std::string Key(const std::string & key) const { return path.empty() ? key : path + "." + key; }
 
-  bool Has(const std::string & key) const { return j_.contains(key); }
-  void Known(const std::string & key){ used_.insert(key); }   /// an optional key that is absent is fine
+  bool Has(const std::string & key) const { return j.contains(key); }
+  void Known(const std::string & key){ used.insert(key); }   /// an optional key that is absent is fine
 
   const json & Raw(const std::string & key){
-    used_.insert(key);
-    if( !j_.contains(key) ) FailKey(key, "missing (required)");
-    return j_.at(key);
+    used.insert(key);
+    if( !j.contains(key) ) FailKey(key, "missing (required)");
+    return j.at(key);
   }
 
   double Num(const std::string & key){
@@ -74,28 +74,28 @@ public:
     if( !v.is_number() ) FailKey(key, "must be a number");
     return v.get<double>();
   }
-  double Num(const std::string & key, double def){ return Has(key) ? Num(key) : (used_.insert(key), def); }
+  double Num(const std::string & key, double def){ return Has(key) ? Num(key) : (used.insert(key), def); }
 
   long long Int(const std::string & key){
     const json & v = Raw(key);
     if( !v.is_number_integer() ) FailKey(key, "must be a whole number");
     return v.get<long long>();
   }
-  long long Int(const std::string & key, long long def){ return Has(key) ? Int(key) : (used_.insert(key), def); }
+  long long Int(const std::string & key, long long def){ return Has(key) ? Int(key) : (used.insert(key), def); }
 
   bool Bool(const std::string & key){
     const json & v = Raw(key);
     if( !v.is_boolean() ) FailKey(key, "must be true or false");
     return v.get<bool>();
   }
-  bool Bool(const std::string & key, bool def){ return Has(key) ? Bool(key) : (used_.insert(key), def); }
+  bool Bool(const std::string & key, bool def){ return Has(key) ? Bool(key) : (used.insert(key), def); }
 
   std::string Str(const std::string & key){
     const json & v = Raw(key);
     if( !v.is_string() ) FailKey(key, "must be a string \"...\"");
     return v.get<std::string>();
   }
-  std::string Str(const std::string & key, const std::string & def){ return Has(key) ? Str(key) : (used_.insert(key), def); }
+  std::string Str(const std::string & key, const std::string & def){ return Has(key) ? Str(key) : (used.insert(key), def); }
 
   std::string OneOf(const std::string & key, const std::vector<std::string> & allowed, const std::string & def = ""){
     std::string v = def.empty() ? Str(key) : Str(key, def);
@@ -104,7 +104,7 @@ public:
     FailKey(key, "is \"" + v + "\", must be one of " + list);
   }
 
-  Obj Sub(const std::string & key){ return Obj(Raw(key), Key(key), src_); }
+  Obj Sub(const std::string & key){ return Obj(Raw(key), Key(key), src); }
 
   const json & Array(const std::string & key){
     const json & v = Raw(key);
@@ -124,22 +124,22 @@ public:
 
   /// every key present must have been read; otherwise it is a typo or a key that does not exist
   void Done() const {
-    for( auto it = j_.begin(); it != j_.end(); ++it ){
-      if( used_.count(it.key()) ) continue;
+    for( auto it = j.begin(); it != j.end(); ++it ){
+      if( used.count(it.key()) ) continue;
       std::string best; size_t bestD = 1000;
-      for( const auto & u : used_ ){ size_t d = EditDistance(it.key(), u); if( d < bestD ){ bestD = d; best = u; } }
+      for( const auto & u : used ){ size_t d = EditDistance(it.key(), u); if( d < bestD ){ bestD = d; best = u; } }
       std::string hint = (bestD <= 3 && !best.empty()) ? " (did you mean \"" + best + "\"?)" : "";
       FailKey(it.key(), "unknown key" + hint);
     }
   }
 
-  const std::string & Path() const { return path_; }
-  const std::string & Source() const { return src_; }
+  const std::string & Path() const { return path; }
+  const std::string & Source() const { return src; }
 
 private:
-  const json & j_;
-  std::string path_, src_;
-  std::set<std::string> used_;
+  const json & j;
+  std::string path, src;
+  std::set<std::string> used;
 };
 
 /// The mass table that Isotope reads. Isotope's default is "../cleopatra/mass20.txt" relative to the

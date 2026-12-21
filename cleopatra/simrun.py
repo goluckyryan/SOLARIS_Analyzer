@@ -147,9 +147,9 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", echo
     out = out if out.is_absolute() else workdir / out
 
     # Every check is done: only now may a temporary config exist, and it is removed on every exit,
-    # including SIGTERM (SolSim's Stop), which _terminate_raises turns into an exception.
+    # including SIGTERM (SolSim's Stop), which _TerminateRaises turns into an exception.
     run_config, tmp = config, None
-    with _terminate_raises():
+    with _TerminateRaises():
         try:
             if events is not None:
                 text = config.read_text(encoding="utf-8")
@@ -169,7 +169,7 @@ def run_sim(config, dwba=None, events=None, seed=None, out="transfer.root", echo
     return out
 
 
-class _terminate_raises:
+class _TerminateRaises:
     """While active (main thread only), SIGTERM raises KeyboardInterrupt so finally blocks run."""
 
     def __enter__(self):

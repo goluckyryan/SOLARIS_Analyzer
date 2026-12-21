@@ -5,10 +5,9 @@ Ported from digios Armory/RDTCutCreator.py (the drawing and editing as there). R
 (and the panel's Monitor group, "Recoil cuts"), in working/:
 
     rdtcut.py ../root_data/gen_run021.root [more files] [--channel NAME] [-o rdtCuts.root] [--name N]
-              [--rdt-tag T] [--emin ..] [--emax ..] [--demin ..] [--demax ..] [--logz] [--no-grid]
+              [--emin ..] [--emax ..] [--demin ..] [--demax ..] [--logz] [--no-grid]
 
-Data: per entry ClassRecoil::Best() (in the event window), only the pairs with E and dE, values with the gain
-match correction_rdt_<tag>.dat (default the Monitor's rdtTag in analysis.jsonc; none = raw):
+Data: per entry ClassRecoil::Best() (in the event window), only the pairs with E and dE, raw values:
 the numbers the Monitor tests the cuts on (armory/RecoilCutData.h, through PyROOT, from libSolMonitor.so).
 Sector s = recoil ID 2s (E) and 2s+1 (dE); the number of sectors comes from the data.
 
@@ -80,8 +79,8 @@ def import_root():
     return ROOT
 
 
-def load_data(ROOT, files, rdt_tag, entries):
-    """(sector, E, dE) arrays of the full pairs, number of sectors, the gain file ("" = raw)"""
+def load_data(ROOT, files, entries):
+    """(sector, E, dE) arrays of the full pairs, number of sectors, entries read"""
     lib = _HERE / "libSolMonitor.so"
     if not lib.is_file():
         raise RuntimeError(f"{lib} not found: make -C armory monitor")
@@ -89,13 +88,13 @@ def load_data(ROOT, files, rdt_tag, entries):
         raise RuntimeError(f"cannot load {lib}")
     ROOT.gInterpreter.AddIncludePath(str(_HERE))
     ROOT.gInterpreter.Declare('#include "RecoilCutData.h"')
-    d = ROOT.RecoilPairsForCut(",".join(files), "", rdt_tag, int(entries))
+    d = ROOT.RecoilPairsForCut(",".join(files), int(entries))
     if str(d.error):
         raise RuntimeError(str(d.error))
     sec = np.asarray(d.sector, dtype=int)
     e = np.asarray(d.e, dtype=float)
     de = np.asarray(d.de, dtype=float)
-    return sec, e, de, int(d.nSector), int(d.entries), str(d.gainFile)
+    return sec, e, de, int(d.nSector), int(d.entries)
 
 
 def load_existing_cuts(ROOT, file_name, name):
@@ -594,18 +593,6 @@ def _anaconf():
     return anaconf, Path.cwd().resolve().parent
 
 
-def monitor_setting(key, fallback):
-    """analysis.jsonc monitor.<key> (here = working/); fallback when there is none or it does not load"""
-    try:
-        anaconf, repo = _anaconf()
-        if not anaconf.path_in(repo).is_file():
-            return fallback
-        return anaconf.load(repo)["monitor"][key]
-    except Exception as err:                        # noqa: BLE001
-        print(f"   (analysis.jsonc: {err}; {key} = {fallback})")
-        return fallback
-
-
 def set_recoil_cut(channel, spec):
     """monitor.recoilCuts[channel] = spec in analysis.jsonc; returns its path"""
     anaconf, repo = _anaconf()
@@ -641,8 +628,6 @@ def main(argv=None):
     p.add_argument("--channel", default="", help="the config.jsonc channel the cut is for: saved also to "
                                                  "analysis.jsonc monitor.recoilCuts (here = working/)")
     p.add_argument("-n", "--name", default="", help="object name in the file (default cut_<channel>, else cutList)")
-    p.add_argument("--rdt-tag", default="", help="correction_rdt_<T>.dat here; none = raw "
-                                                 "(default: analysis.jsonc monitor.rdtTag)")
     p.add_argument("--entries", type=int, default=-1, help="the first N entries only")
     for k in ("emin", "emax", "demin", "demax"):
         p.add_argument(f"--{k}", type=float, help="axis range (default from the data)")
@@ -652,8 +637,6 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not args.name:
         args.name = cut_name(args.channel) if args.channel else "cutList"
-    if not args.rdt_tag:
-        args.rdt_tag = monitor_setting("rdtTag", "none")
     missing = [f for f in args.files if not os.path.isfile(f)]
     if missing:
         print(f"ERR file(s) not found: {missing}")
@@ -664,12 +647,11 @@ def main(argv=None):
         print(f"   {f}")
     ROOT = import_root()
     try:
-        sec, e, de, nsec, entries, gain = load_data(ROOT, args.files, args.rdt_tag, args.entries)
+        sec, e, de, nsec, entries = load_data(ROOT, args.files, args.entries)
     except RuntimeError as err:
         print(f"ERR {err}")
         return 1
-    print(f" {entries} entries, {len(e)} E-dE pairs, {nsec} sector(s); "
-          f"{'gain match ' + gain if gain else 'raw values (rdtTag ' + args.rdt_tag + ')'}")
+    print(f" {entries} entries, {len(e)} E-dE pairs, {nsec} sector(s)")
     if nsec <= 0:
         print("ERR no recoil sectors")
         return 1

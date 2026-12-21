@@ -203,71 +203,71 @@ public:
     T & operator[](size_t i) const { return b[i]; }
   };
 
-  ClassGroup(TTreeReader & reader, const std::string & prefix) : reader_(reader), p_(prefix) {
+  ClassGroup(TTreeReader & reader, const std::string & prefix) : treeReader(reader), groupPrefix(prefix) {
     TTree * tree = reader.GetTree();
-    info_ = GenInfo::Load(tree);
+    info = GenInfo::Load(tree);
 
     //--- kinds and NDet, the same group in every file
     int nPresent = 0;
-    traceMode_ = 2;
-    for( auto & gi : info_ ){
+    traceMode = 2;
+    for( auto & gi : info ){
       bool has = false;
-      for( auto & g : gi.GetAll("group") ) if( g == p_ ) has = true;
-      if( !has ){ traceMode_ = 0; continue; }
+      for( auto & g : gi.GetAll("group") ) if( g == groupPrefix ) has = true;
+      if( !has ){ traceMode = 0; continue; }
       nPresent++;
-      std::vector<std::string> k = Split(gi.Get(p_ + "Kinds"));
-      if( nPresent == 1 ) kinds_ = k;
-      else if( k != kinds_ ) throw std::runtime_error("ClassGroup: " + p_ + "Kinds is \"" + Join(kinds_) + "\" in " + info_[0].file + " but \"" + Join(k) + "\" in " + gi.file);
-      nDet_ = std::max(nDet_, atoi(gi.Get(p_ + "NDet", "0").c_str()));
-      traceMode_ = std::min(traceMode_, gi.TraceMode());
+      std::vector<std::string> k = Split(gi.Get(groupPrefix + "Kinds"));
+      if( nPresent == 1 ) kinds = k;
+      else if( k != kinds ) throw std::runtime_error("ClassGroup: " + groupPrefix + "Kinds is \"" + Join(kinds) + "\" in " + info[0].file + " but \"" + Join(k) + "\" in " + gi.file);
+      nDet = std::max(nDet, atoi(gi.Get(groupPrefix + "NDet", "0").c_str()));
+      traceMode = std::min(traceMode, gi.TraceMode());
     }
-    if( nPresent == 0 ){ traceMode_ = 0; return; }
-    if( nPresent != (int) info_.size() )
-      throw std::runtime_error("ClassGroup: group \"" + p_ + "\" is in some files of the chain but not all (different Mapping.h?)");
-    if( (int) kinds_.size() > kMaxKind ) throw std::runtime_error("ClassGroup: " + p_ + " has more than 8 kinds");
-    if( tree->GetBranch((p_ + "N").c_str()) == nullptr )
-      throw std::runtime_error("ClassGroup: info lists group \"" + p_ + "\" but the tree has no " + p_ + "N branch");
-    present_ = true;
+    if( nPresent == 0 ){ traceMode = 0; return; }
+    if( nPresent != (int) info.size() )
+      throw std::runtime_error("ClassGroup: group \"" + groupPrefix + "\" is in some files of the chain but not all (different Mapping.h?)");
+    if( (int) kinds.size() > kMaxKind ) throw std::runtime_error("ClassGroup: " + groupPrefix + " has more than 8 kinds");
+    if( tree->GetBranch((groupPrefix + "N").c_str()) == nullptr )
+      throw std::runtime_error("ClassGroup: info lists group \"" + groupPrefix + "\" but the tree has no " + groupPrefix + "N branch");
+    present = true;
 
-    n_     .reset(new TTreeReaderValue<Int_t>     (reader, (p_ + "N").c_str()));
-    id_    .reset(new TTreeReaderArray<Short_t>   (reader, (p_ + "ID").c_str()));
-    kd_    .reset(new TTreeReaderArray<UChar_t>   (reader, (p_ + "Kd").c_str()));
-    e_     .reset(new TTreeReaderArray<Float_t>   (reader, (p_ + "E").c_str()));
-    t_     .reset(new TTreeReaderArray<ULong64_t> (reader, (p_ + "T").c_str()));
-    fineT_ .reset(new TTreeReaderArray<UShort_t>  (reader, (p_ + "FineT").c_str()));
-    flag_  .reset(new TTreeReaderArray<UInt_t>    (reader, (p_ + "Flag").c_str()));
-    if( traceMode_ >= 1 ){
-      traceLen_.reset(new TTreeReaderArray<UShort_t>(reader, (p_ + "TraceLen").c_str()));
-      trace_   .reset(new TTreeReaderArray<Int_t>   (reader, (p_ + "Trace").c_str()));
-      TBranch * b = tree->GetBranch((p_ + "Trace").c_str());
+    nBr     .reset(new TTreeReaderValue<Int_t>     (reader, (groupPrefix + "N").c_str()));
+    idBr    .reset(new TTreeReaderArray<Short_t>   (reader, (groupPrefix + "ID").c_str()));
+    kdBr    .reset(new TTreeReaderArray<UChar_t>   (reader, (groupPrefix + "Kd").c_str()));
+    eBr     .reset(new TTreeReaderArray<Float_t>   (reader, (groupPrefix + "E").c_str()));
+    tBr     .reset(new TTreeReaderArray<ULong64_t> (reader, (groupPrefix + "T").c_str()));
+    fineTBr .reset(new TTreeReaderArray<UShort_t>  (reader, (groupPrefix + "FineT").c_str()));
+    flagBr  .reset(new TTreeReaderArray<UInt_t>    (reader, (groupPrefix + "Flag").c_str()));
+    if( traceMode >= 1 ){
+      traceLenBr.reset(new TTreeReaderArray<UShort_t>(reader, (groupPrefix + "TraceLen").c_str()));
+      traceBr   .reset(new TTreeReaderArray<Int_t>   (reader, (groupPrefix + "Trace").c_str()));
+      TBranch * b = tree->GetBranch((groupPrefix + "Trace").c_str());
       TLeaf * leaf = b ? (TLeaf *) b->GetListOfLeaves()->At(0) : nullptr;
-      traceRow_ = leaf ? leaf->GetLenStatic() : 0;
-      if( traceRow_ <= 0 ) throw std::runtime_error("ClassGroup: cannot read the row length of " + p_ + "Trace");
+      traceRow = leaf ? leaf->GetLenStatic() : 0;
+      if( traceRow <= 0 ) throw std::runtime_error("ClassGroup: cannot read the row length of " + groupPrefix + "Trace");
     }
-    if( traceMode_ == 2 ){
-      fitE_   .reset(new TTreeReaderArray<Float_t>(reader, (p_ + "TraceE").c_str()));
-      fitT_   .reset(new TTreeReaderArray<Float_t>(reader, (p_ + "TraceT").c_str()));
-      fitRise_.reset(new TTreeReaderArray<Float_t>(reader, (p_ + "TraceRise").c_str()));
-      fitChi2_.reset(new TTreeReaderArray<Float_t>(reader, (p_ + "TraceChi2").c_str()));
+    if( traceMode == 2 ){
+      fitEBr   .reset(new TTreeReaderArray<Float_t>(reader, (groupPrefix + "TraceE").c_str()));
+      fitTBr   .reset(new TTreeReaderArray<Float_t>(reader, (groupPrefix + "TraceT").c_str()));
+      fitRiseBr.reset(new TTreeReaderArray<Float_t>(reader, (groupPrefix + "TraceRise").c_str()));
+      fitChi2Br.reset(new TTreeReaderArray<Float_t>(reader, (groupPrefix + "TraceChi2").c_str()));
     }
   }
   virtual ~ClassGroup(){}
 
   //--- layout
-  bool Present() const { return present_; }
-  const std::string & Prefix() const { return p_; }
-  int NKind() const { return (int) kinds_.size(); }
-  const std::string & KindName(int k) const { return kinds_.at(k); }
+  bool Present() const { return present; }
+  const std::string & Prefix() const { return groupPrefix; }
+  int NKind() const { return (int) kinds.size(); }
+  const std::string & KindName(int k) const { return kinds.at(k); }
   /// kind index of a type name ("xf" -> 1), or -1
   int KindOf(const std::string & name) const {
-    for( size_t k = 0; k < kinds_.size(); k++ ) if( kinds_[k] == name ) return (int) k;
+    for( size_t k = 0; k < kinds.size(); k++ ) if( kinds[k] == name ) return (int) k;
     return -1;
   }
-  int NDet() const { return nDet_; }                  /// largest ID + 1 over the chain: size per-detector arrays with it
-  bool HasTrace() const { return traceMode_ >= 1; }   /// every file built with --trace save|fit
-  bool HasFit() const { return traceMode_ == 2; }     /// every file built with --trace fit
-  int TraceRowLength() const { return traceRow_; }
-  const std::vector<GenInfo> & Info() const { return info_; }
+  int NDet() const { return nDet; }                  /// largest ID + 1 over the chain: size per-detector arrays with it
+  bool HasTrace() const { return traceMode >= 1; }   /// every file built with --trace save|fit
+  bool HasFit() const { return traceMode == 2; }     /// every file built with --trace fit
+  int TraceRowLength() const { return traceRow; }
+  const std::vector<GenInfo> & Info() const { return info; }
 
   //--- the hits of the current entry, sorted by ID, then T
   int N(){ Update(); return (int) id.size(); }
@@ -275,23 +275,23 @@ public:
   int       Kd(int i)  { Update(); return kd[i]; }
   float     E(int i)   { Update(); return e[i]; }
   ULong64_t T(int i)   { Update(); return t[i]; }
-  UShort_t  FineT(int i){ return present_ ? (*fineT_)[i] : 0; }
-  UInt_t    Flag(int i) { return present_ ? (*flag_)[i] : 0; }
+  UShort_t  FineT(int i){ return present ? (*fineTBr)[i] : 0; }
+  UInt_t    Flag(int i) { return present ? (*flagBr)[i] : 0; }
 
   /// samples of hit i's trace (0 = none, or the file has no traces)
-  int TraceLen(int i){ return traceLen_ ? (*traceLen_)[i] : 0; }
+  int TraceLen(int i){ return traceLenBr ? (*traceLenBr)[i] : 0; }
   /// sample s of hit i's trace, s < TraceLen(i)
-  int Trace(int i, int s){ return (*trace_)[(size_t) i * traceRow_ + s]; }
+  int Trace(int i, int s){ return (*traceBr)[(size_t) i * traceRow + s]; }
   /// --trace fit results of hit i; NaN when not fitted or the file has no fits
-  float TraceE(int i)   { return fitE_    ? (*fitE_)[i]    : NAN; }
-  float TraceT(int i)   { return fitT_    ? (*fitT_)[i]    : NAN; }
-  float TraceRise(int i){ return fitRise_ ? (*fitRise_)[i] : NAN; }
-  float TraceChi2(int i){ return fitChi2_ ? (*fitChi2_)[i] : NAN; }
+  float TraceE(int i)   { return fitEBr    ? (*fitEBr)[i]    : NAN; }
+  float TraceT(int i)   { return fitTBr    ? (*fitTBr)[i]    : NAN; }
+  float TraceRise(int i){ return fitRiseBr ? (*fitRiseBr)[i] : NAN; }
+  float TraceChi2(int i){ return fitChi2Br ? (*fitChi2Br)[i] : NAN; }
 
   /// the detectors with at least one hit in the current entry, in ID order
   Range<const Detector> Detectors(){
     Update();
-    return Range<const Detector>{ pool_.data(), pool_.data() + nUsed_ };
+    return Range<const Detector>{ pool.data(), pool.data() + nUsed };
   }
 
 protected:
@@ -300,24 +300,24 @@ protected:
 
   /// Copies ID / Kd / E / T of the current entry and groups the hits per detector, once per entry.
   void Update(){
-    const Long64_t entry = reader_.GetCurrentEntry();
-    if( entry == entry_ && reader_.GetTree() == tree_ ) return;
-    entry_ = entry;
-    tree_ = reader_.GetTree();
-    nUsed_ = 0;
-    const int n = present_ ? **n_ : 0;
+    const Long64_t entry = treeReader.GetCurrentEntry();
+    if( entry == curEntry && treeReader.GetTree() == curTree ) return;
+    curEntry = entry;
+    curTree = treeReader.GetTree();
+    nUsed = 0;
+    const int n = present ? **nBr : 0;
     id.resize(n); kd.resize(n); e.resize(n); t.resize(n);
     for( int i = 0; i < n; i++ ){
-      id[i] = (*id_)[i];
-      kd[i] = (*kd_)[i];
-      e[i]  = (*e_)[i];
-      t[i]  = (*t_)[i];
+      id[i] = (*idBr)[i];
+      kd[i] = (*kdBr)[i];
+      e[i]  = (*eBr)[i];
+      t[i]  = (*tBr)[i];
     }
     for( int i = 0; i < n; ){
       int j = i;
       while( j < n && id[j] == id[i] ) j++;
-      if( nUsed_ == pool_.size() ) pool_.emplace_back();
-      Detector & d = pool_[nUsed_++];
+      if( nUsed == pool.size() ) pool.emplace_back();
+      Detector & d = pool[nUsed++];
       d.id = id[i];
       d.first = i;
       d.last = j;
@@ -353,30 +353,30 @@ private:
     return s;
   }
 
-  TTreeReader & reader_;
-  std::string p_;
-  std::vector<GenInfo> info_;
-  std::vector<std::string> kinds_;
-  int nDet_ = 0;
-  int traceMode_ = 0;
-  int traceRow_ = 0;
-  bool present_ = false;
+  TTreeReader & treeReader;
+  std::string groupPrefix;
+  std::vector<GenInfo> info;
+  std::vector<std::string> kinds;
+  int nDet = 0;
+  int traceMode = 0;
+  int traceRow = 0;
+  bool present = false;
 
-  std::unique_ptr<TTreeReaderValue<Int_t>> n_;
-  std::unique_ptr<TTreeReaderArray<Short_t>> id_;
-  std::unique_ptr<TTreeReaderArray<UChar_t>> kd_;
-  std::unique_ptr<TTreeReaderArray<Float_t>> e_;
-  std::unique_ptr<TTreeReaderArray<ULong64_t>> t_;
-  std::unique_ptr<TTreeReaderArray<UShort_t>> fineT_;
-  std::unique_ptr<TTreeReaderArray<UInt_t>> flag_;
-  std::unique_ptr<TTreeReaderArray<UShort_t>> traceLen_;
-  std::unique_ptr<TTreeReaderArray<Int_t>> trace_;
-  std::unique_ptr<TTreeReaderArray<Float_t>> fitE_, fitT_, fitRise_, fitChi2_;
+  std::unique_ptr<TTreeReaderValue<Int_t>> nBr;
+  std::unique_ptr<TTreeReaderArray<Short_t>> idBr;
+  std::unique_ptr<TTreeReaderArray<UChar_t>> kdBr;
+  std::unique_ptr<TTreeReaderArray<Float_t>> eBr;
+  std::unique_ptr<TTreeReaderArray<ULong64_t>> tBr;
+  std::unique_ptr<TTreeReaderArray<UShort_t>> fineTBr;
+  std::unique_ptr<TTreeReaderArray<UInt_t>> flagBr;
+  std::unique_ptr<TTreeReaderArray<UShort_t>> traceLenBr;
+  std::unique_ptr<TTreeReaderArray<Int_t>> traceBr;
+  std::unique_ptr<TTreeReaderArray<Float_t>> fitEBr, fitTBr, fitRiseBr, fitChi2Br;
 
-  Long64_t entry_ = -1;
-  TTree * tree_ = nullptr;
-  std::vector<Detector> pool_;
-  size_t nUsed_ = 0;
+  Long64_t curEntry = -1;
+  TTree * curTree = nullptr;
+  std::vector<Detector> pool;
+  size_t nUsed = 0;
 };
 
 #endif

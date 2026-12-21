@@ -119,36 +119,36 @@ public:
     if( mode != "e" && mode != "xf" ){ printf("\033[31m Cali: mode=e (e gain, alpha runs) or mode=xf (xf-xn, xf+xn=e, x-scale; any runs)\033[m\n"); return false; }
     if( mode == "e" ){
       try{
-        ref_ = CaliRef::Source(source);
+        ref = CaliRef::Source(source);
       }catch( const std::exception & e ){
         printf("\033[31m Cali: %s\033[m\n", e.what());
         return false;
       }
     }else if( !eTag.empty() ){
-      gainFile_ = corrFile::Path(corrDir, "correction_e_" + eTag + ".dat");
-      if( gSystem->AccessPathName(gainFile_.c_str()) ){ printf("\033[31m Cali: eTag %s: no %s\033[m\n", eTag.c_str(), gainFile_.c_str()); return false; }
+      gainFile = corrFile::Path(corrDir, "correction_e_" + eTag + ".dat");
+      if( gSystem->AccessPathName(gainFile.c_str()) ){ printf("\033[31m Cali: eTag %s: no %s\033[m\n", eTag.c_str(), gainFile.c_str()); return false; }
     }
-    chain_.reset(new TChain("gen_tree"));
+    chain.reset(new TChain("gen_tree"));
     for( auto & f : caliDetail::Split(files) ){
       if( gSystem->AccessPathName(f.c_str()) ){ printf("\033[33m Cali: %s not found: skipped\033[m\n", f.c_str()); continue; }
-      chain_->Add(f.c_str());
-      files_.push_back(f);
+      chain->Add(f.c_str());
+      runFiles.push_back(f);
     }
-    if( chain_->GetEntries() <= 0 ){ printf("\033[31m Cali: no entries\033[m\n"); return false; }
-    reader_.reset(new TTreeReader(chain_.get()));
+    if( chain->GetEntries() <= 0 ){ printf("\033[31m Cali: no entries\033[m\n"); return false; }
+    reader.reset(new TTreeReader(chain.get()));
     try{
-      arr_.reset(new ClassArray(*reader_, "array"));
+      arr.reset(new ClassArray(*reader, "array"));
     }catch( const std::exception & e ){
       printf("\033[31m Cali: %s\033[m\n", e.what());
       return false;
     }
-    if( !arr_->Present() || arr_->NDet() <= 0 ){ printf("\033[31m Cali: no array branches in the tree\033[m\n"); return false; }
+    if( !arr->Present() || arr->NDet() <= 0 ){ printf("\033[31m Cali: no array branches in the tree\033[m\n"); return false; }
     return true;
   }
 
   /// fill, then the steps of the mode on every channel
   bool Run(){
-    const int nCh = arr_->NDet();
+    const int nCh = arr->NDet();
     if( bins <= 0 ){ printf("\033[31m Cali: bins must be > 0\033[m\n"); return false; }
     if( !(eMax > 0) ) eMax = AutoEMax();
     /// the raw e is an integer ADC value: each bin holds the same whole number of channels, edges on the
@@ -157,33 +157,33 @@ public:
     bins = (int) std::ceil(eMax / width);
     eMax = (double) bins * width;
     printf("=================== Cali %s: %zu file(s), %lld entries, %d array channels, raw e 0 - %.0f in %d bins of %d ch\n",
-           mode == "e" ? "e gain" : "xf-xn, xf+xn=e, x-scale", files_.size(), chain_->GetEntries(), nCh, eMax, bins, width);
+           mode == "e" ? "e gain" : "xf-xn, xf+xn=e, x-scale", runFiles.size(), chain->GetEntries(), nCh, eMax, bins, width);
     fflush(stdout);                                /// the panel shows the progress (a pipe is block buffered)
-    cal_.reset(new ClassCali(nCh, bins, -0.5, eMax - 0.5, "cali"));
-    cal_->SetPanels(ArrayPanels());
-    if( CaliFillArray(*reader_, *arr_, *cal_, entries) <= 0 ){ printf("\033[31m Cali: no Simple() array hits\033[m\n"); return false; }
+    cal.reset(new ClassCali(nCh, bins, -0.5, eMax - 0.5, "cali"));
+    cal->SetPanels(ArrayPanels());
+    if( CaliFillArray(*reader, *arr, *cal, entries) <= 0 ){ printf("\033[31m Cali: no Simple() array hits\033[m\n"); return false; }
     if( mode == "e" ){
-      printf("e gain match to %s (%zu lines): peaks threshold %g, sigma %g bins\n", source.c_str(), ref_.levels.size(), threshold, sigma);
-      cal_->FindPeaks(threshold, sigma, ClassCali::kGaus);
-      printf("   %d / %d channels matched\n", cal_->Match(ref_), nCh);
+      printf("e gain match to %s (%zu lines): peaks threshold %g, sigma %g bins\n", source.c_str(), ref.levels.size(), threshold, sigma);
+      cal->FindPeaks(threshold, sigma, ClassCali::kGaus);
+      printf("   %d / %d channels matched\n", cal->Match(ref), nCh);
     }else{
       const char * unit = "ch (raw e)";
-      if( !gainFile_.empty() ){
-        cal_->LoadGain(gainFile_);
+      if( !gainFile.empty() ){
+        cal->LoadGain(gainFile);
         if( std::isnan(minE) ) minE = 1.5;            /// Cali_scale_x.C's cut
         unit = "MeV";
-        printf("energy cut with the gain of %s\n", gainFile_.c_str());
+        printf("energy cut with the gain of %s\n", gainFile.c_str());
       }else if( std::isnan(minE) ){
         minE = 0.05 * eMax;
       }
       printf("1. xf - xn: every event with e > %g %s, xf/e against xn/e\n", minE, unit);
       fflush(stdout);
-      printf("   %d channels\n", cal_->MatchXnToXfRatio(minE));
-      printf("2. xf + xn = e\n   %d channels\n", cal_->MatchXfXnToE());
+      printf("   %d channels\n", cal->MatchXnToXfRatio(minE));
+      printf("2. xf + xn = e\n   %d channels\n", cal->MatchXfXnToE());
       fflush(stdout);
-      printf("3. x-scale: e > %g %s\n   %d channels\n", minE, unit, cal_->ScaleX(minE));
+      printf("3. x-scale: e > %g %s\n   %d channels\n", minE, unit, cal->ScaleX(minE));
     }
-    cal_->PrintSummary();
+    cal->PrintSummary();
     return true;
   }
 
@@ -193,22 +193,22 @@ public:
 
   //--- review
   void Show(const std::string & step){
-    if( !cal_ ) return;
+    if( !cal ) return;
     const int s = caliDetail::StepOf(step);
     if( s < 0 ){ printf("show(\"e\" | \"xfxn\" | \"xfxne\" | \"x\")\n"); return; }
     if( !HasStep(s) ){ printf("\033[33m Cali: \"%s\" is not a step of this session (%s)\033[m\n", step.c_str(), StepList().c_str()); return; }
     if( gROOT->IsBatch() && !batch ){ printf(" Cali: no display: show() draws nothing\n"); return; }
-    if( s == ClassCali::kStepE ){ cal_->DrawECal(); cal_->DrawGain(); }
-    else if( s == ClassCali::kStepXfXn ) cal_->DrawXfXn();
-    else if( s == ClassCali::kStepXfXnE ) cal_->DrawXfXnE();
-    else cal_->DrawScaleX();
-    shown_[s] = true;
+    if( s == ClassCali::kStepE ){ cal->DrawECal(); cal->DrawGain(); }
+    else if( s == ClassCali::kStepXfXn ) cal->DrawXfXn();
+    else if( s == ClassCali::kStepXfXnE ) cal->DrawXfXnE();
+    else cal->DrawScaleX();
+    shown[s] = true;
   }
 
   //--- fix one channel
   void Redo(int ch, const std::string & step, const std::string & options){
-    if( !cal_ ) return;
-    if( ch < 0 || ch >= cal_->NCh() ){ printf("\033[31m redo: detector %d: 0 - %d\033[m\n", ch, cal_->NCh() - 1); return; }
+    if( !cal ) return;
+    if( ch < 0 || ch >= cal->NCh() ){ printf("\033[31m redo: detector %d: 0 - %d\033[m\n", ch, cal->NCh() - 1); return; }
     const int s = caliDetail::StepOf(step);
     if( s < 0 || !HasStep(s) ){ printf("\033[31m redo: step \"%s\": this session has %s\033[m\n", step.c_str(), StepList().c_str()); return; }
     auto o = caliDetail::Options(options);
@@ -225,50 +225,50 @@ public:
         return;
       }
     }
-    if( cal_->Skipped(ch) ) Unskip(ch);
+    if( cal->Skipped(ch) ) Unskip(ch);
     if( s == ClassCali::kStepE ){
       if( o.count("peaks") ){
         std::vector<double> p;
         for( auto & w : caliDetail::Split(o["peaks"], " ;") ) p.push_back(atof(w.c_str()));
-        cal_->SetPeaks(ch, p);
+        cal->SetPeaks(ch, p);
       }else{
-        cal_->FindPeaksCh(ch, num("threshold"), num("sigma"), ClassCali::kGaus);
+        cal->FindPeaksCh(ch, num("threshold"), num("sigma"), ClassCali::kGaus);
       }
-      cal_->MatchCh(ch, num("tol"));
+      cal->MatchCh(ch, num("tol"));
     }else if( s == ClassCali::kStepXfXn ){
-      cal_->MatchXnToXfRatioCh(ch, num("minE"), num("nsigma"));
-      cal_->Redo(ch, ClassCali::kStepXfXnE);
+      cal->MatchXnToXfRatioCh(ch, num("minE"), num("nsigma"));
+      cal->Redo(ch, ClassCali::kStepXfXnE);
     }else if( s == ClassCali::kStepXfXnE ){
-      cal_->MatchXfXnToECh(ch, num("nsigma"));
-      cal_->Redo(ch, ClassCali::kStepX);
+      cal->MatchXfXnToECh(ch, num("nsigma"));
+      cal->Redo(ch, ClassCali::kStepX);
     }else{
-      if( o.count("peak") ) cal_->ScaleXAt(ch, num("peak"), num("width"));
-      else cal_->ScaleXCh(ch, num("threshold"), num("width"));
+      if( o.count("peak") ) cal->ScaleXAt(ch, num("peak"), num("width"));
+      else cal->ScaleXCh(ch, num("threshold"), num("width"));
     }
-    cal_->PrintCh(ch);
+    cal->PrintCh(ch);
     Refresh(ch, s);
   }
   void Skip(int ch, bool skip){
-    if( !cal_ ) return;
-    if( ch < 0 || ch >= cal_->NCh() ){ printf("\033[31m skip: detector %d: 0 - %d\033[m\n", ch, cal_->NCh() - 1); return; }
-    if( skip ) cal_->Skip(ch, true);
+    if( !cal ) return;
+    if( ch < 0 || ch >= cal->NCh() ){ printf("\033[31m skip: detector %d: 0 - %d\033[m\n", ch, cal->NCh() - 1); return; }
+    if( skip ) cal->Skip(ch, true);
     else Unskip(ch);
-    cal_->PrintCh(ch);
-    for( int s = 0; s < 4; s++ ) if( shown_[s] ) Show(std::vector<std::string>{"e", "xfxn", "xfxne", "x"}[s]);
+    cal->PrintCh(ch);
+    for( int s = 0; s < 4; s++ ) if( shown[s] ) Show(std::vector<std::string>{"e", "xfxn", "xfxne", "x"}[s]);
   }
-  void Summary(){ if( cal_ ) cal_->PrintSummary(); }
+  void Summary(){ if( cal ) cal->PrintSummary(); }
   /// keepPrev: a replaced file is kept as <name>.prev; false (the panel's Save): overwritten, old .prev deleted.
   /// step: "" = every file of the mode; else one step's file only ("e" | "xfxn" | "xfxne" | "x"), or several
   /// joined by '+' ("xfxn+x"): each step is saved on its own.
   std::vector<std::string> Save(bool keepPrev = true, const std::string & step = ""){
-    if( !cal_ ) return {};
+    if( !cal ) return {};
     std::vector<int> steps;
     if( step.empty() ){
       steps.push_back(-1);
     }else{
       for( auto & t : caliDetail::Split(step, "+ ") ){
         const int s = caliDetail::StepOf(t);
-        if( s < 0 || !HasStep(s) || !cal_->StepDone(s) ){
+        if( s < 0 || !HasStep(s) || !cal->StepDone(s) ){
           printf("\033[31m Cali: save(\"%s\"): not a step of this session (%s); nothing written\033[m\n", t.c_str(), StepList().c_str());
           return {};
         }
@@ -277,7 +277,7 @@ public:
     }
     std::vector<std::string> out;
     for( int s : steps ){
-      const auto bad = cal_->Failed(s);
+      const auto bad = cal->Failed(s);
       if( !bad.empty() ){
         std::string list;
         for( int c : bad ) list += " " + std::to_string(c);
@@ -286,7 +286,7 @@ public:
                list.c_str(), what.c_str());
       }
       /// mode e: the e file only (no step 2 - 4 run); xf: no tag, so not the e file
-      for( auto & f : cal_->Save("e", corrDir, keepPrev, s) ) out.push_back(f);
+      for( auto & f : cal->Save("e", corrDir, keepPrev, s) ) out.push_back(f);
     }
     return out;
   }
@@ -296,12 +296,12 @@ public:
   }
   /// batch: the review canvases of the mode to PNG in pngDir
   void SavePNG(){
-    if( pngDir.empty() || !cal_ ) return;
+    if( pngDir.empty() || !cal ) return;
     gSystem->mkdir(pngDir.c_str(), true);
     std::vector<TCanvas *> cs;
     auto add = [&](const std::vector<TCanvas *> & v){ cs.insert(cs.end(), v.begin(), v.end()); };
-    if( mode == "e" ){ add(cal_->DrawPeaks()); add(cal_->DrawECal()); cs.push_back(cal_->DrawGain()); }
-    else { add(cal_->DrawXfXn()); add(cal_->DrawXfXnE()); add(cal_->DrawScaleX()); }
+    if( mode == "e" ){ add(cal->DrawPeaks()); add(cal->DrawECal()); cs.push_back(cal->DrawGain()); }
+    else { add(cal->DrawXfXn()); add(cal->DrawXfXnE()); add(cal->DrawScaleX()); }
     for( TCanvas * c : cs ) c->SaveAs((pngDir + "/" + c->GetName() + ".png").c_str());   /// cali_<what>[_<array>].png
     printf(" Cali: %zu PNGs in %s\n", cs.size(), pngDir.c_str());
   }
@@ -333,7 +333,7 @@ public:
     return out;
   }
 
-  ClassCali * Cali(){ return cal_.get(); }
+  ClassCali * Cali(){ return cal.get(); }
   bool Batch() const { return batch; }
   std::string StepList() const {
     std::string out;
@@ -345,36 +345,36 @@ private:
   /// the raw e of the top line + 15 %: the 99.5 % point of the first 200 k Simple() e hits
   double AutoEMax(){
     std::vector<float> e;
-    reader_->Restart();
+    reader->Restart();
     long long n = 0;
-    while( reader_->Next() && n < 200000 ){
-      for( auto & d : arr_->Detectors() ) if( d.Simple() ){ const double v = d.Best().E(); if( v > 0 ) e.push_back(v); }
+    while( reader->Next() && n < 200000 ){
+      for( auto & d : arr->Detectors() ) if( d.Simple() ){ const double v = d.Best().E(); if( v > 0 ) e.push_back(v); }
       n++;
     }
-    reader_->Restart();
+    reader->Restart();
     if( e.empty() ) return 65536;
     std::sort(e.begin(), e.end());
     return std::ceil(1.15 * e[(size_t) (0.995 * (e.size() - 1))]);
   }
   /// back from skip: Skip() cleared the channel's gain, so a loaded one is loaded again first
   void Unskip(int ch){
-    if( !gainFile_.empty() ) cal_->LoadGain(gainFile_);
-    cal_->Skip(ch, false);
+    if( !gainFile.empty() ) cal->LoadGain(gainFile);
+    cal->Skip(ch, false);
   }
   void Refresh(int ch, int step){
     if( batch || gROOT->IsBatch() ) return;
-    for( int s = 0; s < 4; s++ ) if( shown_[s] ) Show(std::vector<std::string>{"e", "xfxn", "xfxne", "x"}[s]);
-    cal_->DrawCh(ch, step);
+    for( int s = 0; s < 4; s++ ) if( shown[s] ) Show(std::vector<std::string>{"e", "xfxn", "xfxne", "x"}[s]);
+    cal->DrawCh(ch, step);
   }
 
-  CaliRef ref_;
-  std::string gainFile_;
-  std::vector<std::string> files_;
-  std::unique_ptr<TChain> chain_;
-  std::unique_ptr<TTreeReader> reader_;
-  std::unique_ptr<ClassArray> arr_;
-  std::unique_ptr<ClassCali> cal_;
-  bool shown_[4] = {false, false, false, false};
+  CaliRef ref;
+  std::string gainFile;
+  std::vector<std::string> runFiles;
+  std::unique_ptr<TChain> chain;
+  std::unique_ptr<TTreeReader> reader;
+  std::unique_ptr<ClassArray> arr;
+  std::unique_ptr<ClassCali> cal;
+  bool shown[4] = {false, false, false, false};
 };
 
 inline CaliSession * gCali = nullptr;

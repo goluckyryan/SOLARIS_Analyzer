@@ -25,7 +25,7 @@
 //output e, z, Ex, thetaCM, etc
 //======================================================= 
 
-struct trajectory{
+struct Trajectory{
   double theta, phi;
   double vt, vp; // tranvser and perpendicular velocity
   double rho;    // orbit radius
@@ -130,8 +130,8 @@ public:
   double GetBField()    const {return detGeo.Bfield;}
   double GetDetRadius() const {return array.detPerpDist;}
 
-  trajectory GetTrajectory_b() const {return orbitb;}
-  trajectory GetTrajectory_B() const {return orbitB;}
+  Trajectory GetTrajectory_b() const {return orbitb;}
+  Trajectory GetTrajectory_B() const {return orbitB;}
   
   DetGeo GetDetectorGeometry() const {return detGeo;}
   Array GetArrayGeometry()     const {return array;}
@@ -148,7 +148,7 @@ private:
   Array array;
   Auxillary aux;
   
-  trajectory orbitb, orbitB;
+  Trajectory orbitb, orbitB;
   
   double e,detX ; ///energy of light recoil, position X
   double rhoHit;  /// radius of particle-b hit on recoil detector

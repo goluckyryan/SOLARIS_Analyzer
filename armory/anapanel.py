@@ -10,7 +10,7 @@ The panel only sets things up and runs commands; the physics stays in C++/ROOT:
     --e-tag <Monitor's e corr.>`. A session runs in the ROOT tab (review buttons show the calibrated
     histograms of its steps; redo one detector with other settings, skip it; Save writes its files, which the
     Monitor group then uses); with "batch (PNG)": PNGs in root_data/cali_<e|xf>_runXXX, nothing written.
-  - Monitor: the corrections (e gain match tag or none, xf-xn, xf+xn = e, x-scale, rdt gain match tag or none)
+  - Monitor: the corrections (e gain match tag or none, xf-xn, xf+xn = e, x-scale)
     ->  `Solaris monitor RUNS ...` (ROOT canvases),
     `--batch` (PNGs + mon_*.root), `--online` (follow the run being recorded; with "follow latest" the
     session moves to a new run when the DAQ starts one).
@@ -602,12 +602,8 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         ml.setVerticalSpacing(4)
         self.eTag = QtWidgets.QComboBox()
         self.eTag.setToolTip("e gain match correction_e_<tag>.dat; none = raw e")
-        self.rdtTag = QtWidgets.QComboBox()
-        self.rdtTag.setToolTip("recoil gain match correction_rdt_<tag>.dat; none = raw")
         ml.addWidget(QtWidgets.QLabel("e corr."), 0, 0)
         ml.addWidget(self.eTag, 0, 1)
-        ml.addWidget(QtWidgets.QLabel("rdt corr."), 0, 2)
-        ml.addWidget(self.rdtTag, 0, 3)
         self.fixedCorr = {}
         ml.addWidget(QtWidgets.QLabel("array corr."), 1, 0)
         fr = QtWidgets.QHBoxLayout()                 # side by side
@@ -640,8 +636,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.editBtn = QtWidgets.QPushButton("Edit Monitor.C")
         self.editBtn.clicked.connect(self.edit_monitor)
         self.rdtCutBtn = QtWidgets.QPushButton("Recoil cuts")
-        self.rdtCutBtn.setToolTip("draw the recoil dE-E cuts (one per telescope) on the runs picked, with the rdt corr. "
-                                  "above, for the recoil-cut channel -> working/rdtCuts.root, set as its recoil cut "
+        self.rdtCutBtn.setToolTip("draw the recoil dE-E cuts (one per telescope) on the runs picked, for the recoil-cut channel -> working/rdtCuts.root, set as its recoil cut "
                                   "(Solaris rdtcut --channel)")
         self.rdtCutBtn.clicked.connect(self.do_rdtcut)
         mb.addWidget(self.processBtn)
@@ -678,7 +673,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
 
         for w in (self.window, self.threads, self.jobs, self.every):
             w.valueChanged.connect(self._changed)
-        for w in (self.trace, self.eTag, self.rdtTag, self.caliSource):
+        for w in (self.trace, self.eTag, self.caliSource):
             w.currentIndexChanged.connect(self._changed)
         self.caliThr.valueChanged.connect(self._changed)
         self.caliBatch.toggled.connect(lambda *_: self._update_buttons())
@@ -716,7 +711,6 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.caliSource.setCurrentIndex(max(0, self.caliSource.findData(c["source"])))
         self.caliThr.setValue(float(c["threshold"]))
         self._fill_tags(self.eTag, "e", m["eTag"])
-        self._fill_tags(self.rdtTag, "rdt", m["rdtTag"])
         for key, cb in self.fixedCorr.items():
             cb.setChecked(bool(m[key]))
         self.recoilCuts = dict(m["recoilCuts"])
@@ -788,7 +782,6 @@ class AnalysisPanel(QtWidgets.QMainWindow):
                       "threads": self.threads.value(), "jobs": self.jobs.value()},
             "monitor": {"eTag": self.eTag.currentData() or "none",
                         **{k: cb.isChecked() for k, cb in self.fixedCorr.items()},
-                        "rdtTag": self.rdtTag.currentData() or "none",
                         "onlineEverySec": float(self.every.value()),
                         "recoilCuts": dict(self.recoilCuts)},
             "cali": {"source": self.caliSource.currentData(), "threshold": float(self.caliThr.value())},
@@ -877,7 +870,6 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             return
         self._update_header()
         self._fill_tags(self.eTag, "e", self.eTag.currentData() or self.conf["monitor"]["eTag"])
-        self._fill_tags(self.rdtTag, "rdt", self.rdtTag.currentData() or self.conf["monitor"]["rdtTag"])
         self._fill_cut_widgets()
         self._update_corr_files()
         self.refreshBtn.setEnabled(False)
@@ -1199,7 +1191,6 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         a = ["--e-tag", self.eTag.currentData() or "none"]
         for k, cb in self.fixedCorr.items():
             a.append(f"--{'' if cb.isChecked() else 'no-'}{FIXED_FLAG[k]}")
-        a += ["--rdt-tag", self.rdtTag.currentData() or "none"]
         if self.force.isChecked():
             a.append("--force")
         if self.noDownload.isChecked():
@@ -1240,7 +1231,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             return
         self.save_settings()
         self.tabs.setCurrentWidget(self.buildLog)
-        a = ["rdtcut", *runs, "--rdt-tag", self.rdtTag.currentData() or "none"]
+        a = ["rdtcut", *runs]
         if self.cutChan.currentData():
             a += ["--channel", self.cutChan.currentData()]
         self.buildLog.start(solaris_cmd(*a))
@@ -1329,7 +1320,6 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         m = re.fullmatch(r"correction_e_(.+)\.dat", name)
         if m:
             self._fill_tags(self.eTag, "e", m.group(1))
-            self._fill_tags(self.rdtTag, "rdt", self.rdtTag.currentData() or "none")
         for key, label, fixed in FIXED_CORR:
             if name == fixed:
                 self.fixedCorr[key].setChecked(True)

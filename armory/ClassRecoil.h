@@ -20,11 +20,8 @@
 /// Best(window): per sector, the pair with both sides if any, then the smallest |t_dE - t_E|, then the
 /// largest E.
 ///
-/// Calibration: LoadCorrections(dir, tag) reads the gain match correction_rdt_<tag>.dat (ClassCali::Save,
-/// "1/a1  a0" per ID): cal = a1 raw + a0. No tag: the only correction_rdt_*.dat; several = a warning and
-/// none. Without a file (or an ID past its end) the calibrated value is the raw one.
+/// The recoil values are raw (no gain match).
 
-#include <fstream>
 #include <map>
 #include <vector>
 
@@ -46,9 +43,6 @@ struct RecoilPair {
   /// the pair's time: E's, else dE's
   ULong64_t T() const { return HasE() ? TE() : TDE(); }
   inline double Dt() const;               /// t_dE - t_E [ns]; NaN when a side is missing
-  /// with the loaded gain match (ClassRecoil::LoadCorrections)
-  inline double ECal() const;
-  inline double DECal() const;
   /// E + dE (raw); NaN when a side is missing
   double Total() const { return E() + DE(); }
 };
@@ -59,32 +53,6 @@ public:
 
   /// number of telescopes: NDet / 2, rounded up
   int NSector() const { return (NDet() + 1) / 2; }
-
-  //--- calibration
-  /// Loads correction_rdt_<tag>.dat from dir ("" = current directory). Returns false (and the values stay
-  /// raw) when no file is found or it has no rows. File() = the file used.
-  bool LoadCorrections(const std::string & dir = "", const std::string & tag = ""){
-    std::string why;
-    file_ = corrFile::Find(dir, "rdt", tag, "", why);
-    gain_.clear();
-    if( file_.empty() && why == "none" ){ printf(" %s gain match: none: values are raw\n", Prefix().c_str()); return false; }
-    if( file_.empty() ){ printf("\033[1;33m %s gain match: none (%s): values are raw\033[m\n", Prefix().c_str(), why.c_str()); return false; }
-    gain_ = corrFile::ReadGain(file_);
-    printf(" %s gain match: %s, %zu rows\n", Prefix().c_str(), file_.c_str(), gain_.size());
-    if( !gain_.empty() && (int) gain_.size() < NDet() )
-      printf("\033[1;33m    %zu rows < %d detectors: raw for ID %zu and above\033[m\n", gain_.size(), NDet(), gain_.size());
-    if( gain_.empty() ) file_.clear();
-    return !gain_.empty();
-  }
-  /// gain per ID, (a0, a1): cal = a1 raw + a0
-  void SetGain(const std::vector<std::pair<double, double>> & g){ gain_ = g; file_.clear(); }
-  const std::string & File() const { return file_; }
-  /// calibrated value of a raw one from detector id
-  double Cal(int id, double raw) const {
-    return (id >= 0 && id < (int) gain_.size()) ? gain_[id].second * raw + gain_[id].first : raw;
-  }
-  /// calibrated energy of hit i of the current entry
-  double ECal(int i){ return Cal(ID(i), E(i)); }
 
   std::vector<RecoilPair> Telescopes(double windowNs = -1){
     Update();
@@ -132,8 +100,6 @@ public:
   }
 
 private:
-  std::vector<std::pair<double, double>> gain_;
-  std::string file_;
   friend struct RecoilPair;
 };
 
@@ -142,7 +108,5 @@ inline float RecoilPair::DE() const { return iDE >= 0 ? r->e[iDE] : NAN; }
 inline ULong64_t RecoilPair::TE()  const { return iE  >= 0 ? r->t[iE]  : 0; }
 inline ULong64_t RecoilPair::TDE() const { return iDE >= 0 ? r->t[iDE] : 0; }
 inline double RecoilPair::Dt() const { return (iE >= 0 && iDE >= 0) ? (double) r->t[iDE] - (double) r->t[iE] : NAN; }
-inline double RecoilPair::ECal()  const { return r->Cal(2 * sector, E()); }
-inline double RecoilPair::DECal() const { return r->Cal(2 * sector + 1, DE()); }
 
 #endif

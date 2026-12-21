@@ -7,7 +7,7 @@ type is an error (the file is edited by hand, and written by the panel).
       "type": "analysis",
       "build":   { "windowNs": 100, "trace": "none", "threads": 0, "jobs": 1 },
       "monitor": { "eTag": "none", "xfxnCorr": true, "xfxneCorr": true, "xScaleCorr": true,
-                   "rdtTag": "none", "onlineEverySec": 30,
+                   "onlineEverySec": 30,
                    "ranges": {...}, "gates": {...}, "beamAtMidTarget": true,
                    "recoilCuts": { "16N(d,p)17N": "rdtCuts.root:cut_dp" } },
       "cali":    { "source": "228Th", "threshold": 0.05 },
@@ -43,10 +43,10 @@ FILE_NAME = "analysis.jsonc"
 DEFAULTS = {
     "build": {"windowNs": 100, "trace": "none", "threads": 0, "jobs": 1},
     "monitor": {"eTag": "none", "xfxnCorr": True, "xfxneCorr": True, "xScaleCorr": True,
-                "rdtTag": "none", "onlineEverySec": 30.0,
-                "ranges": {"rawE": [0, 3000], "eCal": [0, 10], "rdtE": [0, 8000], "rdtDE": [0, 8000],
-                           "thetaCM": [0, 50], "coinTime": [-200, 200],
-                           "ex": {"binKeV": 100.0, "min": -2.0, "max": 10.0}},
+                "onlineEverySec": 30.0,
+                "ranges": {"rawE": [400, 0, 3000], "eCal": [400, 0, 10], "rdtE": [500, 0, 8000],
+                           "rdtDE": [500, 0, 8000], "thetaCM": [200, 0, 50], "coinTime": [400, -200, 200],
+                           "ex": [100, -2, 10]},
                 "gates": {"timeGateOn": True, "time": [-50, 50], "eCal": [0.5, 20], "x": 0.9, "thetaCM": 10.0,
                           "skipDetID": [], "simpleOnly": False},
                 "beamAtMidTarget": True,
@@ -177,18 +177,18 @@ def load(repo):
         raise Error(f'{p}: "build.trace" must be one of {", ".join(TRACE_MODES)}')
     if b["threads"] < 0 or b["jobs"] < 1:
         raise Error(f'{p}: "build.threads" must be >= 0 (0 = all cores), "build.jobs" >= 1')
-    for k in ("eTag", "rdtTag"):
-        if not m[k] or any(c in m[k] for c in " ,/\\\"'"):
-            raise Error(f'{p}: "monitor.{k}" must be "none" or a tag (correction_<e|rdt>_<tag>.dat), '
-                        f'without spaces, commas, quotes or /')
+    if not m["eTag"] or any(c in m["eTag"] for c in " ,/\\\"'"):
+        raise Error(f'{p}: "monitor.eTag" must be "none" or a tag (correction_e_<tag>.dat), '
+                    f'without spaces, commas, quotes or /')
     if not m["onlineEverySec"] > 0:
         raise Error(f'{p}: "monitor.onlineEverySec" must be > 0')
-    for k, (lo, hi) in ((k, v) for k, v in m["ranges"].items() if k != "ex"):
+    for k, (n, lo, hi) in m["ranges"].items():
+        if k == "ex" and not n > 0:
+            raise Error(f'{p}: "monitor.ranges.ex" is [bin keV, min, max]: the bin must be > 0')
+        if k != "ex" and not (n >= 1 and float(n).is_integer()):
+            raise Error(f'{p}: "monitor.ranges.{k}" is [nBin, min, max]: nBin must be a whole number >= 1')
         if not lo < hi:
-            raise Error(f'{p}: "monitor.ranges.{k}" must be [low, high] with low < high')
-    ex = m["ranges"]["ex"]
-    if not (ex["binKeV"] > 0 and ex["min"] < ex["max"]):
-        raise Error(f'{p}: "monitor.ranges.ex" needs binKeV > 0 and min < max')
+            raise Error(f'{p}: "monitor.ranges.{k}" needs min < max')
     g = m["gates"]
     for k in ("time", "eCal"):
         if not g[k][0] < g[k][1]:
@@ -221,16 +221,15 @@ TEMPLATE = """\
     "xfxnCorr": true,       // xf-xn correction, correction_xf_xn.dat
     "xfxneCorr": true,      // xf+xn = e correction, correction_xfxn_e.dat
     "xScaleCorr": true,     // x-scale correction, correction_scaleX.dat
-    "rdtTag": "none",       // recoil gain match correction_rdt_<rdtTag>.dat; "none" = raw
     "onlineEverySec": 30,   // --online: download + rebuild the current run every N s
-    "ranges": {             // histogram ranges
-      "rawE": [0, 3000],        // e, xf, xn [ch]
-      "eCal": [0, 10],          // eCal [MeV], E-z
-      "rdtE": [0, 8000],        // recoil E (calibrated with correction_rdt_*.dat, else raw)
-      "rdtDE": [0, 8000],       // recoil dE
-      "thetaCM": [0, 50],       // deg
-      "coinTime": [-200, 200],  // t_recoil - t_e [ns]
-      "ex": { "binKeV": 100, "min": -2, "max": 10 }   // Ex [MeV]
+    "ranges": {             // histograms: [nBin, min, max] (nBin for the 1D and 2D axes of that quantity)
+      "rawE": [400, 0, 3000],       // e, xf, xn [ch]
+      "eCal": [400, 0, 10],         // eCal [MeV], E-z
+      "rdtE": [500, 0, 8000],       // recoil E (raw)
+      "rdtDE": [500, 0, 8000],      // recoil dE
+      "thetaCM": [200, 0, 50],      // deg
+      "coinTime": [400, -200, 200], // t_recoil - t_e [ns]
+      "ex": [100, -2, 10]           // Ex: [bin keV, min MeV, max MeV]
     },
     "gates": {
       "timeGateOn": true,

@@ -81,7 +81,7 @@ usage: {C}Solaris <command> [options]{N}        {C}Solaris help <command>{N}   f
                                             download (when the DAQ answers), then SolBuilder for each run
                                             not up to date; RUN = 42, 40-45, last, @group (analysis.jsonc
                                             runGroups; a unique start of the name), !45 or ^45 = leave out
-  {C}monitor{N} [RUN...] [--e-tag T|none] [--rdt-tag T|none] [--[no-]xfxn] [--[no-]xfxne] [--[no-]xscale]
+  {C}monitor{N} [RUN...] [--e-tag T|none] [--[no-]xfxn] [--[no-]xfxne] [--[no-]xscale]
        [--recoil-cut NAME=SPEC ...] [--batch | --online [--every S]] [--force | --no-build]
                                             build what is missing, then ROOT with working/Monitor.C on the
                                             runs chained (default: last); --online follows the run being recorded
@@ -90,7 +90,7 @@ usage: {C}Solaris <command> [options]{N}        {C}Solaris help <command>{N}   f
   {C}cali xf{N} RUN... [--e-tag T|none] [--min-e E] [--batch [--save [xfxn|xfxne|x ...]]]
                                             xf-xn, xf+xn = e, x-scale on any runs; both: review at the
                                             ROOT prompt, redo / skip a detector, save()
-  {C}rdtcut{N} RUN... [--channel NAME] [--rdt-tag T|none] [-o FILE] [--name N]
+  {C}rdtcut{N} RUN... [--channel NAME] [-o FILE] [--name N]
                                             draw the recoil dE-E cuts (one per telescope) on the runs ->
                                             working/rdtCuts.root; --channel: set in analysis.jsonc recoilCuts
   {C}runs{N} [RUN...]                              the run table (files, size, minutes, state, groups, DAQ
@@ -295,13 +295,13 @@ def _build(repo, runs, conf, args, log=print):
     return res, good
 
 
-CORR_KEYS = ("eTag", "xfxnCorr", "xfxneCorr", "xScaleCorr", "rdtTag")
+CORR_KEYS = ("eTag", "xfxnCorr", "xfxneCorr", "xScaleCorr")
 
 
 def _corrections(conf, args):
     """the correction choices: analysis.jsonc "monitor", command-line options win"""
     m = conf["monitor"]
-    given = {"eTag": getattr(args, "e_tag", None), "rdtTag": getattr(args, "rdt_tag", None),
+    given = {"eTag": getattr(args, "e_tag", None),
              "xfxnCorr": getattr(args, "xfxn", None), "xfxneCorr": getattr(args, "xfxne", None),
              "xScaleCorr": getattr(args, "xscale", None)}
     return {k: m[k] if given[k] is None else given[k] for k in CORR_KEYS}
@@ -406,10 +406,9 @@ def cmd_monitor(args):
     try:
         conf = anaconf.load(repo)
         corr = _corrections(conf, args)
-        for k, stem in (("eTag", "e"), ("rdtTag", "rdt")):
-            f = repo / "working" / f"correction_{stem}_{corr[k]}.dat"
-            if corr[k] != "none" and not f.is_file():
-                raise pipeline.PipelineError(f"{k} {corr[k]}: no working/{f.name} (use a tag of a file there, or none)")
+        f = repo / "working" / f"correction_e_{corr['eTag']}.dat"
+        if corr["eTag"] != "none" and not f.is_file():
+            raise pipeline.PipelineError(f"eTag {corr['eTag']}: no working/{f.name} (use a tag of a file there, or none)")
         last = _last_run(repo)
         runs = pipeline.parse_runs(args.runs or ["last"], last, conf["runGroups"])
         if args.online and len(runs) != 1:
@@ -562,10 +561,6 @@ def cmd_rdtcut(args):
         return 1
     try:
         conf = anaconf.load(repo)
-        tag = args.rdt_tag if args.rdt_tag is not None else conf["monitor"]["rdtTag"]
-        if tag not in ("", "none") and not (repo / "working" / f"correction_rdt_{tag}.dat").is_file():
-            raise pipeline.PipelineError(f"rdt tag {tag}: no working/correction_rdt_{tag}.dat (a tag of a file there, "
-                                         f"or none: raw values)")
         runs = pipeline.parse_runs(args.runs, _last_run(repo), conf["runGroups"])
         if args.no_build:
             good = [r for r in runs if pipeline.gen_path(repo, r).is_file()]
@@ -581,7 +576,7 @@ def cmd_rdtcut(args):
         print(f"{RED}ERR{NC} {e}")
         return 1
     cmd = [sys.executable, str(repo / "armory" / "rdtcut.py"), *[str(pipeline.gen_path(repo, r)) for r in good],
-           "-o", args.output, "--rdt-tag", tag or "none"]
+           "-o", args.output]
     if args.name:
         cmd += ["--name", args.name]
     if args.channel:
@@ -899,7 +894,6 @@ def build_parser():
     p.add_argument("--xfxn", action=argparse.BooleanOptionalAction, help="xf-xn correction, correction_xf_xn.dat")
     p.add_argument("--xfxne", action=argparse.BooleanOptionalAction, help="xf+xn = e correction, correction_xfxn_e.dat")
     p.add_argument("--xscale", action=argparse.BooleanOptionalAction, help="x-scale correction, correction_scaleX.dat")
-    p.add_argument("--rdt-tag", metavar="T", help="recoil gain match correction_rdt_<T>.dat; none = raw")
     p.add_argument("--recoil-cut", action="append", metavar="NAME=SPEC",
                    help="the recoil cut of one config.jsonc channel, instead of analysis.jsonc monitor.recoilCuts "
                         "(repeatable): SPEC = file.root:name, file.root (its cutList), none (no recoil requirement), "
@@ -960,12 +954,10 @@ def build_parser():
                        description="Builds the runs that are missing or out of date (as `Solaris run`), then the cut "
                                    "window (armory/rdtcut.py, ported from digios RDTCutCreator.py) in working/: one "
                                    "cut per dE-E telescope, on the E-dE pairs exactly as the Monitor makes them "
-                                   "(ClassRecoil::Best, the rdt gain match). Saved as a TObjArray of TCutG, one per "
+                                   "(ClassRecoil::Best, raw values). Saved as a TObjArray of TCutG, one per "
                                    "sector, under --name in the -o file (other objects in it kept). With --channel, "
                                    "analysis.jsonc monitor.recoilCuts[channel] is set to it, so the Monitor uses it.")
     p.add_argument("runs", nargs="+", metavar="RUN", help="run numbers, ranges, 'last' or @group")
-    p.add_argument("--rdt-tag", metavar="T", help="recoil gain match correction_rdt_<T>.dat; none = raw "
-                                                  "(default analysis.jsonc monitor.rdtTag)")
     p.add_argument("--channel", metavar="NAME", help="the config.jsonc channel (e.g. \"16N(d,p)17N\"; without the beam's "
                                                      "[Ex] = every beam): set in analysis.jsonc monitor.recoilCuts")
     p.add_argument("-o", "--output", default="rdtCuts.root", help="cut file in working/ (default rdtCuts.root)")

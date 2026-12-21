@@ -149,44 +149,44 @@ public:
   };
   enum Step { kStepE = 0, kStepXfXn = 1, kStepXfXnE = 2, kStepX = 3 };
 
-  ClassCali(int nCh, int nBin, double eMin, double eMax, const std::string & name = "cali")
-    : nCh_(nCh), nBin_(nBin), eMin_(eMin), eMax_(eMax), name_(name) {
+  ClassCali(int numCh, int numBin, double eLow, double eHigh, const std::string & caliName = "cali")
+    : nCh(numCh), nBin(numBin), eMin(eLow), eMax(eHigh), name(caliName) {
     if( nCh <= 0 || nBin <= 0 || eMax <= eMin ) throw std::runtime_error("ClassCali: nCh, nBin > 0 and eMax > eMin");
     for( int i = 0; i < nCh; i++ ){
       TH1F * h = new TH1F(Form("%s_e%d", name.c_str(), i), Form("%s ch %d;raw e [ch];count", name.c_str(), i), nBin, eMin, eMax);
       h->SetDirectory(nullptr);
-      hist_.push_back(h);
+      hist.push_back(h);
     }
-    peaks_.resize(nCh); heights_.resize(nCh);
-    gain_.resize(nCh); xnxf_.resize(nCh); xfxne_.resize(nCh); xs_.resize(nCh);
-    skip_.assign(nCh, false);
-    data_.resize(nCh);
-    xnCorr_.assign(nCh, 1.0);
+    chPeaks.resize(nCh); chHeights.resize(nCh);
+    gain.resize(nCh); xnxf.resize(nCh); xfxne.resize(nCh); xs.resize(nCh);
+    skipped.assign(nCh, false);
+    data.resize(nCh);
+    xnCorr.assign(nCh, 1.0);
   }
-  ~ClassCali(){ for( auto h : hist_ ) delete h; for( auto & kv : xh_ ) delete kv.second; }
+  ~ClassCali(){ for( auto h : hist ) delete h; for( auto & kv : xh ) delete kv.second; }
   ClassCali(const ClassCali &) = delete;
   ClassCali & operator=(const ClassCali &) = delete;
 
-  int NCh() const { return nCh_; }
-  TH1F * Hist(int ch){ return hist_.at(ch); }
+  int NCh() const { return nCh; }
+  TH1F * Hist(int ch){ return hist.at(ch); }
 
   //--- filling
   /// gain match only
   void Fill(int ch, double e){
-    if( ch < 0 || ch >= nCh_ || !std::isfinite(e) ) return;
-    hist_[ch]->Fill(e);
+    if( ch < 0 || ch >= nCh || !std::isfinite(e) ) return;
+    hist[ch]->Fill(e);
   }
   /// gain match + the xf/xn steps (xf, xn may be NaN: then only e is used)
   void Fill(int ch, double e, double xf, double xn){
-    if( ch < 0 || ch >= nCh_ || !std::isfinite(e) ) return;
-    hist_[ch]->Fill(e);
-    if( std::isfinite(xf) && std::isfinite(xn) ) data_[ch].push_back({(float) e, (float) xf, (float) xn});
+    if( ch < 0 || ch >= nCh || !std::isfinite(e) ) return;
+    hist[ch]->Fill(e);
+    if( std::isfinite(xf) && std::isfinite(xn) ) data[ch].push_back({(float) e, (float) xf, (float) xn});
   }
   /// events with xf and xn kept for channel ch
-  size_t NData(int ch) const { return data_.at(ch).size(); }
+  size_t NData(int ch) const { return data.at(ch).size(); }
   void Reset(){
-    for( auto h : hist_ ) h->Reset();
-    for( auto & d : data_ ) d.clear();
+    for( auto h : hist ) h->Reset();
+    for( auto & d : data ) d.clear();
   }
 
   //--- 1. gain match
@@ -194,19 +194,19 @@ public:
   /// peak) as TSpectrum::Search. Returns the number of channels with at least one peak. The settings are
   /// kept as the defaults of FindPeaksCh (a redo of one channel).
   int FindPeaks(double threshold = 0.2, double sigma = 3, int method = kTSpectrum, int maxPeaks = 20){
-    thr_ = threshold; sig_ = sigma; method_ = method; maxPeaks_ = maxPeaks;
+    last.thr = threshold; last.sig = sigma; last.method = method; last.maxPeaks = maxPeaks;
     int nWith = 0;
-    for( int i = 0; i < nCh_; i++ ) nWith += FindPeaksCh(i, threshold, sigma, method, maxPeaks);
+    for( int i = 0; i < nCh; i++ ) nWith += FindPeaksCh(i, threshold, sigma, method, maxPeaks);
     return nWith;
   }
   /// the peaks of one channel (NAN / -1 = the settings of the last FindPeaks); true when it has any
   bool FindPeaksCh(int ch, double threshold = NAN, double sigma = NAN, int method = -1, int maxPeaks = -1){
-    if( std::isnan(threshold) ) threshold = thr_;
-    if( std::isnan(sigma) ) sigma = sig_;
-    if( method < 0 ) method = method_;
-    if( maxPeaks < 0 ) maxPeaks = maxPeaks_;
-    peaks_.at(ch).clear(); heights_[ch].clear();
-    TH1F * h = hist_[ch];
+    if( std::isnan(threshold) ) threshold = last.thr;
+    if( std::isnan(sigma) ) sigma = last.sig;
+    if( method < 0 ) method = last.method;
+    if( maxPeaks < 0 ) maxPeaks = last.maxPeaks;
+    chPeaks.at(ch).clear(); chHeights[ch].clear();
+    TH1F * h = hist[ch];
     if( h->GetEntries() < 10 ) return false;
     TSpectrum spec(maxPeaks);
     const int n = spec.Search(h, sigma, "goff nodraw", threshold);
@@ -252,43 +252,43 @@ public:
       }
       q.push_back(xy);
     }
-    for( auto & xy : q ){ peaks_[ch].push_back(xy.first); heights_[ch].push_back(xy.second); }
-    return !peaks_[ch].empty();
+    for( auto & xy : q ){ chPeaks[ch].push_back(xy.first); chHeights[ch].push_back(xy.second); }
+    return !chPeaks[ch].empty();
   }
-  const std::vector<double> & Peaks(int ch) const { return peaks_.at(ch); }
+  const std::vector<double> & Peaks(int ch) const { return chPeaks.at(ch); }
   /// set the peaks of a channel by hand (positions [ch]; all the same height)
   void SetPeaks(int ch, std::vector<double> x){
     std::sort(x.begin(), x.end());
-    peaks_.at(ch) = x;
-    heights_.at(ch).assign(x.size(), 1.0);
+    chPeaks.at(ch) = x;
+    chHeights.at(ch).assign(x.size(), 1.0);
   }
 
   /// Matches every channel's peaks to the reference (see MatchOne: the most pairs whose line fit has every
   /// residual within tolFrac x the top level). Returns the number of channels matched.
   int Match(const CaliRef & ref, int minMatch = 2, double tolFrac = 0.003){
-    ref_ = ref;
-    tag_ = ref.tag;
-    hasGain_ = true;
-    minMatch_ = minMatch; tolFrac_ = tolFrac;
-    if( ref.kind == CaliRef::kChannel && (ref.ch < 0 || ref.ch >= nCh_) )
+    matchRef = ref;
+    tag = ref.tag;
+    hasGain = true;
+    last.minMatch = minMatch; last.tolFrac = tolFrac;
+    if( ref.kind == CaliRef::kChannel && (ref.ch < 0 || ref.ch >= nCh) )
       throw std::runtime_error("ClassCali::Match: reference channel " + std::to_string(ref.ch) + " out of range");
     int nOk = 0;
-    for( int i = 0; i < nCh_; i++ ) nOk += MatchCh(i);
+    for( int i = 0; i < nCh; i++ ) nOk += MatchCh(i);
     return nOk;
   }
   /// matches one channel to the reference of the last Match (tolFrac NAN = that Match's); true when ok
   bool MatchCh(int ch, double tolFrac = NAN){
-    if( std::isnan(tolFrac) ) tolFrac = tolFrac_;
-    Gain & g = gain_.at(ch);
+    if( std::isnan(tolFrac) ) tolFrac = last.tolFrac;
+    Gain & g = gain.at(ch);
     g = Gain();
-    g.nPeak = (int) peaks_[ch].size();
-    if( skip_[ch] ){ g.note = "skipped"; return false; }
-    std::vector<double> levels = ref_.levels;
+    g.nPeak = (int) chPeaks[ch].size();
+    if( skipped[ch] ){ g.note = "skipped"; return false; }
+    std::vector<double> levels = matchRef.levels;
     std::vector<double> levelH(levels.size(), 1.0);
-    if( ref_.kind == CaliRef::kChannel ){
-      levels = peaks_[ref_.ch];
-      levelH = heights_[ref_.ch];
-      if( ch == ref_.ch ){
+    if( matchRef.kind == CaliRef::kChannel ){
+      levels = chPeaks[matchRef.ch];
+      levelH = chHeights[matchRef.ch];
+      if( ch == matchRef.ch ){
         g.ok = !levels.empty();
         g.note = g.ok ? "reference" : "reference channel has no peaks";
         g.nMatch = g.nPeak;
@@ -296,145 +296,145 @@ public:
         return g.ok;
       }
     }
-    MatchOne(peaks_[ch], heights_[ch], levels, levelH, minMatch_, tolFrac, g);
+    MatchOne(chPeaks[ch], chHeights[ch], levels, levelH, last.minMatch, tolFrac, g);
     return g.ok;
   }
   /// use a gain without matching (E = a1 ch + a0)
   void SetGain(int ch, double a0, double a1){
-    Gain & g = gain_.at(ch);
+    Gain & g = gain.at(ch);
     g = Gain(); g.ok = true; g.a0 = a0; g.a1 = a1; g.note = "set";
-    hasGain_ = true;
+    hasGain = true;
   }
   /// gain from a correction_<stem>_<tag>.dat ("1/a1  a0" per channel); false when unreadable
   bool LoadGain(const std::string & path){
     auto g = corrFile::ReadGain(path);
     if( g.empty() ) return false;
-    for( int i = 0; i < nCh_ && i < (int) g.size(); i++ ){ SetGain(i, g[i].first, g[i].second); gain_[i].note = "file"; }
+    for( int i = 0; i < nCh && i < (int) g.size(); i++ ){ SetGain(i, g[i].first, g[i].second); gain[i].note = "file"; }
     return true;
   }
   /// calibrated e of channel ch (raw when there is no gain for it)
   double ECal(int ch, double e) const {
-    const Gain & g = gain_.at(ch);
+    const Gain & g = gain.at(ch);
     return g.ok ? g.a1 * e + g.a0 : e;
   }
-  const Gain & GainOf(int ch) const { return gain_.at(ch); }
-  const std::string & Tag() const { return tag_; }
-  const CaliRef & Ref() const { return ref_; }
+  const Gain & GainOf(int ch) const { return gain.at(ch); }
+  const std::string & Tag() const { return tag; }
+  const CaliRef & Ref() const { return matchRef; }
 
   //--- 2. xf - xn
   /// Events with |eCal - peakE| < gateFrac peakE and xf, xn > 0: xf = p0 - xnCorr xn. Returns channels done.
   int MatchXnToXf(double peakE, double gateFrac = 0.05, int minCount = 50){
-    gatePeak_ = peakE; gateFrac_ = gateFrac; xnMin_ = minCount;
-    xnDone_ = true; xnRatio_ = false;
-    if( !hasGain_ ) printf("\033[1;33mClassCali::MatchXnToXf: no gain (Match, SetGain or LoadGain): gating on raw e at %g ch\033[m\n", peakE);
+    last.gatePeak = peakE; last.gateFrac = gateFrac; last.xnMin = minCount;
+    xnDone = true; xnRatio = false;
+    if( !hasGain ) printf("\033[1;33mClassCali::MatchXnToXf: no gain (Match, SetGain or LoadGain): gating on raw e at %g ch\033[m\n", peakE);
     int nOk = 0;
-    for( int i = 0; i < nCh_; i++ ) nOk += MatchXnToXfCh(i);
+    for( int i = 0; i < nCh; i++ ) nOk += MatchXnToXfCh(i);
     return nOk;
   }
   /// any runs: events with eCal > minE (raw e without a gain), xf, xn > 0: xf/e = p0 - xnCorr xn/e, refit
   /// without |residual| > nSigma. Returns channels done.
   int MatchXnToXfRatio(double minE = 0, double nSigma = 3, int minCount = 50){
-    xnMinE_ = minE; xnSigma_ = nSigma; xnMin_ = minCount;
-    xnDone_ = true; xnRatio_ = true;
+    last.xnMinE = minE; last.xnSigma = nSigma; last.xnMin = minCount;
+    xnDone = true; xnRatio = true;
     int nOk = 0;
-    for( int i = 0; i < nCh_; i++ ) nOk += MatchXnToXfRatioCh(i);
+    for( int i = 0; i < nCh; i++ ) nOk += MatchXnToXfRatioCh(i);
     return nOk;
   }
   /// one channel of the ratio fit; NAN = the last MatchXnToXfRatio's settings
   bool MatchXnToXfRatioCh(int ch, double minE = NAN, double nSigma = NAN){
-    if( std::isnan(minE) ) minE = xnMinE_;
-    if( std::isnan(nSigma) ) nSigma = xnSigma_;
-    XnXf & r = xnxf_.at(ch);
+    if( std::isnan(minE) ) minE = last.xnMinE;
+    if( std::isnan(nSigma) ) nSigma = last.xnSigma;
+    XnXf & r = xnxf.at(ch);
     r = XnXf();
     std::vector<double> x, y;
-    for( auto & d : data_[ch] ) if( InRatio(ch, d, minE) ){ x.push_back(d.xn / d.e); y.push_back(d.xf / d.e); }
+    for( auto & d : data[ch] ) if( InRatio(ch, d, minE) ){ x.push_back(d.xn / d.e); y.push_back(d.xf / d.e); }
     r.n = (int) x.size();
     double a, b, s;
-    if( skip_[ch] ) r.note = "skipped";
-    else if( r.n < xnMin_ ) r.note = "too few events (" + std::to_string(r.n) + ")";
+    if( skipped[ch] ) r.note = "skipped";
+    else if( r.n < last.xnMin ) r.note = "too few events (" + std::to_string(r.n) + ")";
     else if( !LineFit(x, y, a, b, s) ) r.note = "fit failed";
     else {
       std::vector<double> x2, y2;
       for( size_t k = 0; k < x.size(); k++ ) if( std::fabs(y[k] - a - b * x[k]) <= nSigma * s ){ x2.push_back(x[k]); y2.push_back(y[k]); }
-      if( (int) x2.size() < xnMin_ || !LineFit(x2, y2, a, b, s) ) r.note = Form("too few events within %g sigma", nSigma);
+      if( (int) x2.size() < last.xnMin || !LineFit(x2, y2, a, b, s) ) r.note = Form("too few events within %g sigma", nSigma);
       else if( !(b < 0) ) r.note = "slope >= 0";
       else { r.ok = true; r.p0 = a; r.xnCorr = -b; }
     }
-    xnCorr_[ch] = r.ok ? r.xnCorr : 1.0;
+    xnCorr[ch] = r.ok ? r.xnCorr : 1.0;
     return r.ok;
   }
-  bool XnRatio() const { return xnRatio_; }
+  bool XnRatio() const { return xnRatio; }
   /// one channel, the way the last MatchXnToXf / MatchXnToXfRatio ran; gateFrac NAN = the last one's
   /// (the peak stays that one's; ignored by the ratio fit)
   bool MatchXnToXfCh(int ch, double gateFrac = NAN){
-    if( xnRatio_ ) return MatchXnToXfRatioCh(ch);
-    const double keep = gateFrac_;
-    if( !std::isnan(gateFrac) ) gateFrac_ = gateFrac;
-    XnXf & r = xnxf_.at(ch);
+    if( xnRatio ) return MatchXnToXfRatioCh(ch);
+    const double keep = last.gateFrac;
+    if( !std::isnan(gateFrac) ) last.gateFrac = gateFrac;
+    XnXf & r = xnxf.at(ch);
     r = XnXf();
     std::vector<double> x, y;
-    for( auto & d : data_[ch] ) if( InGate(ch, d) ){ x.push_back(d.xn); y.push_back(d.xf); }
-    gateFrac_ = keep;
+    for( auto & d : data[ch] ) if( InGate(ch, d) ){ x.push_back(d.xn); y.push_back(d.xf); }
+    last.gateFrac = keep;
     r.n = (int) x.size();
     double a, b, s;
-    if( skip_[ch] ){ r.note = "skipped"; }
-    else if( r.n < xnMin_ ){ r.note = "too few events in the gate (" + std::to_string(r.n) + ")"; }
+    if( skipped[ch] ){ r.note = "skipped"; }
+    else if( r.n < last.xnMin ){ r.note = "too few events in the gate (" + std::to_string(r.n) + ")"; }
     else if( !LineFit(x, y, a, b, s) ){ r.note = "fit failed"; }
     else if( !(b < 0) ){ r.note = "slope >= 0"; }
     else { r.ok = true; r.p0 = a; r.xnCorr = -b; }
-    xnCorr_[ch] = r.ok ? r.xnCorr : 1.0;
+    xnCorr[ch] = r.ok ? r.xnCorr : 1.0;
     return r.ok;
   }
-  void SetXnCorr(int ch, double k){ xnCorr_.at(ch) = k; }
-  double XnCorr(int ch) const { return xnCorr_.at(ch); }
-  const XnXf & XnXfOf(int ch) const { return xnxf_.at(ch); }
+  void SetXnCorr(int ch, double k){ xnCorr.at(ch) = k; }
+  double XnCorr(int ch) const { return xnCorr.at(ch); }
+  const XnXf & XnXfOf(int ch) const { return xnxf.at(ch); }
 
   //--- 3. xf + xn = e
   /// e = c0 + c1 (xf + xnCorr xn) over the events with e, xf, xn > 0; refit without |residual| > nSigma.
   int MatchXfXnToE(int minCount = 50, double nSigma = 3){
-    xfeDone_ = true;
-    xfeMin_ = minCount; nSigma_ = nSigma;
+    xfeDone = true;
+    last.xfeMin = minCount; last.nSigma = nSigma;
     int nOk = 0;
-    for( int i = 0; i < nCh_; i++ ) nOk += MatchXfXnToECh(i);
+    for( int i = 0; i < nCh; i++ ) nOk += MatchXfXnToECh(i);
     return nOk;
   }
   /// one channel; nSigma NAN = the last MatchXfXnToE's
   bool MatchXfXnToECh(int ch, double nSigma = NAN){
-    if( std::isnan(nSigma) ) nSigma = nSigma_;
-    XfXnE & r = xfxne_.at(ch);
+    if( std::isnan(nSigma) ) nSigma = last.nSigma;
+    XfXnE & r = xfxne.at(ch);
     r = XfXnE();
-    if( skip_[ch] ){ r.note = "skipped"; return false; }
+    if( skipped[ch] ){ r.note = "skipped"; return false; }
     std::vector<double> x, y;
-    for( auto & d : data_[ch] ) if( d.e > 0 && d.xf > 0 && d.xn > 0 ){ x.push_back(d.xf + xnCorr_[ch] * d.xn); y.push_back(d.e); }
+    for( auto & d : data[ch] ) if( d.e > 0 && d.xf > 0 && d.xn > 0 ){ x.push_back(d.xf + xnCorr[ch] * d.xn); y.push_back(d.e); }
     r.n = (int) x.size();
     double a, b, s;
-    if( r.n < xfeMin_ || !LineFit(x, y, a, b, s) ){ r.note = r.n < xfeMin_ ? "too few events (" + std::to_string(r.n) + ")" : "fit failed"; return false; }
+    if( r.n < last.xfeMin || !LineFit(x, y, a, b, s) ){ r.note = r.n < last.xfeMin ? "too few events (" + std::to_string(r.n) + ")" : "fit failed"; return false; }
     std::vector<double> x2, y2;
     for( size_t k = 0; k < x.size(); k++ ) if( std::fabs(y[k] - a - b * x[k]) <= nSigma * s ){ x2.push_back(x[k]); y2.push_back(y[k]); }
     r.nUsed = (int) x2.size();
-    if( r.nUsed < xfeMin_ || !LineFit(x2, y2, a, b, s) ){ r.note = Form("too few events within %g sigma", nSigma); return false; }
+    if( r.nUsed < last.xfeMin || !LineFit(x2, y2, a, b, s) ){ r.note = Form("too few events within %g sigma", nSigma); return false; }
     if( !(b > 0) ){ r.note = "slope <= 0"; return false; }
     r.ok = true; r.c0 = a; r.c1 = b; r.sigma = s;
     return true;
   }
-  const XfXnE & XfXnEOf(int ch) const { return xfxne_.at(ch); }
+  const XfXnE & XfXnEOf(int ch) const { return xfxne.at(ch); }
 
   //--- 4. x-scale
   /// u of channel ch's events with eCal > minE, as Cali_scale_x.C: (xfC - xnC) / (xfC + xnC), or from one
   /// side 2 xfC / e - 1, 1 - 2 xnC / e (xfC = c1 xf + c0, xnC = c1 xnCorr xn + c0)
   TH1F * XHist(int ch){
-    TH1F *& h = xh_[ch];
+    TH1F *& h = xh[ch];
     if( h == nullptr ){
-      h = new TH1F(Form("%s_x%d", name_.c_str(), ch), Form("%s ch %d;x (-1, 1);count / 0.01", name_.c_str(), ch), 240, -1.2, 1.2);
+      h = new TH1F(Form("%s_x%d", name.c_str(), ch), Form("%s ch %d;x (-1, 1);count / 0.01", name.c_str(), ch), 240, -1.2, 1.2);
       h->SetDirectory(nullptr);
     }
     h->Reset();
-    const XfXnE & q = xfxne_[ch];
+    const XfXnE & q = xfxne[ch];
     const double c0 = q.ok ? q.c0 : 0, c1 = q.ok ? q.c1 : 1;
-    for( auto & d : data_[ch] ){
-      if( !(d.e > 0) || ECal(ch, d.e) < xMinE_ ) continue;
+    for( auto & d : data[ch] ){
+      if( !(d.e > 0) || ECal(ch, d.e) < last.xMinE ) continue;
       const bool hasF = d.xf > 0, hasN = d.xn > 0;
-      const double xf = c1 * d.xf + c0, xn = c1 * xnCorr_[ch] * d.xn + c0;
+      const double xf = c1 * d.xf + c0, xn = c1 * xnCorr[ch] * d.xn + c0;
       if( hasF && hasN ) h->Fill((xf - xn) / (xf + xn));
       else if( hasF ) h->Fill(2 * xf / d.e - 1);
       else if( hasN ) h->Fill(1 - 2 * xn / d.e);
@@ -444,22 +444,22 @@ public:
   /// Cali_scale_x.C on every channel. minE: eCal cut [the gain's units]; TSpectrum sigma [bins] and
   /// threshold; the Gaussian fit within +-halfWidth of its first peak. Returns the channels done.
   int ScaleX(double minE = 1.5, double sigma = 2, double threshold = 0.5, double halfWidth = 0.05, int minCount = 100){
-    xDone_ = true;
-    xMinE_ = minE; xSig_ = sigma; xThr_ = threshold; xHalf_ = halfWidth; xMin_ = minCount;
+    xDone = true;
+    last.xMinE = minE; last.xSig = sigma; last.xThr = threshold; last.xHalf = halfWidth; last.xMin = minCount;
     int nOk = 0;
-    for( int i = 0; i < nCh_; i++ ) nOk += ScaleXCh(i);
+    for( int i = 0; i < nCh; i++ ) nOk += ScaleXCh(i);
     return nOk;
   }
   /// one channel; NAN = the settings of the last ScaleX
   bool ScaleXCh(int ch, double threshold = NAN, double halfWidth = NAN, double sigma = NAN){
-    if( std::isnan(threshold) ) threshold = xThr_;
-    if( std::isnan(sigma) ) sigma = xSig_;
+    if( std::isnan(threshold) ) threshold = last.xThr;
+    if( std::isnan(sigma) ) sigma = last.xSig;
     TH1F * h = XHist(ch);
-    XScale & r = xs_.at(ch);
+    XScale & r = xs.at(ch);
     r = XScale();
     r.n = (int) h->GetEntries();
-    if( skip_[ch] ){ r.note = "skipped"; return false; }
-    if( r.n < xMin_ ){ r.note = "too few events (" + std::to_string(r.n) + ")"; return false; }
+    if( skipped[ch] ){ r.note = "skipped"; return false; }
+    if( r.n < last.xMin ){ r.note = "too few events (" + std::to_string(r.n) + ")"; return false; }
     TSpectrum spec(50);
     if( spec.Search(h, sigma, "goff nodraw", threshold) < 1 ){ r.note = "no peak"; return false; }
     return FitScale(ch, spec.GetPositionX()[0], halfWidth);
@@ -467,35 +467,35 @@ public:
   /// one channel, the peak given by hand (u, signed); the Gaussian within +-halfWidth of it
   bool ScaleXAt(int ch, double peak, double halfWidth = NAN){
     XHist(ch);
-    xs_.at(ch) = XScale();
-    xs_[ch].n = (int) xh_[ch]->GetEntries();
-    if( skip_[ch] ){ xs_[ch].note = "skipped"; return false; }
+    xs.at(ch) = XScale();
+    xs[ch].n = (int) xh[ch]->GetEntries();
+    if( skipped[ch] ){ xs[ch].note = "skipped"; return false; }
     return FitScale(ch, peak, halfWidth);
   }
-  const XScale & XScaleOf(int ch) const { return xs_.at(ch); }
+  const XScale & XScaleOf(int ch) const { return xs.at(ch); }
 
   //--- redo / skip one channel
   /// recompute channel ch from step `from` on (the steps run so far): kStepE = match again (its peaks as
   /// they are: FindPeaksCh / SetPeaks first), then xf-xn, xf+xn=e, x-scale with their last settings.
   void Redo(int ch, int from = kStepE){
-    if( from <= kStepE && hasGain_ && !ref_.tag.empty() ) MatchCh(ch);
-    if( from <= kStepXfXn && xnDone_ ) MatchXnToXfCh(ch);
-    if( from <= kStepXfXnE && xfeDone_ ) MatchXfXnToECh(ch);
-    if( from <= kStepX && xDone_ ) ScaleXCh(ch);
+    if( from <= kStepE && hasGain && !matchRef.tag.empty() ) MatchCh(ch);
+    if( from <= kStepXfXn && xnDone ) MatchXnToXfCh(ch);
+    if( from <= kStepXfXnE && xfeDone ) MatchXfXnToECh(ch);
+    if( from <= kStepX && xDone ) ScaleXCh(ch);
   }
   /// channel ch: the identity in every step (not calibrated), or back (skip = false: recomputed)
   void Skip(int ch, bool skip = true){
-    skip_.at(ch) = skip;
+    skipped.at(ch) = skip;
     if( skip ){
-      gain_[ch] = Gain(); gain_[ch].nPeak = (int) peaks_[ch].size(); gain_[ch].note = "skipped";
-      xnxf_[ch] = XnXf(); xnxf_[ch].note = "skipped"; xnCorr_[ch] = 1.0;
-      xfxne_[ch] = XfXnE(); xfxne_[ch].note = "skipped";
-      xs_[ch] = XScale(); xs_[ch].note = "skipped";
+      gain[ch] = Gain(); gain[ch].nPeak = (int) chPeaks[ch].size(); gain[ch].note = "skipped";
+      xnxf[ch] = XnXf(); xnxf[ch].note = "skipped"; xnCorr[ch] = 1.0;
+      xfxne[ch] = XfXnE(); xfxne[ch].note = "skipped";
+      xs[ch] = XScale(); xs[ch].note = "skipped";
     }else{
       Redo(ch, kStepE);
     }
   }
-  bool Skipped(int ch) const { return skip_.at(ch); }
+  bool Skipped(int ch) const { return skipped.at(ch); }
   /// the channel's summary line (as PrintSummary)
   void PrintCh(int ch) const { PrintHeader(); PrintLine(ch); }
 
@@ -509,8 +509,8 @@ public:
   std::vector<std::string> Save(const std::string & stem, const std::string & dir = "", bool keepPrev = true, int step = -1) const {
     auto want = [step](int s){ return step < 0 || step == s; };
     std::vector<std::string> out;
-    auto open = [&](const std::string & name) -> FILE * {
-      const std::string p = corrFile::Path(dir, name);
+    auto open = [&](const std::string & fileName) -> FILE * {
+      const std::string p = corrFile::Path(dir, fileName);
       if( keepPrev ){
         if( FILE * old = fopen(p.c_str(), "r") ){
           fclose(old);
@@ -524,27 +524,27 @@ public:
       out.push_back(p);
       return f;
     };
-    if( want(kStepE) && !tag_.empty() ){
-      if( FILE * f = open("correction_" + stem + "_" + tag_ + ".dat") ){
-        for( auto & g : gain_ ) fprintf(f, "%14.8f\t%9.6f\n", g.ok && g.a1 != 0 ? 1.0 / g.a1 : 1.0, g.ok ? g.a0 : 0.0);
+    if( want(kStepE) && !tag.empty() ){
+      if( FILE * f = open("correction_" + stem + "_" + tag + ".dat") ){
+        for( auto & g : gain ) fprintf(f, "%14.8f\t%9.6f\n", g.ok && g.a1 != 0 ? 1.0 / g.a1 : 1.0, g.ok ? g.a0 : 0.0);
         fclose(f);
       }
     }
-    if( want(kStepXfXn) && xnDone_ ){
+    if( want(kStepXfXn) && xnDone ){
       if( FILE * f = open("correction_xf_xn.dat") ){
-        for( auto & r : xnxf_ ) fprintf(f, "%9.6f\n", r.ok ? r.xnCorr : 1.0);
+        for( auto & r : xnxf ) fprintf(f, "%9.6f\n", r.ok ? r.xnCorr : 1.0);
         fclose(f);
       }
     }
-    if( want(kStepXfXnE) && xfeDone_ ){
+    if( want(kStepXfXnE) && xfeDone ){
       if( FILE * f = open("correction_xfxn_e.dat") ){
-        for( auto & r : xfxne_ ) fprintf(f, "%9.6f  %9.6f\n", r.ok ? r.c0 : 0.0, r.ok ? r.c1 : 1.0);
+        for( auto & r : xfxne ) fprintf(f, "%9.6f  %9.6f\n", r.ok ? r.c0 : 0.0, r.ok ? r.c1 : 1.0);
         fclose(f);
       }
     }
-    if( want(kStepX) && xDone_ ){
+    if( want(kStepX) && xDone ){
       if( FILE * f = open("correction_scaleX.dat") ){
-        for( auto & r : xs_ ) fprintf(f, "%9.6f\n", r.ok ? r.scale : 1.0);
+        for( auto & r : xs ) fprintf(f, "%9.6f\n", r.ok ? r.scale : 1.0);
         fclose(f);
       }
     }
@@ -555,21 +555,21 @@ public:
   /// channels with a failed (not skipped) step; step >= 0: that step only
   std::vector<int> Failed(int step = -1) const {
     std::vector<int> out;
-    for( int i = 0; i < nCh_; i++ ) if( !skip_[i] && !Notes(i, step).empty() ) out.push_back(i);
+    for( int i = 0; i < nCh; i++ ) if( !skipped[i] && !Notes(i, step).empty() ) out.push_back(i);
     return out;
   }
   /// the step has results to save (Match / MatchXnToXf / MatchXfXnToE / ScaleX run)
   bool StepDone(int step) const {
-    return step == kStepE ? !tag_.empty() : step == kStepXfXn ? xnDone_ : step == kStepXfXnE ? xfeDone_ : step == kStepX ? xDone_ : false;
+    return step == kStepE ? !tag.empty() : step == kStepXfXn ? xnDone : step == kStepXfXnE ? xfeDone : step == kStepX ? xDone : false;
   }
 
   void PrintSummary() const {
-    printf("============ ClassCali %s: %d channels", name_.c_str(), nCh_);
-    if( !tag_.empty() ) printf(", gain match to %s", tag_.c_str());
+    printf("============ ClassCali %s: %d channels", name.c_str(), nCh);
+    if( !tag.empty() ) printf(", gain match to %s", tag.c_str());
     printf("\n");
     PrintHeader();
     int nSkip = 0;
-    for( int i = 0; i < nCh_; i++ ){ PrintLine(i); nSkip += skip_[i]; }
+    for( int i = 0; i < nCh; i++ ){ PrintLine(i); nSkip += skipped[i]; }
     const auto bad = Failed();
     printf("============ %zu channel(s) with a failed step, %d skipped: the identity written for those\n", bad.size(), nSkip);
   }
@@ -580,8 +580,8 @@ public:
   /// of the array, a column = a position along the axis: detID - first = row * cols + col). Channels in
   /// no panel go to one more canvas, "<what>_other". Each canvas is named <name>_<what>[_<panel>].
   struct Panel { std::string name; int first = 0, rows = 1, cols = 1; };
-  void SetPanels(const std::vector<Panel> & p){ panels_ = p; }
-  const std::vector<Panel> & Panels() const { return panels_; }
+  void SetPanels(const std::vector<Panel> & p){ panels = p; }
+  const std::vector<Panel> & Panels() const { return panels; }
 
   /// raw e of every channel, the peaks found marked
   std::vector<TCanvas *> DrawPeaks(){ return DrawPads("peaks", [this](int i){ DrawPeaksPad(i); }); }
@@ -598,27 +598,27 @@ public:
       const double m = hi > lo ? 0.15 * (hi - lo) : (lo != 0 ? 0.1 * std::fabs(lo) : 1.0);
       lo -= m; hi += m;
     }else{
-      for( int i = 0; i < nCh_; i++ ){ lo = std::min(lo, ECal(i, eMin_)); hi = std::max(hi, ECal(i, eMax_)); }
+      for( int i = 0; i < nCh; i++ ){ lo = std::min(lo, ECal(i, eMin)); hi = std::max(hi, ECal(i, eMax)); }
     }
     /// y bins no finer than one raw bin once calibrated (median over the channels), else empty rows (a comb)
     std::vector<double> dE;
-    for( int i = 0; i < nCh_; i++ ){
-      const double d = std::fabs(ECal(i, eMax_) - ECal(i, eMin_)) / nBin_;
+    for( int i = 0; i < nCh; i++ ){
+      const double d = std::fabs(ECal(i, eMax) - ECal(i, eMin)) / nBin;
       if( std::isfinite(d) && d > 0 ) dE.push_back(d);
     }
-    int nY = nBin_;
+    int nY = nBin;
     if( !dE.empty() ){
       std::nth_element(dE.begin(), dE.begin() + dE.size() / 2, dE.end());
-      nY = std::max(10, std::min(nBin_, (int) std::ceil((hi - lo) / dE[dE.size() / 2])));
+      nY = std::max(10, std::min(nBin, (int) std::ceil((hi - lo) / dE[dE.size() / 2])));
     }
-    TH2F * h = new TH2F(Form("%s_gain", name_.c_str()), Form("%s calibrated (%s);channel;E", name_.c_str(), tag_.c_str()),
-                        nCh_, 0, nCh_, nY, lo, hi);
+    TH2F * h = new TH2F(Form("%s_gain", name.c_str()), Form("%s calibrated (%s);channel;E", name.c_str(), tag.c_str()),
+                        nCh, 0, nCh, nY, lo, hi);
     h->SetDirectory(nullptr); h->SetBit(TObject::kCanDelete);
-    for( int i = 0; i < nCh_; i++ )
-      for( int b = 1; b <= nBin_; b++ ) h->Fill(i + 0.5, ECal(i, hist_[i]->GetBinCenter(b)), hist_[i]->GetBinContent(b));
+    for( int i = 0; i < nCh; i++ )
+      for( int b = 1; b <= nBin; b++ ) h->Fill(i + 0.5, ECal(i, hist[i]->GetBinCenter(b)), hist[i]->GetBinContent(b));
     h->SetStats(0);
     h->Draw("colz");
-    for( double y : Levels() ) Line(0, y, nCh_, y, 2, 2);
+    for( double y : Levels() ) Line(0, y, nCh, y, 2, 2);
     c->Update();
     return c;
   }
@@ -645,54 +645,54 @@ private:
 
   std::string Notes(int i, int step = -1) const {
     std::string notes;
-    if( skip_[i] ) return "";
+    if( skipped[i] ) return "";
     auto want = [step](int s){ return step < 0 || step == s; };
-    const Gain & g = gain_[i];
-    if( want(kStepE) && hasGain_ && !g.ok ) notes += " gain: " + g.note;
-    if( want(kStepXfXn) && xnDone_ && !xnxf_[i].ok ) notes += " xf-xn: " + xnxf_[i].note;
-    if( want(kStepXfXnE) && xfeDone_ && !xfxne_[i].ok ) notes += " xf+xn=e: " + xfxne_[i].note;
-    if( want(kStepX) && xDone_ && !xs_[i].ok ) notes += " x-scale: " + xs_[i].note;
+    const Gain & g = gain[i];
+    if( want(kStepE) && hasGain && !g.ok ) notes += " gain: " + g.note;
+    if( want(kStepXfXn) && xnDone && !xnxf[i].ok ) notes += " xf-xn: " + xnxf[i].note;
+    if( want(kStepXfXnE) && xfeDone && !xfxne[i].ok ) notes += " xf+xn=e: " + xfxne[i].note;
+    if( want(kStepX) && xDone && !xs[i].ok ) notes += " x-scale: " + xs[i].note;
     return notes;
   }
   void PrintHeader() const {
     printf("  ch | peaks match       a1           a0      rms |");
-    if( xnDone_ ) printf("   xnCorr     n |");
-    if( xfeDone_ ) printf("        c0        c1    sigma     n |");
-    if( xDone_ ) printf("  xScale     n |");
+    if( xnDone ) printf("   xnCorr     n |");
+    if( xfeDone ) printf("        c0        c1    sigma     n |");
+    if( xDone ) printf("  xScale     n |");
     printf(" notes\n");
   }
   void PrintLine(int i) const {
-    const Gain & g = gain_[i];
+    const Gain & g = gain[i];
     printf(" %3d | %5d %5d %12.8f %12.6f %8.4f |", i, g.nPeak, g.nMatch, g.ok ? g.a1 : NAN, g.ok ? g.a0 : NAN, g.rms);
-    if( xnDone_ ) printf(" %8.5f %5d |", xnxf_[i].ok ? xnxf_[i].xnCorr : NAN, xnxf_[i].n);
-    if( xfeDone_ ) printf(" %9.4f %9.6f %8.3f %5d |", xfxne_[i].ok ? xfxne_[i].c0 : NAN, xfxne_[i].ok ? xfxne_[i].c1 : NAN, xfxne_[i].sigma, xfxne_[i].nUsed);
-    if( xDone_ ) printf(" %7.4f %5d |", xs_[i].ok ? xs_[i].scale : NAN, xs_[i].n);
+    if( xnDone ) printf(" %8.5f %5d |", xnxf[i].ok ? xnxf[i].xnCorr : NAN, xnxf[i].n);
+    if( xfeDone ) printf(" %9.4f %9.6f %8.3f %5d |", xfxne[i].ok ? xfxne[i].c0 : NAN, xfxne[i].ok ? xfxne[i].c1 : NAN, xfxne[i].sigma, xfxne[i].nUsed);
+    if( xDone ) printf(" %7.4f %5d |", xs[i].ok ? xs[i].scale : NAN, xs[i].n);
     const std::string notes = Notes(i);
-    if( skip_[i] ) printf(" skipped (identity)\n");
+    if( skipped[i] ) printf(" skipped (identity)\n");
     else if( g.note == "reference" && notes.empty() ) printf(" reference\n");
     else printf("%s%s%s\n", notes.empty() ? "" : "\033[1;33m", notes.c_str(), notes.empty() ? "" : "\033[m");
   }
   std::vector<double> Levels() const {
-    return ref_.kind == CaliRef::kChannel && ref_.ch >= 0 && ref_.ch < nCh_ ? peaks_[ref_.ch] : ref_.levels;
+    return matchRef.kind == CaliRef::kChannel && matchRef.ch >= 0 && matchRef.ch < nCh ? chPeaks[matchRef.ch] : matchRef.levels;
   }
   void Title(TH1 * h, int ch, const std::string & what) const {
-    const bool bad = !skip_[ch] && !Notes(ch).empty();
-    h->SetTitle(Form("%sch %d%s%s", bad ? "#color[2]{" : "", ch, skip_[ch] ? " (skipped)" : what.c_str(), bad ? "}" : ""));
+    const bool bad = !skipped[ch] && !Notes(ch).empty();
+    h->SetTitle(Form("%sch %d%s%s", bad ? "#color[2]{" : "", ch, skipped[ch] ? " (skipped)" : what.c_str(), bad ? "}" : ""));
   }
   void DrawPeaksPad(int i){
-    TH1F * h = (TH1F *) hist_[i]->Clone(Form("%s_peaks%d", name_.c_str(), i));
+    TH1F * h = (TH1F *) hist[i]->Clone(Form("%s_peaks%d", name.c_str(), i));
     h->SetDirectory(nullptr); h->SetBit(TObject::kCanDelete);
-    Title(h, i, Form(", %zu peaks", peaks_[i].size()));
+    Title(h, i, Form(", %zu peaks", chPeaks[i].size()));
     h->Draw();
-    for( double x : peaks_[i] ) Line(x, 0, x, h->GetMaximum(), 2);
+    for( double x : chPeaks[i] ) Line(x, 0, x, h->GetMaximum(), 2);
   }
   void DrawECalPad(int i){
     const std::vector<double> lv = Levels();
-    double lo = lv.empty() ? ECal(i, eMin_) : lv.front() - 1.0, hi = lv.empty() ? ECal(i, eMax_) : lv.back() + 0.6;
-    TH1F * h = new TH1F(Form("%s_ecal%d", name_.c_str(), i), ";E (calibrated);count", 600, lo, hi);
+    double lo = lv.empty() ? ECal(i, eMin) : lv.front() - 1.0, hi = lv.empty() ? ECal(i, eMax) : lv.back() + 0.6;
+    TH1F * h = new TH1F(Form("%s_ecal%d", name.c_str(), i), ";E (calibrated);count", 600, lo, hi);
     h->SetDirectory(nullptr); h->SetBit(TObject::kCanDelete);
-    for( int b = 1; b <= nBin_; b++ ) h->Fill(ECal(i, hist_[i]->GetBinCenter(b)), hist_[i]->GetBinContent(b));
-    const Gain & g = gain_[i];
+    for( int b = 1; b <= nBin; b++ ) h->Fill(ECal(i, hist[i]->GetBinCenter(b)), hist[i]->GetBinContent(b));
+    const Gain & g = gain[i];
     Title(h, i, g.ok ? Form(", %d matched, rms %.1f keV", g.nMatch, g.rms * 1000) : (", " + g.note).c_str());
     h->SetStats(0);
     h->Draw("hist");
@@ -703,30 +703,30 @@ private:
     }
   }
   void DrawXfXnPad(int i){
-    const double top = xnRatio_ ? 1.3 : eMax_;
-    TH2F * h = new TH2F(Form("%s_xfxn%d", name_.c_str(), i), xnRatio_ ? ";xnCorr xn / e;xf / e" : ";xnCorr xn;xf",
+    const double top = xnRatio ? 1.3 : eMax;
+    TH2F * h = new TH2F(Form("%s_xfxn%d", name.c_str(), i), xnRatio ? ";xnCorr xn / e;xf / e" : ";xnCorr xn;xf",
                         200, 0, top, 200, 0, top);
     h->SetDirectory(nullptr); h->SetBit(TObject::kCanDelete); h->SetStats(0);
-    if( xnDone_ && xnRatio_ ){ for( auto & d : data_[i] ) if( InRatio(i, d, xnMinE_) ) h->Fill(xnCorr_[i] * d.xn / d.e, d.xf / d.e); }
-    else for( auto & d : data_[i] ) if( xnDone_ && InGate(i, d) ) h->Fill(xnCorr_[i] * d.xn, d.xf);
-    const XnXf & r = xnxf_[i];
+    if( xnDone && xnRatio ){ for( auto & d : data[i] ) if( InRatio(i, d, last.xnMinE) ) h->Fill(xnCorr[i] * d.xn / d.e, d.xf / d.e); }
+    else for( auto & d : data[i] ) if( xnDone && InGate(i, d) ) h->Fill(xnCorr[i] * d.xn, d.xf);
+    const XnXf & r = xnxf[i];
     Title(h, i, r.ok ? Form(", xnCorr %.4f", r.xnCorr) : (", " + r.note).c_str());
     h->Draw("colz");
     if( r.ok ) Line(0, r.p0, r.p0, 0, 2);
   }
   void DrawXfXnEPad(int i){
-    TH2F * h = new TH2F(Form("%s_xfxne%d", name_.c_str(), i), Form(";xf + %.4f xn;e", xnCorr_[i]), 200, 0, eMax_, 200, 0, eMax_);
+    TH2F * h = new TH2F(Form("%s_xfxne%d", name.c_str(), i), Form(";xf + %.4f xn;e", xnCorr[i]), 200, 0, eMax, 200, 0, eMax);
     h->SetDirectory(nullptr); h->SetBit(TObject::kCanDelete); h->SetStats(0);
-    for( auto & d : data_[i] ) if( d.e > 0 && d.xf > 0 && d.xn > 0 ) h->Fill(d.xf + xnCorr_[i] * d.xn, d.e);
-    const XfXnE & r = xfxne_[i];
+    for( auto & d : data[i] ) if( d.e > 0 && d.xf > 0 && d.xn > 0 ) h->Fill(d.xf + xnCorr[i] * d.xn, d.e);
+    const XfXnE & r = xfxne[i];
     Title(h, i, r.ok ? Form(", e = %.3g + %.4f (xf+xn)", r.c0, r.c1) : (", " + r.note).c_str());
     h->Draw("colz");
-    if( r.ok ) Line(0, r.c0, eMax_, r.c0 + r.c1 * eMax_, 2);
+    if( r.ok ) Line(0, r.c0, eMax, r.c0 + r.c1 * eMax, 2);
   }
   void DrawScaleXPad(int i){
-    TH1F * h = (TH1F *) XHist(i)->Clone(Form("%s_xs%d", name_.c_str(), i));
+    TH1F * h = (TH1F *) XHist(i)->Clone(Form("%s_xs%d", name.c_str(), i));
     h->SetDirectory(nullptr); h->SetBit(TObject::kCanDelete); h->SetStats(0);
-    const XScale & r = xs_[i];
+    const XScale & r = xs[i];
     Title(h, i, r.ok ? Form(", xScale %.4f", r.scale) : (", " + r.note).c_str());
     h->Draw("hist");
     gPad->Update();
@@ -736,9 +736,9 @@ private:
     }
   }
   bool FitScale(int ch, double peak, double halfWidth){
-    if( std::isnan(halfWidth) ) halfWidth = xHalf_;
-    TH1F * h = xh_[ch];
-    XScale & r = xs_[ch];
+    if( std::isnan(halfWidth) ) halfWidth = last.xHalf;
+    TH1F * h = xh[ch];
+    XScale & r = xs[ch];
     TF1 g("caliScaleX", "gaus", peak - halfWidth, peak + halfWidth);
     if( h->Fit(&g, "Q0NR") != 0 || !(std::fabs(g.GetParameter(1)) > 0) ){ r.note = "Gaussian fit failed"; return false; }
     r.ok = true; r.peak = g.GetParameter(1); r.err = g.GetParError(1); r.scale = std::fabs(r.peak);
@@ -749,7 +749,7 @@ private:
     return d.e > 0 && d.xf > 0 && d.xn > 0 && ECal(ch, d.e) > minE;
   }
   bool InGate(int ch, const Triple & d) const {
-    return d.xf > 0 && d.xn > 0 && std::fabs(ECal(ch, d.e) - gatePeak_) < gateFrac_ * std::fabs(gatePeak_);
+    return d.xf > 0 && d.xn > 0 && std::fabs(ECal(ch, d.e) - last.gatePeak) < last.gateFrac * std::fabs(last.gatePeak);
   }
 
   /// least squares y = a + b x; s = residual rms. false when degenerate.
@@ -867,26 +867,26 @@ private:
 
   std::vector<TCanvas *> DrawPads(const std::string & what, const std::function<void(int)> & pad){
     std::vector<TCanvas *> out;
-    if( panels_.empty() ){
+    if( panels.empty() ){
       TCanvas * c = NewCanvas(what);
-      for( int i = 0; i < nCh_; i++ ){ c->cd(i + 1); pad(i); }
+      for( int i = 0; i < nCh; i++ ){ c->cd(i + 1); pad(i); }
       c->Update();
       out.push_back(c);
       return out;
     }
-    std::vector<char> shown(nCh_, 0);
-    for( const Panel & p : panels_ ){
+    std::vector<char> shown(nCh, 0);
+    for( const Panel & p : panels ){
       TCanvas * c = NewCanvas(what + "_" + p.name, p.cols, p.rows);
       for( int k = 0; k < p.rows * p.cols; k++ ){
         const int ch = p.first + k;
-        if( ch < 0 || ch >= nCh_ ) continue;
+        if( ch < 0 || ch >= nCh ) continue;
         c->cd(k + 1); pad(ch); shown[ch] = 1;
       }
       c->Update();
       out.push_back(c);
     }
     std::vector<int> rest;
-    for( int i = 0; i < nCh_; i++ ) if( !shown[i] ) rest.push_back(i);
+    for( int i = 0; i < nCh; i++ ) if( !shown[i] ) rest.push_back(i);
     if( !rest.empty() ){
       const int n = (int) rest.size();
       const int nx = (int) std::ceil(std::sqrt((double) n));
@@ -899,9 +899,9 @@ private:
   }
 
   TCanvas * NewCanvas(const std::string & what, int nx = 0, int ny = 0, int w = 0, int hgt = 0){
-    const std::string n = name_ + "_" + what;
+    const std::string n = name + "_" + what;
     if( TObject * old = gROOT->GetListOfCanvases()->FindObject(n.c_str()) ) delete old;
-    if( nx == 0 ){ nx = (int) std::ceil(std::sqrt((double) nCh_)); ny = (nCh_ + nx - 1) / nx; }
+    if( nx == 0 ){ nx = (int) std::ceil(std::sqrt((double) nCh)); ny = (nCh + nx - 1) / nx; }
     TCanvas * c = new TCanvas(n.c_str(), n.c_str(), w > 0 ? w : std::min(1600, 250 * nx), hgt > 0 ? hgt : std::min(1000, 220 * ny));
     if( nx * ny > 1 ) c->Divide(nx, ny);
     return c;
@@ -912,32 +912,34 @@ private:
     l->Draw();
   }
 
-  int nCh_, nBin_;
-  std::vector<Panel> panels_;      /// SetPanels(); empty = one canvas, near-square grid
-  double eMin_, eMax_;
-  std::string name_;
-  std::vector<TH1F *> hist_;
-  std::vector<std::vector<double>> peaks_, heights_;
-  std::vector<std::vector<Triple>> data_;
-  std::vector<Gain> gain_;
-  std::vector<XnXf> xnxf_;
-  std::vector<XfXnE> xfxne_;
-  std::vector<double> xnCorr_;
-  CaliRef ref_;
-  std::string tag_;
-  std::vector<XScale> xs_;
-  std::map<int, TH1F *> xh_;          /// the u histograms (step 4)
-  std::vector<bool> skip_;
-  bool hasGain_ = false, xnDone_ = false, xfeDone_ = false, xDone_ = false;
-  double gatePeak_ = 0, gateFrac_ = 0;
-  bool xnRatio_ = false;                         /// step 2 ran as MatchXnToXfRatio (any runs)
-  double xnMinE_ = 0, xnSigma_ = 3;
+  int nCh, nBin;
+  std::vector<Panel> panels;      /// SetPanels(); empty = one canvas, near-square grid
+  double eMin, eMax;
+  std::string name;
+  std::vector<TH1F *> hist;
+  std::vector<std::vector<double>> chPeaks, chHeights;
+  std::vector<std::vector<Triple>> data;
+  std::vector<Gain> gain;
+  std::vector<XnXf> xnxf;
+  std::vector<XfXnE> xfxne;
+  std::vector<double> xnCorr;
+  CaliRef matchRef;
+  std::string tag;
+  std::vector<XScale> xs;
+  std::map<int, TH1F *> xh;          /// the u histograms (step 4)
+  std::vector<bool> skipped;
+  bool hasGain = false, xnDone = false, xfeDone = false, xDone = false;
+  bool xnRatio = false;                          /// step 2 ran as MatchXnToXfRatio (any runs)
   //--- the settings of the last whole-array step (the defaults of a one-channel redo)
-  double thr_ = 0.2, sig_ = 3;
-  int method_ = kTSpectrum, maxPeaks_ = 20, minMatch_ = 2;
-  double tolFrac_ = 0.003;
-  int xnMin_ = 50, xfeMin_ = 50, xMin_ = 100;
-  double nSigma_ = 3, xMinE_ = 1.5, xSig_ = 2, xThr_ = 0.5, xHalf_ = 0.05;
+  struct LastSettings {
+    double thr = 0.2, sig = 3;                   /// FindPeaks
+    int method = kTSpectrum, maxPeaks = 20;
+    int minMatch = 2; double tolFrac = 0.003;    /// Match
+    double gatePeak = 0, gateFrac = 0;           /// MatchXnToXf
+    double xnMinE = 0, xnSigma = 3;              /// MatchXnToXfRatio
+    int xnMin = 50, xfeMin = 50, xMin = 100;     /// minimum counts: xf-xn, xf+xn = e, x-scale
+    double nSigma = 3, xMinE = 1.5, xSig = 2, xThr = 0.5, xHalf = 0.05;
+  } last;
 };
 
 //^============================================================================ the array

@@ -864,8 +864,8 @@ int Transfer(
       A = best >= 0 ? best : (reportA >= 0 ? reportA : allowedArrays[rID][0]);
       hit = codes[A];
       
-      trajectory orb_b = heliosArr[A].GetTrajectory_b();
-      trajectory orb_B = heliosArr[A].GetTrajectory_B();
+      Trajectory orb_b = heliosArr[A].GetTrajectory_b();
+      Trajectory orb_B = heliosArr[A].GetTrajectory_B();
       
       e = heliosArr[A].GetEnergy() + gRandom->Gaus(0, heliosArr[A].GetArrayGeometry().eSigma );
 
@@ -934,7 +934,7 @@ int Transfer(
           
           heliosArr[A].CalRecoilHit(Pd);
           
-          trajectory orb_d = heliosArr[A].GetTrajectory_B();
+          Trajectory orb_d = heliosArr[A].GetTrajectory_B();
           rhoRecoil_d = orb_d.R;
           xRecoil_d = orb_d.x;
           yRecoil_d = orb_d.y;

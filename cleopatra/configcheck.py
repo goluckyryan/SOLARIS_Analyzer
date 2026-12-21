@@ -148,7 +148,7 @@ def _require(ok, o, key, msg):
         o.fail_key(key, msg)
 
 
-class Array_:
+class Array:
     pass
 
 
@@ -431,7 +431,7 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
         if isinstance(aj, dict) and isinstance(aj.get("name"), str):
             label += f" ({aj['name']})"
         a = Obj(aj, d.key(label), source)
-        A = Array_()
+        A = Array()
         A.name = a.str("name")
         _require(A.name != "", a, "name", "must not be empty")
         _require(A.name not in names, a, "name", f'"{A.name}" is used by another array')

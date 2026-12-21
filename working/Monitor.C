@@ -13,7 +13,7 @@
 ///                                                      for heavy per-event code in OnEvent
 ///   root -l -b -q 'Monitor.C+("42", "batch")'          canvases to PNG + histograms to mon_run042.root
 ///
-/// Options (override analysis.jsonc): analysis= eTag= rdtTag= xfxnCorr= xfxneCorr= xScaleCorr= recoilCut=NAME=SPEC
+/// Options (override analysis.jsonc): analysis= eTag= xfxnCorr= xfxneCorr= xScaleCorr= recoilCut=NAME=SPEC
 ///   corrDir= config= dir= online every= batch nosave entries=  (see ClassMonitor.h)
 /// At the prompt: raw(), cal(), rdt(), ez(), excite(), Plot(), Process().
 
@@ -26,7 +26,7 @@ double BeamX(ClassMonitor & m){ return NAN; }   /// mm
 double BeamY(ClassMonitor & m){ return NAN; }   /// mm
 double BeamE(ClassMonitor & m){ return NAN; }   /// MeV/u before the target
 
-/// extra histograms: book with m.Add(new TH1F(...)) (reset and saved with the others), fill in OnEvent.
+/// extra histograms: create with m.Add(new TH1F(...)) (reset and saved with the others), fill in OnEvent.
 
 //--- recoil rate vs time, per recoil ID (rate [Hz] = counts per bin / bin width). rdtRate() at the prompt.
 /// The time axis is the engine's: m.TimeSec(t), m.DurationSec() (chained runs laid end to end).
@@ -34,15 +34,13 @@ std::vector<TH1F *> hRdtRate;                    /// [recoil ID]
 TH1F * hRdtRateAll = nullptr;                    /// every recoil hit
 double rateBinSec = 1;
 
-void OnBook(ClassMonitor & m){
+void OnCreateHistograms(ClassMonitor & m){
   hRdtRateAll = m.Add(new TH1F("hRdtRateAll", "recoil rate, all IDs; time [s]; rate [Hz]", 1, 0, 1));
+  for( int id = 0; id < monDetail::MappingNDet("recoil"); id++ )       /// the recoil detectors of Mapping.h
+    hRdtRate.push_back(m.Add(new TH1F(Form("hRdtRate%d", id), Form("recoil ID %d rate; time [s]; rate [Hz]", id), 1, 0, 1)));
 }
 
-void OnAttach(ClassMonitor & m){                 /// every (re)open: online the run grows, so the axis too
-  ClassRecoil & r = m.RecoilReader();
-  for( int id = (int) hRdtRate.size(); r.Present() && id < r.NDet(); id++ ){
-    hRdtRate.push_back(m.Add(new TH1F(Form("hRdtRate%d", id), Form("recoil ID %d rate; time [s]; rate [Hz]", id), 1, 0, 1)));
-  }
+void OnAttach(ClassMonitor & m){                 /// every (re)open: online the run grows, so the time axis too
   rateBinSec = std::max(1.0, std::ceil(m.DurationSec() / 1000));   /// <= ~1000 bins, at least 1 s
   const int nBin = (int) std::ceil(m.DurationSec() / rateBinSec) + 1;
   for( TH1F * h : hRdtRate ) h->SetBins(nBin, 0, nBin * rateBinSec);
@@ -111,7 +109,7 @@ void Monitor(TString runs = "", TString options = ""){
   s.beamX = BeamX; 
   s.beamY = BeamY; 
   s.beamE = BeamE;
-  s.onBook = OnBook; 
+  s.onCreateHistograms = OnCreateHistograms; 
   s.onAttach = OnAttach; 
   s.onEvent = OnEvent; 
   s.onDraw = OnDraw;
