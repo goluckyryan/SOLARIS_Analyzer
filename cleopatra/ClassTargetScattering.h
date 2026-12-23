@@ -29,7 +29,7 @@
 //
 //   TargetScattering ts;
 //   ts.LoadTable("stopping/p_in_12C_d2.txt");     // false (and a message) if missing or unreadable
-//   ts.SetTarget(density_gcm3, depth_cm);          // the thickness to cross, along the target normal (z)
+//   ts.SetTarget(depth_mgcm2);                     // the areal thickness to cross, along the target normal (z)
 //   TLorentzVector P2 = ts.Scattering(P);          // after the target
 //
 // The path is depth / |cos(theta)|. Energy loss comes from the range table: E_out = E(R(E_in) - path),
@@ -48,7 +48,7 @@ public:
   bool HasStraggling() const { return hasStraggling; }   /// false for SRIM tables
   const std::string & GetTableName() const { return tableName; }
 
-  void SetTarget(double density_gcm3, double depth_cm){ density = density_gcm3; depth = depth_cm; }
+  void SetTarget(double depth_mgcm2){ depth = depth_mgcm2; }
   void SetStraggling(bool energy, bool angle){ useEnergyStraggling = energy; useAngularStraggling = angle; }
 
   TLorentzVector Scattering(TLorentzVector P);
@@ -56,8 +56,8 @@ public:
   double GetKE0()   const { return KE0; }
   double GetKE()    const { return KE; }
   double GetKELoss()const { return KE0 - KE; }
-  double GetDepth() const { return depth; }
-  double GetPathLength() const { return length; }      /// cm
+  double GetDepth() const { return depth; }           /// mg/cm2 along z
+  double GetPathLength() const { return length; }      /// mg/cm2 along the path
   double GetAngleSigma() const { return sigmaAngle; }  /// projected angular spread of the last call, rad
   double GetDeflection() const { return deflection; }  /// angle actually turned in the last call, rad
 
@@ -73,9 +73,8 @@ private:
 
   bool LoadSRIM(std::ifstream & in, const std::string & file);
 
-  double density = 1.0;   /// g/cm3
-  double depth = 0;       /// cm along z
-  double length = 0;      /// cm along the path
+  double depth = 0;       /// mg/cm2 along z
+  double length = 0;      /// mg/cm2 along the path
   double KE0 = 0, KE = 0;
   double sigmaAngle = 0, deflection = 0;
   bool useEnergyStraggling = true;
@@ -215,7 +214,7 @@ inline TLorentzVector TargetScattering::Scattering(TLorentzVector P){
 
   if( !IsLoaded() || depth <= 0 || KE0 <= 0 ) return P;
 
-  const double path = length * density * 1000.;     /// mg/cm2
+  const double path = length;                       /// mg/cm2
   const double R0 = Range(KE0);
 
   /// angular and energy variances accumulated with the local energy along the path

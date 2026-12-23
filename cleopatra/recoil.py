@@ -47,7 +47,7 @@ class Tables:
 
     def target(self, A, Z, e_max):
         c = self.cfg
-        return self._get(self._tg, A, Z, e_max, [(a, z, n) for (name, a, z, n) in c.material], c.density_gcm3)
+        return self._get(self._tg, A, Z, e_max, [(a, z, n) for (name, a, z, n) in c.material], None)
 
 
 def telescope(T, e, cos_inc, dE_um, E_um):
@@ -84,9 +84,9 @@ def band(cfg, R, Ex, tables, dE_um=None, E_um=None, target_loss=True, step=0.05)
     code = np.full(len(th), MISS)
     A, Z = R.heavyA, R.heavyZ
     if hit.any():
-        if target_loss and cfg.thickness_cm > 0:
+        if target_loss and cfg.thickness_ugcm2 > 0:
             Tt = tables.target(A, Z, float(np.nanmax(e)))
-            half = cfg.density_gcm3 * cfg.thickness_cm * 1000 / 2           # mg/cm2
+            half = cfg.thickness_ugcm2 / 1000 / 2                            # mg/cm2
             e = np.where(hit, Tt.after(e, half / np.where(hit, cos_inc, 1)), np.nan)
             stop_t = hit & (e <= 0)
             e = np.where(stop_t, np.nan, e)

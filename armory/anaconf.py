@@ -9,7 +9,7 @@ type is an error (the file is edited by hand, and written by the panel).
       "monitor": { "eTag": "none", "xfxnCorr": true, "xfxneCorr": true, "xScaleCorr": true,
                    "onlineEverySec": 30,
                    "ranges": {...}, "gates": {...}, "beamAtMidTarget": true,
-                   "recoilCuts": { "16N(d,p)17N": "rdtCuts.root:cut_dp" } },
+                   "recoilCuts": { "17N": "rdtCuts.root:cut_17N", "all": "none" } },
       "cali":    { "source": "228Th", "threshold": 0.05 },
       "panel":   { "runs": "", "followLatest": true },
       "runGroups": [ { "name": "good alpha", "runs": "3-9,12,!5", "comment": "228Th" } ]
@@ -18,11 +18,12 @@ type is an error (the file is edited by hand, and written by the panel).
 load() gives runGroups as [{"name", "runs" (a string; an array [1, "3-9"] in the file is joined), "comment"}].
 
 "monitor" holds EVERY setting of the Monitor (Ryan, 2026-12-18: one settings file; working/Monitor.C keeps
-only code, the hooks): the corrections, the histogram ranges, the gates, the recoil cut per channel. The
+only code, the hooks): the corrections, the histogram ranges, the gates, the recoil cuts. The
 Monitor reads this file itself (ClassMonitor MonSettings::LoadAnalysis); the two sets of defaults are the same.
 Nested defaults: a dict of fixed keys (ranges, gates) is checked key by key; a list of numbers keeps its
 length (an empty default list = any length of integers: skipDetID); recoilCuts (an empty default dict) maps
-any channel name to a cut string.
+any cut name to a cut string, in order (not tied to a reaction: the Monitor gives every cut its own Ex or Q,
+the first is the main one); ranges.q is "auto" or [bin keV, min, max].
 
 save() changes the text as little as it can, so hand-written comments stay: a setting's value is replaced
 inside its own section; in runGroups an entry whose value did not change keeps its text (and the
@@ -46,7 +47,7 @@ DEFAULTS = {
                 "onlineEverySec": 30.0,
                 "ranges": {"rawE": [400, 0, 3000], "eCal": [400, 0, 10], "rdtE": [500, 0, 8000],
                            "rdtDE": [500, 0, 8000], "thetaCM": [200, 0, 50], "coinTime": [400, -200, 200],
-                           "ex": [100, -2, 10]},
+                           "ex": [100, -2, 10], "q": "auto"},
                 "gates": {"timeGateOn": True, "time": [-50, 50], "eCal": [0.5, 20], "x": 0.9, "thetaCM": 10.0,
                           "skipDetID": [], "simpleOnly": False},
                 "beamAtMidTarget": True,
@@ -77,6 +78,13 @@ def defaults():
 
 def _check(v, want, where):
     """v against the default want (see the module doc); returns v normalized; Error on a mismatch"""
+    if where == "monitor.ranges.q":                  # "auto" or [bin keV, min, max]
+        if v == "auto":
+            return v
+        if (not isinstance(v, list) or len(v) != 3
+                or any(not isinstance(x, (int, float)) or isinstance(x, bool) for x in v)):
+            raise Error(f'"{where}" must be "auto" or [bin keV, min, max]')
+        return list(v)
     if isinstance(want, dict):
         if not isinstance(v, dict):
             raise Error(f'"{where}" must be an object')
@@ -182,10 +190,13 @@ def load(repo):
                     f'without spaces, commas, quotes or /')
     if not m["onlineEverySec"] > 0:
         raise Error(f'{p}: "monitor.onlineEverySec" must be > 0')
-    for k, (n, lo, hi) in m["ranges"].items():
-        if k == "ex" and not n > 0:
-            raise Error(f'{p}: "monitor.ranges.ex" is [bin keV, min, max]: the bin must be > 0')
-        if k != "ex" and not (n >= 1 and float(n).is_integer()):
+    for k, r in m["ranges"].items():
+        if r == "auto":
+            continue
+        n, lo, hi = r
+        if k in ("ex", "q") and not n > 0:
+            raise Error(f'{p}: "monitor.ranges.{k}" is [bin keV, min, max]: the bin must be > 0')
+        if k not in ("ex", "q") and not (n >= 1 and float(n).is_integer()):
             raise Error(f'{p}: "monitor.ranges.{k}" is [nBin, min, max]: nBin must be a whole number >= 1')
         if not lo < hi:
             raise Error(f'{p}: "monitor.ranges.{k}" needs min < max')
@@ -229,7 +240,9 @@ TEMPLATE = """\
       "rdtDE": [500, 0, 8000],      // recoil dE
       "thetaCM": [200, 0, 50],      // deg
       "coinTime": [400, -200, 200], // t_recoil - t_e [ns]
-      "ex": [100, -2, 10]           // Ex: [bin keV, min MeV, max MeV]
+      "ex": [100, -2, 10],          // Ex: [bin keV, min MeV, max MeV]
+      "q": "auto"                   // Q = Q0 - Ex (several reactions reach an array): [bin keV, min, max], or
+                                    //   "auto": the levels' Q0 - Ex, padded, with the ex bin
     },
     "gates": {
       "timeGateOn": true,
@@ -241,10 +254,11 @@ TEMPLATE = """\
       "simpleOnly": false       // only detectors with exactly 1 e, 1 xf, 1 xn
     },
     "beamAtMidTarget": true,    // beam energy at mid-target (needs `Solaris stopping` tables)
-    // recoil cut per channel of config.jsonc (`Solaris rdtcut`, or the panel). A key without the beam's
-    // [Ex] ("16N(d,p)17N") also covers "16N[0.16](d,p)17N". "file.root:name" = a TCutG (every sector) or a
+    // recoil cuts, name : cut (`Solaris rdtcut --cut NAME`, or the panel). Not tied to a reaction: every
+    // cut gets its own Ex (or Q) histogram, drawn overlaid, and is drawn on the dE-E plots; the FIRST is the
+    // main one (E-Z gated and the detailed Ex plots). "file.root:name" = a TCutG (every sector) or a
     // TObjArray of TCutG (one per sector; x = E, y = dE); "file.root" = its "cutList"; "none" = no recoil
-    // requirement. A channel without an entry gets no Ex.
+    // requirement. No cut = no Ex.
     "recoilCuts": {}
   },
   "cali": {
@@ -550,6 +564,12 @@ def _render(v):
     return _literal(v)
 
 
+def same(a, b):
+    """two settings (as load() gives) equal, the order of mappings included (recoilCuts[0] = the main cut;
+    Python's == ignores dict order)"""
+    return _equal(a, b)
+
+
 def _equal(a, b):
     if isinstance(a, bool) or isinstance(b, bool):
         return a is b
@@ -558,5 +578,5 @@ def _equal(a, b):
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_equal(a[k], b[k]) for k in a)
+        return list(a) == list(b) and all(_equal(a[k], b[k]) for k in a)   # order counts: recoilCuts[0] = the main cut
     return a == b

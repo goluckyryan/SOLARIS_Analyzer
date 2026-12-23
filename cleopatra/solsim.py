@@ -5446,7 +5446,7 @@ class BeamYieldTab(QtWidgets.QWidget):
                                "(Sim Result: pHitID, code 1)", 0, 100)
         self.ed_cnt = num(100, "counts wanted in the peak")
         b_cfg = QtWidgets.QPushButton("Target from config")
-        b_cfg.setToolTip("thickness = density x thickness_cm, molar mass of the compound, and the number of target\n"
+        b_cfg.setToolTip("thickness = thickness_ugcm2, molar mass of the compound, and the number of target\n"
                          "isotopes in it, from config.jsonc (Setup tab)")
         b_cfg.clicked.connect(self.from_config)
         self.lbl_n = QtWidgets.QLabel()
@@ -5556,7 +5556,7 @@ class BeamYieldTab(QtWidgets.QWidget):
             m = mt.mass(A, Z)
             mol += n * ((m + Z * self.ME_MEV) / self.U_MEV if m is not None else A)   # atomic mass [u]
         n_t = sum(n for name, A, Z, n in c.material if (A, Z) == (c.targetA, c.targetZ))
-        self.ed_thk.setText(f"{c.density_gcm3 * c.thickness_cm * 1e6:.4g}")
+        self.ed_thk.setText(f"{c.thickness_ugcm2:.4g}")
         self.ed_mol.setText(f"{mol:.4f}")
         self.ed_nper.setText(f"{n_t:g}")
         self.compute_yield()
@@ -5717,7 +5717,7 @@ def target_nuclei(cfg, per_molecule):
     for name, A, Z, n in cfg.material:
         m = mt.mass(A, Z)
         mol += n * ((m + Z * BeamYieldTab.ME_MEV) / BeamYieldTab.U_MEV if m is not None else A)   # atomic mass [u]
-    return cfg.density_gcm3 * cfg.thickness_cm * BeamYieldTab.NA * per_molecule / mol if mol > 0 else float("nan")
+    return cfg.thickness_ugcm2 * 1e-6 * BeamYieldTab.NA * per_molecule / mol if mol > 0 else float("nan")
 
 
 class ElasticTab(QtWidgets.QWidget):
@@ -6328,8 +6328,7 @@ class RecoilTab(QtWidgets.QWidget):
     # ---- config
     def set_config(self, cfg):
         first = self.cfg is None
-        if cfg is not None and (self.cfg is None or cfg.material != self.cfg.material
-                                or cfg.density_gcm3 != self.cfg.density_gcm3):
+        if cfg is not None and (self.cfg is None or cfg.material != self.cfg.material):   # tables per g/cm2
             self.tables = recoil.Tables(cfg)
         elif cfg is not None and self.tables is not None:
             self.tables.cfg = cfg

@@ -138,8 +138,8 @@ int Transfer(
       if( !msb[k].HasStraggling() ) lossOnly += " " + rc.light.Name;
       if( !msB[k].HasStraggling() ) lossOnly += " " + rc.name + ":heavy";
     }
-    printf("----- target scattering on: %s, %.4g g/cm3 x %.4g um; energy loss + energy and angular straggling%s%s\n",
-           cfg.materialName.c_str(), reactionConfig.targetDensity, reactionConfig.targetThickness * 1e4,
+    printf("----- target scattering on: %s, %.4g ug/cm2; energy loss + energy and angular straggling%s%s\n",
+           cfg.materialName.c_str(), reactionConfig.targetUgcm2,
            lossOnly.empty() ? "" : "; energy loss only (SRIM table) for:", lossOnly.c_str());
   }
   const bool isBeamOffset  = reactionConfig.beamX != 0 || reactionConfig.beamY != 0 ||
@@ -472,12 +472,12 @@ int Transfer(
     }
   }
   
-  double depthUm = 0;        /// reaction depth in the target, um
+  double depthUg = 0;        /// reaction depth in the target, ug/cm2
   double KEAvertex = 0;      /// beam energy at the vertex, MeV/u
   double thetaVertex = 0;    /// beam angle at the vertex, mrad
   double TbLoss = 0, TBLoss = 0;   /// energy lost in the target by the light / heavy particle, MeV
   if( isScattering ){
-    tree->Branch("depth",              &depthUm, "depth_um/D");
+    tree->Branch("depth",              &depthUg, "depth_ugcm2/D");
     tree->Branch("beamKEAvertex",    &KEAvertex, "beamKEAvertex/D");
     tree->Branch("beamThetaVertex", &thetaVertex, "beamThetaVertex_mrad/D");
     tree->Branch("TbLoss",              &TbLoss, "TbLoss/D");
@@ -754,19 +754,19 @@ int Transfer(
   
       //==== the beam at the reaction vertex. theta is in mrad (config, tree); TransferReaction
       ///    takes radians (the old code passed mrad as radians, hidden while every config had 0)
-      double depth = 0;                  /// reaction depth in the target, cm
+      double depth = 0;                  /// reaction depth in the target, mg/cm2
       double thetaV = theta * 1e-3, phiV = phiBeam;
       KEAvertex = KEA;
       if( isScattering ){
-        depth = reactionConfig.targetThickness * gRandom->Rndm();
+        depth = reactionConfig.targetMgcm2() * gRandom->Rndm();
         transfer[rID].SetIncidentEnergyAngle(KEA, thetaV, phiV);
         transfer[rID].CalReactionConstant();
-        msA[rID].SetTarget(reactionConfig.targetDensity, depth);
+        msA[rID].SetTarget(depth);
         TLorentzVector PAv = msA[rID].Scattering(transfer[rID].GetPA());   /// energy loss + straggling to the vertex
         KEAvertex = msA[rID].GetKE() / transfer[rID].GetRecoil().beamA;
         if( PAv.P() > 0 ){ thetaV = PAv.Theta(); phiV = PAv.Phi(); }
       }
-      depthUm = depth * 1e4;
+      depthUg = depth * 1e3;
       thetaVertex = thetaV * 1e3;
       transfer[rID].SetIncidentEnergyAngle(KEAvertex, thetaV, phiV);
       transfer[rID].CalReactionConstant();
@@ -790,11 +790,11 @@ int Transfer(
       ///    thickness; backward: back through the depth), before the heavy recoil decays
       TbLoss = TBLoss = 0;
       if( isScattering ){
-        const double t = reactionConfig.targetThickness;
-        msb[rID].SetTarget(reactionConfig.targetDensity, Pb.Theta() < TMath::PiOver2() ? t - depth : depth);
+        const double t = reactionConfig.targetMgcm2();
+        msb[rID].SetTarget(Pb.Theta() < TMath::PiOver2() ? t - depth : depth);
         Pb = msb[rID].Scattering(Pb);
         TbLoss = msb[rID].GetKELoss();
-        msB[rID].SetTarget(reactionConfig.targetDensity, PB.Theta() < TMath::PiOver2() ? t - depth : depth);
+        msB[rID].SetTarget(PB.Theta() < TMath::PiOver2() ? t - depth : depth);
         PB = msB[rID].Scattering(PB);
         TBLoss = msB[rID].GetKELoss();
       }

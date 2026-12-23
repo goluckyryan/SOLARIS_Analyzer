@@ -4,7 +4,7 @@
 Ported from digios Armory/RDTCutCreator.py (the drawing and editing as there). Run by `Solaris rdtcut RUNS`
 (and the panel's Monitor group, "Recoil cuts"), in working/:
 
-    rdtcut.py ../root_data/gen_run021.root [more files] [--channel NAME] [-o rdtCuts.root] [--name N]
+    rdtcut.py ../root_data/gen_run021.root [more files] [--cut NAME] [-o rdtCuts.root] [--name N]
               [--emin ..] [--emax ..] [--demin ..] [--demax ..] [--logz] [--no-grid]
 
 Data: per entry ClassRecoil::Best() (in the event window), only the pairs with E and dE, raw values:
@@ -13,9 +13,11 @@ Sector s = recoil ID 2s (E) and 2s+1 (dE); the number of sectors comes from the 
 
 Saved: a TObjArray of TCutG, cut0 .. cut<n-1> (one per sector, x = E, y = dE) under --name in the -o file,
 which is opened for update: other objects in it stay, an object of that name is replaced. --name defaults to
-cut_<channel> with --channel, else cutList. With --channel (a config.jsonc channel name, e.g. 16N(d,p)17N) the
-cut is also set in analysis.jsonc: monitor.recoilCuts["16N(d,p)17N"] = "rdtCuts.root:cut_16N_d_p_17N"
-("rdtCuts.root" alone = its "cutList").
+cut_<NAME> with --cut, else cutList. With --cut NAME (the cut's own name, any you like, e.g. 17N or
+17N_tight; not tied to a reaction) the cut is also set in analysis.jsonc: monitor.recoilCuts["17N"] =
+"rdtCuts.root:cut_17N" (added last, or replacing the cut of that name in place). The Monitor draws every
+cut and gives each its own Ex (or Q); the first in the list is the main one. ("rdtCuts.root" alone = its
+"cutList".)
 
 Window, for each sector in turn:
    left click          : add a vertex
@@ -593,20 +595,20 @@ def _anaconf():
     return anaconf, Path.cwd().resolve().parent
 
 
-def set_recoil_cut(channel, spec):
-    """monitor.recoilCuts[channel] = spec in analysis.jsonc; returns its path"""
+def set_recoil_cut(name, spec):
+    """monitor.recoilCuts[name] = spec in analysis.jsonc (in place, else last); returns its path"""
     anaconf, repo = _anaconf()
     conf = anaconf.load(repo)
     cuts = dict(conf["monitor"]["recoilCuts"])
-    cuts[channel] = spec
+    cuts[name] = spec
     conf["monitor"]["recoilCuts"] = cuts
     return anaconf.save(repo, {"monitor": conf["monitor"]})
 
 
-def cut_name(channel):
-    """the object name for a channel: 16N(d,p)17N -> cut_16N_d_p_17N"""
+def cut_name(name):
+    """the object name for a cut name: 17N -> cut_17N, 16N(d,p)17N -> cut_16N_d_p_17N"""
     import re
-    return "cut_" + (re.sub(r"[^A-Za-z0-9.]+", "_", channel).strip("_").replace(".", "p") or "x")
+    return "cut_" + (re.sub(r"[^A-Za-z0-9.]+", "_", name).strip("_").replace(".", "p") or "x")
 
 
 def auto_range(v):
@@ -625,9 +627,9 @@ def main(argv=None):
                                 epilog=__doc__.split("\n\n", 1)[1])
     p.add_argument("files", nargs="+", help="gen_runXXX.root files")
     p.add_argument("-o", "--output", default="rdtCuts.root", help="cut file (default rdtCuts.root, here)")
-    p.add_argument("--channel", default="", help="the config.jsonc channel the cut is for: saved also to "
-                                                 "analysis.jsonc monitor.recoilCuts (here = working/)")
-    p.add_argument("-n", "--name", default="", help="object name in the file (default cut_<channel>, else cutList)")
+    p.add_argument("--cut", default="", help="the cut's name (any, e.g. 17N): saved also to analysis.jsonc "
+                                             "monitor.recoilCuts (here = working/)")
+    p.add_argument("-n", "--name", default="", help="object name in the file (default cut_<cut>, else cutList)")
     p.add_argument("--entries", type=int, default=-1, help="the first N entries only")
     for k in ("emin", "emax", "demin", "demax"):
         p.add_argument(f"--{k}", type=float, help="axis range (default from the data)")
@@ -636,7 +638,7 @@ def main(argv=None):
     p.add_argument("--report", default="", help=argparse.SUPPRESS)    # a file to receive "<file>:<name>" when saved
     args = p.parse_args(argv)
     if not args.name:
-        args.name = cut_name(args.channel) if args.channel else "cutList"
+        args.name = cut_name(args.cut) if args.cut else "cutList"
     missing = [f for f in args.files if not os.path.isfile(f)]
     if missing:
         print(f"ERR file(s) not found: {missing}")
@@ -690,16 +692,15 @@ def main(argv=None):
     if out.is_absolute() and out.resolve().parent == Path.cwd().resolve():
         out = Path(out.name)                            # the Monitor runs here (working/)
     spec = str(out) if cc.name == "cutList" else f"{out}:{cc.name}"
-    if args.channel:
+    if args.cut:
         try:
-            where = set_recoil_cut(args.channel, spec)
-            print(f"      {where}: monitor.recoilCuts[\"{args.channel}\"] = \"{spec}\"")
+            where = set_recoil_cut(args.cut, spec)
+            print(f"      {where}: monitor.recoilCuts[\"{args.cut}\"] = \"{spec}\"")
         except Exception as err:                    # noqa: BLE001  the cut is saved; only the setting failed
             print(f"ERR analysis.jsonc not updated: {err}")
             return 1
     else:
-        print(f"      analysis.jsonc:  \"recoilCuts\": {{ \"<channel>\": \"{spec}\" }}   (or --channel NAME; the "
-              f"Monitor lists its channels)")
+        print(f"      analysis.jsonc:  \"recoilCuts\": {{ \"<name>\": \"{spec}\" }}   (or --cut NAME)")
     if args.report:
         Path(args.report).write_text(f"{os.path.abspath(cc.output)}:{cc.name}\n")
     return 0

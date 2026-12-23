@@ -1,8 +1,14 @@
 """`Solaris analysis`: the analysis control panel (greatPlan.md 7c, B15). PyQt6.
 
 The panel only sets things up and runs commands; the physics stays in C++/ROOT:
+  - DAQ (a line under the header): daq.jsonc as it is (read only) with the DAQ's state and when it was last
+    listed; "Edit…" opens a dialog to set daqHost / daqRawDataPath (Test lists the DAQ with those values,
+    Save writes only the two values, comments kept).
   - Runs: the runs in data_raw / root_data (files, size, minutes, start, DAQ comment, build state); pick one,
-    a range or several (rows, or type "42-60,64").
+    a range or several (rows, or type "42-60,64"). With a daqHost the DAQ is listed too (on Refresh and every
+    60 s, in the background; its expInfo.jsonc and RunTimeStamp.* pulled into data_raw): "on DAQ" = not
+    downloaded yet, "incomplete" = the local copy is short. Download copies the runs picked
+    (`Solaris download RUNS`); Build / Process / ... download what they need anyway.
   - Build: SolBuilder window, trace mode, threads, jobs, no download, force build  ->  `Solaris run RUNS ...`
     (force build also goes with Process / Batch / Online: those build what is missing or out of date first)
   - Calibration (5.2), two sessions on the runs picked: "e gain" on alpha-source runs (source, peak
@@ -37,6 +43,7 @@ for _p in (_HERE, _HERE.parent / "cleopatra"):
         sys.path.insert(0, str(_p))
 
 import anaconf     # noqa: E402
+import daqconf     # noqa: E402
 import pipeline    # noqa: E402
 import runspec     # noqa: E402
 
@@ -48,9 +55,10 @@ ANSI_COLORS = ["#5c5c5c", "#f14c4c", "#23d18b", "#e5e510", "#3b8eea", "#d670d6",
                "#767676", "#f14c4c", "#23d18b", "#f5f543", "#3b8eea", "#d670d6", "#29b8db", "#ffffff"]   # 90-97
 SOLARIS_CLI = _HERE / "Solaris"
 STATE_TEXT = {"built": "built", "outdated": "out of date", "notbuilt": "not built", "nosol": "root file only",
-              "unknown": "?"}
+              "unknown": "?", "ondaq": "on DAQ", "incomplete": "incomplete"}
 STATE_COLOR = {"built": "#2e7d32", "outdated": "#e65100", "notbuilt": "#757575", "nosol": "#1565c0",
-               "unknown": "#757575"}
+               "unknown": "#757575", "ondaq": "#6a1b9a", "incomplete": "#c62828"}
+DAQ_EVERY_S = 60                 # the DAQ is listed on Refresh and at most this often by the auto refresh
 NEW_RUN = re.compile(r"\[online\] run (\d+) has started")
 CALI_WROTE = re.compile(r"ClassCali: wrote (\S+)")
 CALI_STEPS = (("e", "e gain"), ("xfxn", "xf-xn"), ("xfxne", "xf+xn = e"), ("x", "x-scale"))
@@ -76,6 +84,103 @@ FIXED_CORR = (("xfxnCorr", "xf-xn", "correction_xf_xn.dat"),
               ("xfxneCorr", "xf+xn = e", "correction_xfxn_e.dat"),
               ("xScaleCorr", "x-scale", "correction_scaleX.dat"))
 FIXED_FLAG = {"xfxnCorr": "xfxn", "xfxneCorr": "xfxne", "xScaleCorr": "xscale"}
+# the Hist. Settings tab: analysis.jsonc monitor.ranges, one row each (key, label, what)
+RANGE_ROWS = (("rawE", "rawE", "e, xf, xn [ch]"), ("eCal", "eCal", "MeV, E-z"), ("rdtE", "rdtE", "recoil E (raw)"),
+              ("rdtDE", "rdtDE", "recoil dE"), ("thetaCM", "thetaCM", "deg"),
+              ("coinTime", "coinTime", "t_recoil - t_e [ns]"), ("ex", "ex", "Ex: bin keV, MeV"),
+              ("q", "q", "Q = Q0 - Ex: bin keV, MeV"))
+BAD_STYLE = "background: #ffcdd2"
+
+
+def fmt_num(v):
+    """a number as typed: 3000, -0.5, 0.025"""
+    return f"{float(v):.10g}"
+
+
+class NumEdit(QtWidgets.QLineEdit):
+    """a number field showing the number as it is (no trailing zeros); value() = None when it is not one"""
+
+    def __init__(self, width=70, parent=None):
+        super().__init__(parent)
+        self.setMaximumWidth(width)
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+
+    def value(self):
+        try:
+            v = float(self.text())
+        except ValueError:
+            return None
+        return v if v == v and abs(v) != float("inf") else None
+
+    def setValue(self, v):
+        self.setText(fmt_num(v))
+
+    def mark(self, ok):
+        self.setStyleSheet("" if ok else BAD_STYLE)
+
+
+GATE_BOX_W = 110                 # the Gates boxes, one column, one width
+
+
+class PairEdit(QtWidgets.QLineEdit):
+    """two numbers in one field, "min, max"; value() = [min, max] with min < max, or None"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
+        self.setPlaceholderText("min, max")
+
+    def value(self):
+        parts = self.text().replace(",", " ").split()
+        try:
+            a, b = (float(p) for p in parts)
+        except ValueError:                           # not two numbers
+            return None
+        return [a, b] if a < b else None
+
+    def setValue(self, v):
+        self.setText(", ".join(fmt_num(x) for x in v))
+
+    def mark(self, ok):
+        self.setStyleSheet("" if ok else BAD_STYLE)
+
+
+def array_det_ids(work):
+    """the array detIDs (the e slots mapped in working/Mapping.h), or None when it cannot be read"""
+    try:
+        code = (Path(work) / "Mapping.h").read_text()
+    except OSError:
+        return None
+    code = re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", code), flags=re.S)
+    names = re.search(r"detTypeName[^=]*=\s*\{([^}]*)\}", code)
+    maxes = re.search(r"detMaxID[^=]*=\s*\{([^}]*)\}", code)
+    m = re.search(r"\bmap\s*=\s*\{", code)
+    if not (names and maxes and m):
+        return None
+    names = re.findall(r'"([^"]*)"', names.group(1))
+    maxes = [int(v) for v in re.findall(r"-?\d+", maxes.group(1))]
+    if "e" not in names or len(names) != len(maxes):
+        return None
+    k = names.index("e")
+    lo, hi = (0 if k == 0 else maxes[k - 1]), maxes[k]
+    depth, i = 1, m.end()
+    while i < len(code) and depth:
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        i += 1
+    return sorted({d - lo for d in (int(v) for v in re.findall(r"-?\d+", code[m.end():i - 1])) if lo <= d < hi})
+
+
+def id_list_text(ids):
+    """[0, 1, 2, 5] -> "0-2, 5\""""
+    out, ids = [], sorted(ids)
+    i = 0
+    while i < len(ids):
+        j = i
+        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
+            j += 1
+        out.append(str(ids[i]) if i == j else f"{ids[i]}-{ids[j]}")
+        i = j + 1
+    return ", ".join(out)
 
 
 def correction_tags(work, stem):
@@ -83,25 +188,6 @@ def correction_tags(work, stem):
     out = []
     for f in sorted(Path(work).glob(f"correction_{stem}_*.dat")):
         out.append(f.name[len(f"correction_{stem}_"):-4])
-    return out
-
-
-def recoil_channels(work):
-    """the names a recoilCuts key can take: each enabled config.jsonc channel, and, for a reaction with
-    several beams, its name without the beam [Ex] (= every beam). [] when config.jsonc does not load."""
-    try:
-        import configcheck
-        cfg = configcheck.load_file(str(Path(work) / "config.jsonc"))
-    except Exception:                                # noqa: BLE001  the Monitor says what is wrong
-        return []
-    out = []
-    for R in cfg.channels:
-        if not R.enabled:
-            continue
-        bare = re.sub(r"\[[^\]]*\]", "", R.name, count=1)
-        for n in ((bare, R.name) if bare != R.name else (R.name,)):
-            if n not in out:
-                out.append(n)
     return out
 
 
@@ -345,22 +431,105 @@ class CommandLog(QtWidgets.QWidget):
 
 #================================================================ the run table, filled in a thread
 class TableWorker(QtCore.QThread):
-    ready = QtCore.pyqtSignal(list, str)
+    """the run table off the GUI thread. daq: None = list the DAQ now (ssh), else the last daq_status() to reuse"""
+    ready = QtCore.pyqtSignal(list, str, object)
 
-    def __init__(self, repo, window, trace, parent=None):
+    def __init__(self, repo, window, trace, daq=None, parent=None):
         super().__init__(parent)
-        self.repo, self.window, self.trace = Path(repo), window, trace
+        self.repo, self.window, self.trace, self.daq = Path(repo), window, trace, daq
 
     def run(self):
+        daq = self.daq
         try:
+            if daq is None:
+                daq = pipeline.daq_status(self.repo)
+            remote = daq["runs"] if daq.get("state") == "ok" else None
             exe = self.repo / "armory" / "SolBuilder"
             name = pipeline.experiment(self.repo)
-            rows = pipeline.run_table(self.repo, exe, name, self.window, self.trace) if exe.is_file() else \
-                [dict(r, state="unknown", why="SolBuilder not built (Build makes it)")
-                 for r in pipeline.run_table(self.repo, Path("/nonexistent"), name, self.window, self.trace)]
-            self.ready.emit(rows, "")
+            rows = pipeline.run_table(self.repo, exe, name, self.window, self.trace, remote) if exe.is_file() else \
+                [dict(r, state="unknown" if r["state"] not in ("ondaq", "incomplete") else r["state"],
+                      why=r["why"] or "SolBuilder not built (Build makes it)")
+                 for r in pipeline.run_table(self.repo, Path("/nonexistent"), name, self.window, self.trace, remote)]
+            self.ready.emit(rows, "", daq)
         except Exception as e:                       # noqa: BLE001  shown in the panel
-            self.ready.emit([], str(e))
+            self.ready.emit([], str(e), daq)
+
+
+#================================================================ daq.jsonc
+class DaqDialog(QtWidgets.QDialog):
+    """daqHost and daqRawDataPath of daq.jsonc. Test lists the DAQ with the values typed (nothing copied);
+    Save writes only the two values (daqconf.save: comments kept)."""
+
+    def __init__(self, repo, exp_name, parent=None):
+        super().__init__(parent)
+        self.repo, self.exp = Path(repo), exp_name
+        self.setWindowTitle("daq.jsonc: where the runs are downloaded from")
+        try:
+            conf = daqconf.load(self.repo) or {"daqHost": "", "daqRawDataPath": "/mnt/data0/{expName}/"}
+        except (OSError, ValueError) as e:
+            conf = {"daqHost": "", "daqRawDataPath": "/mnt/data0/{expName}/"}
+            QtCore.QTimer.singleShot(0, lambda: self.result.setText(f"<span style='color:#c62828'>{e}</span>"))
+        lay = QtWidgets.QFormLayout(self)
+        self.host = QtWidgets.QLineEdit(conf["daqHost"], placeholderText="empty = no download (the DAQ machine's clone)")
+        self.host.setToolTip("ssh target, e.g. Solaris@solarisdaq; ssh key login (ssh-copy-id), never a password")
+        self.path = QtWidgets.QLineEdit(conf["daqRawDataPath"])
+        self.path.setToolTip("the DAQ's rawDataPath; {expName} = the experiment")
+        self.preview = QtWidgets.QLabel()
+        self.result = QtWidgets.QLabel()
+        self.result.setWordWrap(True)
+        self.result.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addRow("daqHost", self.host)
+        lay.addRow("daqRawDataPath", self.path)
+        lay.addRow("folder", self.preview)
+        lay.addRow("", self.result)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Save
+                                        | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        self.testBtn = bb.addButton("Test", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        self.testBtn.setToolTip("list the DAQ folder with these values (ssh key login, 3 s connect timeout)")
+        self.testBtn.clicked.connect(self.test)
+        bb.accepted.connect(self.save)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        self.host.textChanged.connect(self._preview)
+        self.path.textChanged.connect(self._preview)
+        self._preview()
+        self.resize(640, self.sizeHint().height())
+
+    def _preview(self):
+        host, path = self.host.text().strip(), self.path.text().strip()
+        if not host:
+            self.preview.setText("<i>no daqHost: no download, the local data_raw is used</i>")
+        elif "{expName}" not in path:
+            self.preview.setText("<span style='color:#c62828'>needs {expName}</span>")
+        else:
+            self.preview.setText(f"<code>{host}:{daqconf.remote_dir({'daqRawDataPath': path}, self.exp)}</code>")
+
+    def test(self):
+        host, path = self.host.text().strip(), self.path.text().strip()
+        if not host or "{expName}" not in path:
+            self.result.setText("give a daqHost and a path with {expName}")
+            return
+        remote = daqconf.remote_dir({"daqRawDataPath": path}, self.exp)
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            runs, err = pipeline.remote_list(host, remote, self.exp)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if err:
+            hint = " &nbsp;(set up the key: <code>ssh-copy-id " + host + "</code>)" if "ermission denied" in err else ""
+            self.result.setText(f"<span style='color:#c62828'>{err}</span>{hint}")
+        else:
+            rr = sorted(runs)
+            self.result.setText(f"<span style='color:#2e7d32'>reachable: {len(rr)} run(s)"
+                                + (f", {runspec.range_string(rr)}" if rr else "") + "</span>")
+
+    def save(self):
+        try:
+            daqconf.save(self.repo, self.host.text(), self.path.text())
+        except (OSError, ValueError) as e:
+            self.result.setText(f"<span style='color:#c62828'>not saved: {e}</span>")
+            return
+        self.accept()
 
 
 #================================================================ the panel
@@ -375,6 +544,8 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.repo = Path(repo)
         self.work = self.repo / "working"
         self._worker = None
+        self._daq = None             # the last pipeline.daq_status(), shown in the DAQ line and reused by the table
+        self._daqAt = None           # time.monotonic() of that listing
         self._loading = True
         self._followRestart = None
         self.conf = anaconf.defaults()
@@ -410,6 +581,17 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.header.setTextFormat(QtCore.Qt.TextFormat.RichText)
         self.header.setWordWrap(True)
         top.addWidget(self.header)
+        dr = QtWidgets.QHBoxLayout()
+        self.daqLabel = QtWidgets.QLabel()           # daq.jsonc as it is, read only, and the DAQ's state
+        self.daqLabel.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.daqLabel.setWordWrap(True)
+        self.daqLabel.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        dr.addWidget(self.daqLabel, 1)
+        self.daqEditBtn = QtWidgets.QPushButton("Edit…")
+        self.daqEditBtn.setToolTip("set daqHost / daqRawDataPath in daq.jsonc (this clone only, git-ignored)")
+        self.daqEditBtn.clicked.connect(self.edit_daq)
+        dr.addWidget(self.daqEditBtn, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        top.addLayout(dr)
 
         split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         top.addWidget(split, 1)
@@ -472,14 +654,32 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.runsEdit = QtWidgets.QLineEdit(placeholderText="42  40-45  42-60,64  last  @group  !45")
         self.runsEdit.editingFinished.connect(self._text_to_selection)
         r2.addWidget(self.runsEdit, 1)
+        self.downloadBtn = QtWidgets.QPushButton("Download")
+        self.downloadBtn.setToolTip("copy the runs picked from the DAQ, no build (Solaris download RUNS)")
+        self.downloadBtn.clicked.connect(self.do_download)
+        r2.addWidget(self.downloadBtn)
         self.refreshBtn = QtWidgets.QPushButton("Refresh")
-        self.refreshBtn.clicked.connect(self.refresh)
+        self.refreshBtn.setToolTip("the local files, and the DAQ listed now")
+        self.refreshBtn.clicked.connect(lambda: self.refresh(daq=True))
         r2.addWidget(self.refreshBtn)
         rl.addLayout(r2)
         hl.addWidget(runBox, 3)
 
-        side = QtWidgets.QVBoxLayout()
-        hl.addLayout(side, 2)
+        #--- Build, Calibration, Monitor: tabs (Monitor shown first)
+        self.sideTabs = QtWidgets.QTabWidget()
+        hl.addWidget(self.sideTabs, 2)
+
+        def page(box, stretch=True):
+            """a group box as a tab page (no frame title: the tab says it)"""
+            box.setTitle("")
+            box.setFlat(True)
+            w = QtWidgets.QWidget()
+            v = QtWidgets.QVBoxLayout(w)
+            v.setContentsMargins(4, 4, 4, 4)
+            v.addWidget(box, 0 if stretch else 1)
+            if stretch:
+                v.addStretch(1)
+            return w
 
         #--- build (compact: the terminal below gets the height)
         bBox = QtWidgets.QGroupBox("Build (SolBuilder)")
@@ -512,7 +712,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         bl.addWidget(self.noDownload, 2, 0, 1, 2)
         bl.addWidget(self.force, 2, 2)
         bl.addWidget(self.buildBtn, 2, 3)
-        side.addWidget(bBox, 3)                      # the three boxes fill the height of the Runs box
+        self.sideTabs.addTab(page(bBox), "Build")
 
         #--- calibration (array): two sessions in the ROOT tab, driven by the buttons
         #    e gain on alpha-source runs; xf-xn, xf+xn = e, x-scale on any runs (the Runs field picks them)
@@ -545,30 +745,35 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         cb.addWidget(self.caliEBtn, 2)
         cb.addWidget(self.caliXfBtn, 2)
         cl.addLayout(cb, 1, 0, 1, 5)
-        # Review and Save in one grid, so each step's two buttons are in the same column
+        # one row per step: name | Review | Save | the file it writes (Summary under Review)
         rs = QtWidgets.QGridLayout()
         rs.setVerticalSpacing(2)
-        rs.addWidget(QtWidgets.QLabel("Review"), 0, 0)
-        rs.addWidget(QtWidgets.QLabel("Save"), 1, 0)
+        rs.setHorizontalSpacing(8)
+        rs.addWidget(QtWidgets.QLabel("<b>Review</b>"), 0, 1, QtCore.Qt.AlignmentFlag.AlignHCenter)
+        rs.addWidget(QtWidgets.QLabel("<b>Save</b>"), 0, 2, QtCore.Qt.AlignmentFlag.AlignHCenter)
         self.caliShow = {}
         self.caliSave = {}                     # one per step: each step's file is saved on its own
-        for col, (key, label) in enumerate(CALI_STEPS, 1):
-            b = QtWidgets.QPushButton(label)
+        for row, (key, label) in enumerate(CALI_STEPS, 1):
+            rs.addWidget(QtWidgets.QLabel(label), row, 0)
+            b = QtWidgets.QPushButton("Review")
             b.setToolTip(f'show("{key}"): the calibrated histograms of this step, every detector')
             b.clicked.connect(lambda _, k=key: self.cali_send(f'show("{k}")'))
             self.caliShow[key] = b
-            rs.addWidget(b, 0, col)
-            b = QtWidgets.QPushButton(label)
+            rs.addWidget(b, row, 1)
+            b = QtWidgets.QPushButton("Save")
             b.setToolTip(f'save("{key}", false): this step\'s correction file only ({CALI_FILES[key]}) in '
                          'working/, overwritten (no .prev kept; an old .prev is deleted)')
             b.clicked.connect(lambda _, k=key: self.cali_send(f'save("{k}", false)'))
             self.caliSave[key] = b
-            rs.addWidget(b, 1, col)
-            rs.setColumnStretch(col, 1)
+            rs.addWidget(b, row, 2)
+            f = QtWidgets.QLabel(CALI_FILES[key])       # plain text: <source> is not a tag
+            f.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            f.setStyleSheet("color: gray; font-size: small")
+            rs.addWidget(f, row, 3)
         self.caliSumBtn = QtWidgets.QPushButton("Summary")
         self.caliSumBtn.clicked.connect(lambda: self.cali_send("summary()"))
-        rs.addWidget(self.caliSumBtn, 0, len(CALI_STEPS) + 1)
-        rs.setColumnStretch(len(CALI_STEPS) + 1, 1)
+        rs.addWidget(self.caliSumBtn, len(CALI_STEPS) + 1, 1)
+        rs.setColumnStretch(4, 1)              # the room left goes to the right, the buttons stay narrow
         cl.addLayout(rs, 2, 0, 1, 5)
         rd = QtWidgets.QHBoxLayout()
         rd.addWidget(QtWidgets.QLabel("Det"))
@@ -594,7 +799,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.caliStep.currentIndexChanged.connect(self._cali_hint)
         self._cali_steps(None)
         self.caliPrompt = [self.caliSumBtn, self.caliRedoBtn, self.caliSkipBtn, self.caliUnskipBtn]
-        side.addWidget(cBox, 4)
+        self.sideTabs.addTab(page(cBox), "Calibration")
 
         #--- monitor
         mBox = QtWidgets.QGroupBox("Monitor (ROOT)")
@@ -613,19 +818,90 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             fr.addWidget(cb)
         fr.addStretch(1)
         ml.addLayout(fr, 1, 1, 1, 3)
-        self.recoilCuts = {}                         # analysis.jsonc monitor.recoilCuts, as the panel edits it
-        self.cutChan = QtWidgets.QComboBox()
-        self.cutChan.setToolTip("the config.jsonc channel (reaction x beam); a name without the beam's [Ex] covers "
-                                "every beam of that reaction")
-        self.cutSpec = QtWidgets.QComboBox()
-        self.cutSpec.setToolTip("its recoil cut (analysis.jsonc monitor.recoilCuts): a TCutG or TObjArray of TCutG "
-                                "(one per sector) in working/*.root; none = no recoil requirement; no cut = no Ex")
-        ml.addWidget(QtWidgets.QLabel("recoil cut"), 2, 0)
-        ml.addWidget(self.cutChan, 2, 1)
-        ml.addWidget(self.cutSpec, 2, 2, 1, 2)
-        self.cutChan.currentIndexChanged.connect(lambda *_: self._show_cut())
-        self.cutSpec.currentIndexChanged.connect(self._cut_changed)
-        r = 3
+        ml.addWidget(QtWidgets.QLabel("beam"), 2, 0)
+        self.beamMid = QtWidgets.QCheckBox("energy at mid-target")
+        self.beamMid.setToolTip("beamAtMidTarget: the beam energy at the middle of the target "
+                                "(needs the `Solaris stopping` tables). Used from the next Process.")
+        ml.addWidget(self.beamMid, 2, 1, 1, 3)
+        #--- gates (analysis.jsonc monitor.gates); the Monitor reads them when it starts
+        ml.addWidget(QtWidgets.QLabel("<b>Gates</b>"), 3, 0, 1, 4)
+        gg = QtWidgets.QGridLayout()
+        gg.setContentsMargins(12, 0, 0, 0)
+        gg.setVerticalSpacing(2)
+        gg.setHorizontalSpacing(14)
+        gate_tip = " Used from the next Process (a ROOT session already open keeps its gates)."
+
+        def hint(text):
+            lb = QtWidgets.QLabel(text)
+            lb.setStyleSheet("color: gray")
+            return lb
+
+        def gate_row(row, label, box, unit, what):
+            """label | box | unit: every box in one column, the same width; what = its tooltip"""
+            gg.addWidget(label if isinstance(label, QtWidgets.QWidget) else QtWidgets.QLabel(label), row, 0)
+            box.setFixedWidth(GATE_BOX_W)
+            box.setToolTip(what)
+            gg.addWidget(box, row, 1)
+            gg.addWidget(QtWidgets.QLabel(unit), row, 2)
+
+        self.gateTimeOn = QtWidgets.QCheckBox("time")
+        self.gateTimeOn.setToolTip("timeGateOn: recoil-array coincidence window." + gate_tip)
+        self.gateTime = PairEdit()
+        gate_row(0, self.gateTimeOn, self.gateTime, "ns", "t_recoil - t_e: min, max")
+        self.gateECal = PairEdit()
+        gate_row(1, "eCal", self.gateECal, "MeV", "array eCal window: min, max")
+        self.gateX = NumEdit()
+        gate_row(2, "x", self.gateX, "%", "keep |X - 0.5| <= x / 2 (cuts the detector edges), 0 < x <= 1")
+        self.gateTheta = NumEdit()
+        gate_row(3, "θCM >", self.gateTheta, "deg", "Ex filled above it")
+        self.gateSkip = QtWidgets.QLineEdit(placeholderText="e.g. 11, 23")
+        gate_row(4, "skip det", self.gateSkip, "", "array detIDs left out")
+        self.gateSimple = QtWidgets.QCheckBox("simple hits only (exactly 1 e, 1 xf, 1 xn)")
+        gg.addWidget(self.gateSimple, 5, 0, 1, 4)
+        gg.setColumnStretch(3, 1)
+        for w in (self.gateTime, self.gateECal, self.gateX, self.gateTheta, self.gateSkip, self.gateSimple):
+            w.setToolTip((w.toolTip() + " " if w.toolTip() else "") + gate_tip.strip())
+        ml.addLayout(gg, 4, 0, 1, 4)
+        #--- recoil cuts: a table, name | cut, in order; the first row is the main cut
+        self.recoilCuts = {}                         # analysis.jsonc monitor.recoilCuts (name: spec, in order), as edited here
+        ml.addWidget(QtWidgets.QLabel("<b>Recoil cuts</b>"), 5, 0, 1, 4)
+        self.cutTable = QtWidgets.QTableWidget(0, 2)
+        self.cutTable.setHorizontalHeaderLabels(["Name", "Cut"])
+        self.cutTable.verticalHeader().setVisible(False)
+        self.cutTable.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.cutTable.horizontalHeader().setStretchLastSection(True)
+        self.cutTable.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.cutTable.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.cutTable.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
+                                      | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.cutTable.setToolTip("Cut: a TCutG or TObjArray of TCutG (one per sector) in working/*.root; "
+                                 "none = no recoil requirement. No cut = no Ex")
+        self.cutTable.itemChanged.connect(self._cut_renamed)
+        self.cutTable.itemSelectionChanged.connect(self._cut_buttons)
+        ml.addWidget(self.cutTable, 6, 0, 1, 4)
+        ml.setRowStretch(6, 1)
+        cr = QtWidgets.QHBoxLayout()
+        self.addCutBtn = QtWidgets.QPushButton("+ New")
+        self.addCutBtn.setToolTip("a new recoil cut, last (asks its name)")
+        self.delCutBtn = QtWidgets.QPushButton("Delete")
+        self.delCutBtn.setToolTip("remove the selected cut")
+        self.upCutBtn = QtWidgets.QPushButton("▲")
+        self.upCutBtn.setToolTip("move up (to the top = the main cut)")
+        self.downCutBtn = QtWidgets.QPushButton("▼")
+        self.rdtCutBtn = QtWidgets.QPushButton("Draw…")
+        self.rdtCutBtn.setToolTip("draw the recoil dE-E cuts (one per telescope) on the runs picked -> working/rdtCuts.root, "
+                                  "set as the selected cut (Solaris rdtcut --cut NAME)")
+        self.addCutBtn.clicked.connect(lambda: self.add_cut())
+        self.delCutBtn.clicked.connect(self.remove_cut)
+        self.upCutBtn.clicked.connect(lambda: self.move_cut(-1))
+        self.downCutBtn.clicked.connect(lambda: self.move_cut(1))
+        self.rdtCutBtn.clicked.connect(self.do_rdtcut)
+        for b in (self.addCutBtn, self.delCutBtn, self.upCutBtn, self.downCutBtn):
+            cr.addWidget(b)
+        cr.addStretch(1)
+        cr.addWidget(self.rdtCutBtn)
+        ml.addLayout(cr, 7, 0, 1, 4)
+        r = 8
         mb = QtWidgets.QHBoxLayout()
         self.processBtn = QtWidgets.QPushButton("Process")
         self.processBtn.setToolTip("build what is missing, then ROOT canvases of the runs chained")
@@ -635,13 +911,8 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.batchBtn.clicked.connect(self.do_batch)
         self.editBtn = QtWidgets.QPushButton("Edit Monitor.C")
         self.editBtn.clicked.connect(self.edit_monitor)
-        self.rdtCutBtn = QtWidgets.QPushButton("Recoil cuts")
-        self.rdtCutBtn.setToolTip("draw the recoil dE-E cuts (one per telescope) on the runs picked, for the recoil-cut channel -> working/rdtCuts.root, set as its recoil cut "
-                                  "(Solaris rdtcut --channel)")
-        self.rdtCutBtn.clicked.connect(self.do_rdtcut)
         mb.addWidget(self.processBtn)
         mb.addWidget(self.batchBtn)
-        mb.addWidget(self.rdtCutBtn)
         mb.addWidget(self.editBtn)
         ml.addLayout(mb, r, 0, 1, 4)
         ob = QtWidgets.QHBoxLayout()
@@ -657,7 +928,46 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         ob.addWidget(self.follow)
         ob.addWidget(self.onlineBtn, 1)
         ml.addLayout(ob, r + 1, 0, 1, 4)
-        side.addWidget(mBox, 4)
+        self.monitorPage = page(mBox, stretch=False)
+        self.sideTabs.addTab(self.monitorPage, "Monitor")
+
+        #--- histogram ranges (analysis.jsonc monitor.ranges): one row each, [nBin, min, max]
+        hBox = QtWidgets.QGroupBox("Hist. Settings")
+        hg = QtWidgets.QGridLayout(hBox)
+        hg.setVerticalSpacing(2)
+        hg.setHorizontalSpacing(8)
+        for col, text in ((1, "nBin"), (2, "min"), (3, "max")):
+            hg.addWidget(QtWidgets.QLabel(f"<b>{text}</b>"), 0, col, QtCore.Qt.AlignmentFlag.AlignHCenter)
+        self.rangeEdits = {}                         # key -> (nBin, min, max)
+        for row, (key, label, what) in enumerate(RANGE_ROWS, 1):
+            hg.addWidget(QtWidgets.QLabel(label), row, 0)
+            eds = (NumEdit(), NumEdit(), NumEdit())
+            eds[0].setToolTip("bin width [keV]" if key in ("ex", "q") else "number of bins (1D and 2D axes)")
+            for col, e in enumerate(eds, 1):
+                hg.addWidget(e, row, col)
+            self.rangeEdits[key] = eds
+            if key == "q":
+                self.qAuto = QtWidgets.QCheckBox("auto")
+                self.qAuto.setToolTip('"auto": the levels\' Q0 - Ex, padded, with the ex bin '
+                                      "(Q is used when several reactions reach one array)")
+                qh = QtWidgets.QHBoxLayout()
+                qh.addWidget(self.qAuto)
+                qh.addWidget(hint(what))
+                qh.addStretch(1)
+                hg.addLayout(qh, row, 4)
+            else:
+                hg.addWidget(hint(what), row, 4)
+        hg.setColumnStretch(4, 1)
+        hb = QtWidgets.QHBoxLayout()
+        hb.addWidget(hint("Used from the next Process; min < max."))
+        hb.addStretch(1)
+        self.rangeDefaultsBtn = QtWidgets.QPushButton("Defaults")
+        self.rangeDefaultsBtn.setToolTip("every range back to the built-in defaults (asks first)")
+        self.rangeDefaultsBtn.clicked.connect(self.range_defaults)
+        hb.addWidget(self.rangeDefaultsBtn)
+        hg.addLayout(hb, len(RANGE_ROWS) + 1, 0, 1, 5)
+        self.sideTabs.addTab(page(hBox), "Hist. Settings")
+        self.sideTabs.setCurrentWidget(self.monitorPage)
 
         #--- logs
         self.tabs = QtWidgets.QTabWidget()
@@ -681,7 +991,14 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         for cb in self.fixedCorr.values():
             cb.toggled.connect(self._changed)
         self.runsEdit.textChanged.connect(self._changed)
-        self._saveTimer = QtCore.QTimer(self, singleShot=True, interval=800)
+        for eds in self.rangeEdits.values():
+            for e in eds:
+                e.textChanged.connect(self._hist_changed)
+        for w in (self.gateTime, self.gateECal, self.gateX, self.gateTheta, self.gateSkip):
+            w.textChanged.connect(self._hist_changed)
+        for cb in (self.qAuto, self.gateTimeOn, self.gateSimple, self.beamMid):
+            cb.toggled.connect(self._hist_changed)
+        self._saveTimer =QtCore.QTimer(self, singleShot=True, interval=800)
         self._saveTimer.timeout.connect(self.save_settings)
         self._update_buttons()
 
@@ -716,55 +1033,251 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.recoilCuts = dict(m["recoilCuts"])
         self._fill_cut_widgets()
         self._update_corr_files()
+        self._fill_hist(m)
         self.groups = [dict(g) for g in self.conf["runGroups"]]
         self._fill_groups()
         self._update_run_extras()
 
-    def _fill_cut_widgets(self):
-        """the channel list (config.jsonc, and keys of the file that match none) and the cut files"""
-        self._cutSpecs = cut_objects(self.work)
-        cur = self.cutChan.currentData()
-        names = recoil_channels(self.work)
-        self.cutChan.blockSignals(True)
-        self.cutChan.clear()
-        for n in names:
-            self.cutChan.addItem(n, n)
-        for n in self.recoilCuts:
-            if n not in names:
-                self.cutChan.addItem(f"{n}  (not in config)", n)
-        i = self.cutChan.findData(cur)
-        if i < 0:                                    # first: a channel that has a cut
-            i = next((k for k in range(self.cutChan.count()) if self.cutChan.itemData(k) in self.recoilCuts), 0)
-        self.cutChan.setCurrentIndex(i)
-        self.cutChan.blockSignals(False)
-        self._show_cut()
+    #---------------------------------------------------------- ranges, gates, beam (monitor.*)
+    def _fill_hist(self, m):
+        """monitor.ranges / gates / beamAtMidTarget -> the widgets"""
+        was = self._loading
+        self._loading = True
+        self._show_ranges(m["ranges"])
+        g = m["gates"]
+        self.gateTimeOn.setChecked(bool(g["timeGateOn"]))
+        self.gateTime.setValue(g["time"])
+        self.gateECal.setValue(g["eCal"])
+        self.gateX.setValue(g["x"])
+        self.gateTheta.setValue(g["thetaCM"])
+        self.gateSkip.setText(", ".join(str(i) for i in g["skipDetID"]))
+        self.gateSimple.setChecked(bool(g["simpleOnly"]))
+        self.beamMid.setChecked(bool(m["beamAtMidTarget"]))
+        self._loading = was
+        self._check_hist()
 
-    def _show_cut(self):
-        chan = self.cutChan.currentData()
-        spec = self.recoilCuts.get(chan) if chan else None
-        self.cutSpec.blockSignals(True)
-        self.cutSpec.clear()
-        self.cutSpec.addItem("no cut (no Ex)", None)
-        self.cutSpec.addItem("none (no recoil requirement)", "none")
-        for sp in getattr(self, "_cutSpecs", []):
-            self.cutSpec.addItem(sp, sp)
-        i = next((k for k in range(self.cutSpec.count()) if same_cut(self.cutSpec.itemData(k), spec)), -1)
-        if i < 0:
-            self.cutSpec.addItem(f"{spec}  (not found)", spec)
-            i = self.cutSpec.count() - 1
-        self.cutSpec.setCurrentIndex(i)
-        self.cutSpec.setEnabled(chan is not None)
-        self.cutSpec.blockSignals(False)
+    def _hist_changed(self, *a):
+        self._check_hist()
+        self._changed()
 
-    def _cut_changed(self, *a):
-        chan = self.cutChan.currentData()
-        if not chan:
+    def _range_value(self, key):
+        """[n, min, max] of a row, or None when it is not valid (the row is marked)"""
+        eds = self.rangeEdits[key]
+        n, lo, hi = (e.value() for e in eds)
+        okN = n is not None and (n > 0 if key in ("ex", "q") else (n >= 1 and float(n).is_integer()))
+        okR = lo is not None and hi is not None and lo < hi
+        eds[0].mark(okN)
+        eds[1].mark(okR)
+        eds[2].mark(okR)
+        if not (okN and okR):
+            return None
+        return [n if key in ("ex", "q") else int(n), lo, hi]
+
+    def _skip_ids(self, valid):
+        """(ids, ok): the skip det field; ok = integers, each in valid (the array detIDs of Mapping.h; None =
+        not known: any id >= 0)"""
+        text = self.gateSkip.text().replace(",", " ").split()
+        try:
+            ids = [int(t) for t in text]
+        except ValueError:
+            return None, False
+        if valid is None:
+            return ids, all(i >= 0 for i in ids)
+        bad = [i for i in ids if i not in valid]
+        return ids, not bad
+
+    def _check_hist(self):
+        """mark the bad fields; the widgets that depend on a checkbox"""
+        for key in self.rangeEdits:
+            if key == "q" and self.qAuto.isChecked():
+                for e in self.rangeEdits[key]:
+                    e.mark(True)
+                    e.setEnabled(False)
+                continue
+            if key == "q":
+                for e in self.rangeEdits[key]:
+                    e.setEnabled(True)
+            self._range_value(key)
+        self.gateTime.setEnabled(self.gateTimeOn.isChecked())
+        for e in (self.gateTime, self.gateECal):
+            e.mark(e.value() is not None)
+        x = self.gateX.value()
+        self.gateX.mark(x is not None and 0 < x <= 1)
+        self.gateTheta.mark(self.gateTheta.value() is not None)
+        valid = array_det_ids(self.work)
+        ids, ok = self._skip_ids(valid)
+        self.gateSkip.setStyleSheet("" if ok else BAD_STYLE)
+        self.gateSkip.setToolTip("array detIDs left out, e.g. 11, 23" + (f" (Mapping.h: {id_list_text(valid)})" if valid else "")
+                                 + ". Used from the next Process.")
+
+    def hist_conf(self):
+        """monitor.ranges / gates / beamAtMidTarget from the widgets; a field that is not valid keeps the
+        value the file has (the last saved or loaded, so it is not saved until it is fixed)"""
+        m = (self._savedConf or self.conf)["monitor"]
+        ranges = {}
+        for key in self.rangeEdits:
+            if key == "q" and self.qAuto.isChecked():
+                ranges[key] = "auto"
+                continue
+            v = self._range_value(key)
+            ranges[key] = v if v is not None else m["ranges"][key]
+        g = dict(m["gates"])
+        g["timeGateOn"] = self.gateTimeOn.isChecked()
+        for key, e in (("time", self.gateTime), ("eCal", self.gateECal)):
+            if e.value() is not None:
+                g[key] = e.value()
+        x = self.gateX.value()
+        if x is not None and 0 < x <= 1:
+            g["x"] = x
+        if self.gateTheta.value() is not None:
+            g["thetaCM"] = self.gateTheta.value()
+        ids, ok = self._skip_ids(array_det_ids(self.work))
+        if ok:
+            g["skipDetID"] = ids
+        g["simpleOnly"] = self.gateSimple.isChecked()
+        return {"ranges": ranges, "gates": g, "beamAtMidTarget": self.beamMid.isChecked()}
+
+    def range_defaults(self):
+        if QtWidgets.QMessageBox.question(self, "Hist. Settings", "Every histogram range back to the defaults?") \
+                != QtWidgets.QMessageBox.StandardButton.Yes:
             return
-        spec = self.cutSpec.currentData()
-        if spec is None:
-            self.recoilCuts.pop(chan, None)
-        elif not same_cut(self.recoilCuts.get(chan), spec):
-            self.recoilCuts[chan] = spec
+        self._loading = True
+        self._show_ranges(anaconf.DEFAULTS["monitor"]["ranges"])
+        self._loading = False
+        self._hist_changed()
+
+    def _show_ranges(self, ranges):
+        """ranges -> the boxes; q "auto": the box is ticked and the q boxes show a start (the ex bin, Q
+        around 0) for when it is unticked"""
+        span = abs(anaconf.DEFAULTS["monitor"]["ranges"]["ex"][2])
+        for key, eds in self.rangeEdits.items():
+            r = ranges[key]
+            if key == "q":
+                self.qAuto.setChecked(r == "auto")
+                if r == "auto":
+                    r = [ranges["ex"][0], -span, span]
+            for e, v in zip(eds, r):
+                e.setValue(v)
+
+    def _fill_cut_widgets(self, select=None):
+        """the cut table: one row per cut, in order (the first, the main one, in bold); Cut = a combo of
+        none and the cut objects of working/*.root"""
+        self._cutSpecs = cut_objects(self.work)
+        cur = select if select is not None else self.selected_cut()
+        t = self.cutTable
+        t.blockSignals(True)
+        t.setRowCount(len(self.recoilCuts))
+        for i, (name, spec) in enumerate(self.recoilCuts.items()):
+            it = QtWidgets.QTableWidgetItem(name)
+            it.setData(QtCore.Qt.ItemDataRole.UserRole, name)
+            f = it.font()
+            f.setBold(i == 0)
+            it.setFont(f)
+            it.setToolTip("the main cut: E-Z gated, detailed Ex plots" if i == 0 else "double-click to rename")
+            t.setItem(i, 0, it)
+            box = QtWidgets.QComboBox()
+            box.addItem("none (no recoil requirement)", "none")
+            for sp in self._cutSpecs:
+                box.addItem(sp, sp)
+            k = next((j for j in range(box.count()) if same_cut(box.itemData(j), spec)), -1)
+            if k < 0:
+                box.addItem(f"{spec}  (not found)", spec)
+                k = box.count() - 1
+            box.setCurrentIndex(k)
+            box.currentIndexChanged.connect(lambda _i, n=name, b=box: self._cut_changed(n, b.currentData()))
+            t.setCellWidget(i, 1, box)
+        names = list(self.recoilCuts)
+        if cur in names:
+            t.selectRow(names.index(cur))
+        elif names:
+            t.selectRow(0)
+        t.blockSignals(False)
+        self._cut_buttons()
+
+    def selected_cut(self):
+        rows = self.cutTable.selectionModel().selectedRows() if self.cutTable.selectionModel() else []
+        if not rows:
+            return None
+        it = self.cutTable.item(rows[0].row(), 0)
+        return it.data(QtCore.Qt.ItemDataRole.UserRole) if it else None
+
+    def cut_spec_box(self, name):
+        """the Cut combo of a cut's row (tests)"""
+        names = list(self.recoilCuts)
+        return self.cutTable.cellWidget(names.index(name), 1) if name in names else None
+
+    def _cut_buttons(self):
+        name = self.selected_cut()
+        names = list(self.recoilCuts)
+        i = names.index(name) if name in names else -1
+        self.delCutBtn.setEnabled(i >= 0)
+        self.upCutBtn.setEnabled(i > 0)
+        self.downCutBtn.setEnabled(0 <= i < len(names) - 1)
+
+    def _cut_changed(self, name, spec):
+        if not name or not spec or name not in self.recoilCuts or same_cut(self.recoilCuts[name], spec):
+            return
+        self.recoilCuts[name] = spec                 # in place: the order is kept
+        self._changed()
+
+    def _cut_renamed(self, it):
+        if it.column() != 0:
+            return
+        old, new = it.data(QtCore.Qt.ItemDataRole.UserRole), it.text().strip()
+        if new == old:
+            return
+        if not new or '"' in new or new in self.recoilCuts:
+            self.buildLog.append(f"[recoil cut \"{new}\": needs a new name, without quotes]\n")
+            self._fill_cut_widgets(select=old)
+            return
+        self.recoilCuts = {(new if k == old else k): v for k, v in self.recoilCuts.items()}
+        self._fill_cut_widgets(select=new)
+        self._changed()
+
+    def add_cut(self, name=None):
+        """a new cut, last; name None = ask. Its cut: the first object of working/*.root, else none"""
+        if name is None:
+            name, ok = QtWidgets.QInputDialog.getText(self, "New recoil cut", "name (any, e.g. 17N_tight):")
+            if not ok:
+                return
+        name = name.strip()
+        if not name or '"' in name or name in self.recoilCuts:
+            QtWidgets.QMessageBox.warning(self, "Recoil cut", f"\"{name}\": needs a new name, without quotes")
+            return
+        specs = cut_objects(self.work)
+        self.recoilCuts[name] = specs[0] if specs else "none"
+        self._fill_cut_widgets(select=name)
+        self._changed()
+
+    def remove_cut(self):
+        name = self.selected_cut()
+        if name is None:
+            return
+        self.recoilCuts.pop(name, None)
+        self._fill_cut_widgets()
+        self._changed()
+
+    def move_cut(self, step):
+        """the selected cut up (-1) or down (+1); at the top it is the main cut"""
+        name = self.selected_cut()
+        names = list(self.recoilCuts)
+        if name not in names:
+            return
+        i = names.index(name)
+        j = i + step
+        if not 0 <= j < len(names):
+            return
+        names[i], names[j] = names[j], names[i]
+        self.recoilCuts = {k: self.recoilCuts[k] for k in names}
+        self._fill_cut_widgets(select=name)
+        self._changed()
+
+    def make_main_cut(self):
+        name = self.selected_cut()
+        if name is None or name not in self.recoilCuts:
+            return
+        self.recoilCuts = {name: self.recoilCuts[name], **{k: v for k, v in self.recoilCuts.items() if k != name}}
+        self._fill_cut_widgets(select=name)
         self._changed()
 
     def _update_corr_files(self):
@@ -783,6 +1296,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             "monitor": {"eTag": self.eTag.currentData() or "none",
                         **{k: cb.isChecked() for k, cb in self.fixedCorr.items()},
                         "onlineEverySec": float(self.every.value()),
+                        **self.hist_conf(),
                         "recoilCuts": dict(self.recoilCuts)},
             "cali": {"source": self.caliSource.currentData(), "threshold": float(self.caliThr.value())},
             "panel": {"runs": self.runsEdit.text().strip(), "followLatest": self.follow.isChecked()},
@@ -827,12 +1341,21 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         return True
 
     def _watch_paths(self):
-        for f in (str(self._confPath), str(self.work)):
+        for f in (str(self._confPath), str(self.work), str(daqconf.path_in(self.repo)), str(self.repo)):
             if Path(f).exists() and f not in self._watch.files() + self._watch.directories():
                 self._watch.addPath(f)
 
     def _file_changed(self):
         self._watch_paths()                          # a file replaced (editor, os.replace) drops out of the watch
+        p = daqconf.path_in(self.repo)
+        try:
+            daqText = p.read_text() if p.is_file() else None
+        except OSError:
+            daqText = None
+        if daqText != getattr(self, "_daqText", None):
+            self._daqText = daqText
+            self.buildLog.append("[daq.jsonc changed: the DAQ listed again]\n")
+            self.refresh(daq=True)
         if self._read_disk() == self._diskText:
             return                                   # the panel's own write, or nothing new
         self._saveTimer.stop()                       # a pending panel change loses to the file
@@ -850,7 +1373,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         if self._confBad:
             return False
         conf = self.current_conf()
-        if conf == self._savedConf:
+        if anaconf.same(conf, self._savedConf):        # order counts: the first recoil cut is the main one
             return True
         try:
             anaconf.save(self.repo, conf)
@@ -865,7 +1388,9 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         return True
 
     #---------------------------------------------------------- runs
-    def refresh(self):
+    def refresh(self, daq=False):
+        """the run table again; daq: list the DAQ now, else only when the last listing is DAQ_EVERY_S old"""
+        import time
         if self._worker is not None and self._worker.isRunning():
             return
         self._update_header()
@@ -873,7 +1398,12 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self._fill_cut_widgets()
         self._update_corr_files()
         self.refreshBtn.setEnabled(False)
-        self._worker = TableWorker(self.repo, self.window.value(), self.trace.currentText(), self)
+        fresh = daq or self._daq is None or self._daqAt is None or time.monotonic() - self._daqAt >= DAQ_EVERY_S
+        if fresh:
+            self._daqAt = time.monotonic()
+            self._update_daq_label(listing=True)
+        self._worker = TableWorker(self.repo, self.window.value(), self.trace.currentText(),
+                                   None if fresh else self._daq, self)
         self._worker.ready.connect(self._fill_table)
         self._worker.start()
 
@@ -893,15 +1423,80 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         except Exception:                              # noqa: BLE001
             branch = "?"
         last = self.last_run()
-        host, remote, why = pipeline.source(self.repo, name)
-        dl = f"download from {host}:{remote}" if host else why
         links = []
         for ln in ("data_raw", "root_data"):
             p = self.repo / ln
             links.append(f"{ln} → {os.readlink(p) if p.is_symlink() else p}")
         self.header.setText(f"<b>{name}</b> (branch {branch}) &nbsp; latest run: "
                             f"<b>{last if last is not None and last >= 0 else 'none'}</b><br>"
-                            f"<small>{' &nbsp; '.join(links)}<br>{dl}</small>")
+                            f"<small>{' &nbsp; '.join(links)}</small>")
+        self._update_daq_label()
+
+    def _update_daq_label(self, listing=False):
+        """daq.jsonc as it is (read only), the folder it gives, and the DAQ's state at the last listing"""
+        import html
+        esc = html.escape
+        p = daqconf.path_in(self.repo)
+        try:
+            text = p.read_text() if p.is_file() else None
+            conf = daqconf.load(self.repo)
+        except (OSError, ValueError) as e:
+            self.daqLabel.setText(f"<small><b>daq.jsonc</b>: <span style='color:#c62828'>{esc(str(e))}</span></small>")
+            return
+        self._daqText = text
+        if conf is None:
+            self.daqLabel.setText("<small><b>daq.jsonc</b>: none: no download, the local data_raw is used "
+                                  "(Edit… makes one)</small>")
+            return
+        s = (f"<b>daq.jsonc</b>: daqHost <code>{esc(conf['daqHost']) or '&quot;&quot;'}</code>, "
+             f"daqRawDataPath <code>{esc(conf['daqRawDataPath'])}</code>")
+        d = self._daq
+        if listing and conf["daqHost"]:
+            st = "<i>listing the DAQ…</i>"
+        elif listing or not conf["daqHost"]:
+            st = "no daqHost: no download, the local data_raw is used"
+        elif d is None:
+            st = ""
+        elif d["state"] == "ok":
+            rr = sorted(d["runs"])
+            new = [r for r in rr if self._row_state(r) == "ondaq"]
+            st = (f"<span style='color:#2e7d32'>reachable</span>, {len(rr)} run(s) on the DAQ"
+                  + (f", {len(new)} not downloaded" if new else "") + f" &nbsp;·&nbsp; listed {d['time']}"
+                  + (f" &nbsp;<span style='color:#e65100'>{esc(d['why'])}</span>" if d["why"] else ""))
+        elif d["state"] == "down":
+            st = f"<span style='color:#c62828'>{esc(d['why'])}</span> &nbsp;·&nbsp; tried {d['time']}"
+            if "ermission denied" in d["why"] and d["host"]:
+                st += f" (set up the key: <code>ssh-copy-id {esc(d['host'])}</code>)"
+        else:
+            st = esc(d["why"])
+        if conf["daqHost"]:
+            s += f" → <code>{esc(conf['daqHost'])}:{esc(daqconf.remote_dir(conf, pipeline.experiment(self.repo)))}</code>"
+        self.daqLabel.setText(f"<small>{s}" + (f" &nbsp;·&nbsp; {st}" if st else "") + "</small>")
+
+    def _row_state(self, run):
+        for i in range(self.table.rowCount()):
+            if self.table.item(i, 0).data(QtCore.Qt.ItemDataRole.UserRole) == run:
+                it = self.table.item(i, 5)
+                return it.data(QtCore.Qt.ItemDataRole.UserRole) if it else None
+        return None
+
+    def edit_daq(self):
+        dlg = DaqDialog(self.repo, pipeline.experiment(self.repo), self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self.buildLog.append(f"[daq.jsonc saved: daqHost \"{dlg.host.text().strip()}\", "
+                                 f"daqRawDataPath \"{dlg.path.text().strip()}\"]\n")
+            self._watch_paths()
+            self.refresh(daq=True)
+
+    def do_download(self):
+        """the runs picked, copied from the DAQ (no build), in the Build log"""
+        runs = self.runs_arg()
+        if runs is None or self.buildLog.running():
+            return
+        self.save_settings()
+        self.tabs.setCurrentWidget(self.buildLog)
+        self.buildLog.start(solaris_cmd("download", *runs))
+        self._update_buttons()
 
     def last_run(self):
         import expinfo
@@ -910,8 +1505,10 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         except (OSError, ValueError):
             return None
 
-    def _fill_table(self, rows, err):
+    def _fill_table(self, rows, err, daq=None):
         self.refreshBtn.setEnabled(True)
+        if daq is not None:
+            self._daq = daq
         if err:
             self.buildLog.append(f"[runs: {err}]\n")
         keep = self.runsEdit.text()
@@ -927,6 +1524,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
                 if j == 0:
                     it.setData(QtCore.Qt.ItemDataRole.UserRole, r["run"])
                 if j == 5:
+                    it.setData(QtCore.Qt.ItemDataRole.UserRole, r["state"])
                     it.setForeground(QtGui.QColor(STATE_COLOR.get(r["state"], "#000")))
                     if r["why"]:
                         it.setToolTip(r["why"])
@@ -937,6 +1535,9 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.table.resizeColumnsToContents()
         self.runsEdit.setText(keep)
         self._text_to_selection()
+        self._update_daq_label()
+        self.table.scrollToBottom()                  # the latest runs in view, on every refresh
+        QtCore.QTimer.singleShot(0, self.table.scrollToBottom)     # again after the layout settles
 
     def table_runs(self):
         return [self.table.item(i, 0).data(QtCore.Qt.ItemDataRole.UserRole) for i in range(self.table.rowCount())]
@@ -1232,8 +1833,8 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.save_settings()
         self.tabs.setCurrentWidget(self.buildLog)
         a = ["rdtcut", *runs]
-        if self.cutChan.currentData():
-            a += ["--channel", self.cutChan.currentData()]
+        if self.selected_cut():
+            a += ["--cut", self.selected_cut()]
         self.buildLog.start(solaris_cmd(*a))
         self._update_buttons()
 
@@ -1414,6 +2015,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
     def _update_buttons(self):
         b, r = self.buildLog.running(), self.rootLog.running()
         self.buildBtn.setEnabled(not b)
+        self.downloadBtn.setEnabled(not b)
         self.batchBtn.setEnabled(not b)
         self.rdtCutBtn.setEnabled(not b)
         self.processBtn.setEnabled(not r)

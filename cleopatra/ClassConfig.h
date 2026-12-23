@@ -323,11 +323,9 @@ inline void Config::Fill(const jsonc::json & root){
     Obj t = top.Sub("target");
     R.target = LookUp(t.Str("isotope"), t, "isotope");
     R.targetA = R.target.A; R.targetZ = R.target.Z;
-    R.targetDensity      = t.Num("density_gcm3");
-    R.targetThickness    = t.Num("thickness_cm");
+    R.targetUgcm2        = t.Num("thickness_ugcm2");    /// areal density: all the code needs (no density, no length)
     R.isTargetScattering = t.Bool("scattering", false);
-    Require(R.targetDensity > 0, t, "density_gcm3", "must be > 0");
-    Require(R.targetThickness >= 0, t, "thickness_cm", "must be >= 0");
+    Require(R.targetUgcm2 >= 0, t, "thickness_ugcm2", "must be >= 0");
 
     /// the target material: [[name, count], ...] with mass-table names (so D and H are distinct),
     /// e.g. CD2 = [["12C", 1], ["d", 2]]. Default: the pure target isotope. It names the stopping tables.
@@ -727,8 +725,8 @@ inline void Config::Print() const {
   printf(" beam    : %.3f +- %.3f MeV/u, theta %.2f, phi %.2f +- %.2f mrad, spot (%.2f +- %.2f, %.2f +- %.2f) mm\n",
          reaction.beamEnergy, reaction.beamEnergySigma,
          reaction.beamTheta, reaction.beamPhi, reaction.beamThetaSigma, reaction.beamX, reaction.beamXSigma, reaction.beamY, reaction.beamYSigma);
-  printf(" target  : %s in %s, %.4g g/cm3 x %.4g cm, scattering %s (stopping: %s)\n", reaction.target.Name.c_str(), materialName.c_str(),
-         reaction.targetDensity, reaction.targetThickness, reaction.isTargetScattering ? "on" : "off", stoppingSource.c_str());
+  printf(" target  : %s in %s, %.4g ug/cm2, scattering %s (stopping: %s)\n", reaction.target.Name.c_str(), materialName.c_str(),
+         reaction.targetUgcm2, reaction.isTargetScattering ? "on" : "off", stoppingSource.c_str());
   for( const auto & A : detGeo.array ){
     printf(" array   : %-12s %-8s %s, detID %3d-%3d, %d x %d, z %8.2f .. %8.2f mm\n", A.name.c_str(), A.enable ? "enabled" : "off",
            A.firstPos < 0 ? "upstream  " : "downstream", A.firstDetID, A.firstDetID + A.numDet - 1, A.rowDet, A.colDet, A.zMin, A.zMax);

@@ -81,11 +81,13 @@ class RangeTable:
     @classmethod
     def catima(cls, A, Z, compound, density, e_max):
         """Ion (A, Z) in a material from pycatima, up to e_max [MeV] total: compound [(A, Z, atoms)] (A = 0:
-        natural), density [g/cm3]. ImportError without pycatima."""
+        natural), density [g/cm3] or None (the tables are per g/cm2: the density does not change them).
+        ImportError without pycatima."""
         import pycatima as c
         import stopping
         m = c.Material([[a, z, n] for a, z, n in compound])
-        m.density(density)
+        if density:
+            m.density(density)
         return cls(rows=stopping.table_rows(c, A, Z, m, e_max))
 
     @classmethod

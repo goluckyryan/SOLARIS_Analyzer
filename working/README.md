@@ -42,11 +42,11 @@ flowchart TD
 
 | File | Role | Do you edit it? |
 |---|---|---|
-| `working/Monitor.C` | **Your code, per experiment** (tracked on the experiment branch). Beam hooks, **your own histograms, filling and canvases**. No settings. | Yes, for code. |
+| `working/Monitor.C` | **Your code, per experiment** (tracked on the experiment branch). **Your own histograms, filling and canvases**. No settings. | Yes, for code. |
 | `armory/ClassMonitor.h` | **The engine, shared by every experiment.** Creates the standard histograms, loops over the entries, applies the corrections, reconstructs E, x, z, Ex, θCM, draws the standard canvases, saves `mon_*.root`, runs the online refill. | Only to change the standard canvases for everybody. |
 | `armory/ClassArray.h`, `ClassRecoil.h`, `ClassGroup.h` | Readers of gen_tree: an array detector's e / xf / xn hits, `Best()` combination, calibrated `ECal()`, `X()`, `Z()`; recoil telescope pairs (E, dE, sector). | Rarely. |
 | `armory/SolMonitor.cpp` → `libSolMonitor.so` | ClassMonitor.h (and the calibration code) compiled once with -O3. `Solaris monitor` loads it, so **Monitor.C runs interpreted: an edit needs no compilation**, and the event loop still runs at compiled speed. | No. `make -C armory monitor` rebuilds it, and `Solaris monitor` runs that for you when a header changed. |
-| `working/config.jsonc` | Detector geometry (array positions, firstDetID), reactions and beams: the "channels" Ex is computed for. | Yes (SolSim edits it too). |
+| `working/config.jsonc` | Detector geometry (array positions, firstDetID), reactions and beams: the "channels"; per array, Ex with the one reaching it, or Q = Q0 − Ex when several do. | Yes (SolSim edits it too). |
 | `working/analysis.jsonc` | **Every setting**: build window, corrections, the Monitor's ranges, gates, skipped detectors and recoil cuts (`"monitor"`), calibration, run groups. | Yes, or through the panel. |
 
 
@@ -56,14 +56,14 @@ This is `ClassMonitor::Process()`. Your hooks are the shaded boxes.
 
 ```mermaid
 flowchart TD
-    A["Setup(): analysis.jsonc, options, config.jsonc,<br/>create standard histograms,<br/>channels and recoil cuts"] --> B["OnCreateHistograms(m)<br/>create your histograms"]
+    A["Setup(): analysis.jsonc, options, config.jsonc,<br/>create standard histograms,<br/>per array Ex or Q, the named recoil cuts"] --> B["OnCreateHistograms(m)<br/>create your histograms"]
     B --> C["Process(): open the TChain,<br/>load correction_*.dat"]
     C --> D["OnAttach(m)<br/>bind extra branches"]
     D --> E{"next entry"}
-    E --> F["beam: BeamX/Y/E hooks<br/>(NaN = config mean)"]
+    E --> F["beam: BTracker in Mapping.h → x, y, E per entry<br/>(else config.jsonc beam, set once)"]
     F --> G["recoil: every hit → hrdt*, hrdt_ID<br/>telescope pairs Best() → hrdt2D (dE vs E)"]
     G --> H["array, per detector: raw e/xf/xn → he*, hxf*, hxn*<br/>Best() combination → eCal, X, Z<br/>gates: skipDetID, eCalCut, xGate"]
-    H --> I["per good hit × recoil pair: dt → htDiff<br/>time gate + recoil cut per channel<br/>→ Ex, θCM → hEx, heCal_zGC…"]
+    H --> I["per good hit × recoil pair: dt → htDiff<br/>time gate, then every recoil cut → inCut<br/>Ex (or Q) once → that cut's hEx/hQ; main cut → heCal_zGC…"]
     I --> J["OnEvent(m)<br/>m.Hits(): this entry's array hits"]
     J --> E
     E -->|"done"| K["draw: Plot() (batch: every canvas → PNG)<br/>save mon_runXXX.root"]
@@ -79,7 +79,11 @@ Online (`--online`), `Process()` runs again whenever the gen file changes. Every
 
 ### 4.1 Change a range, a gate, the skipped detectors, the recoil cuts
 
-Edit the `"monitor"` section of `working/analysis.jsonc`: `ranges` (rawE, eCal, rdtE, rdtDE, thetaCM, coinTime, ex), `gates` (time, eCal, x, thetaCM, skipDetID, simpleOnly), `beamAtMidTarget` and `recoilCuts`. Each line is commented there; a wrong key or type is an error, said at the start. The panel sets the corrections and the recoil cut of each channel. For one run only, the options win over the file, e.g. `Solaris monitor 42 --recoil-cut "16N(d,p)17N=none"`.
+Edit the `"monitor"` section of `working/analysis.jsonc`: `ranges` (rawE, eCal, rdtE, rdtDE, thetaCM, coinTime, ex, q), `gates` (time, eCal, x, thetaCM, skipDetID, simpleOnly), `beamAtMidTarget` and `recoilCuts`. Each line is commented there; a wrong key or type is an error, said at the start. The panel sets the corrections and the recoil cuts. For one run only, the options win over the file, e.g. `Solaris monitor 42 --recoil-cut all=none` (adds a cut "all", or replaces it in place).
+
+**Recoil cuts** are named and not tied to a reaction: `"recoilCuts": { "17N": "rdtCuts.root:cut_17N", "17N_tight": "rdtCuts.root:tight", "all": "none" }`. Try as many as you like. Every cut is drawn on each sector of `rdt()`, and gets its own Ex (or Q) histogram; `Plot()` and `excite()` overlay them in the cut colours. The **first** cut is the main one: E-z gated and the detailed Ex plots (vs θCM, per detector, vs x) use it.
+
+**Ex or Q** is decided per array from config.jsonc: one enabled reaction reaches the array (its `side`) → Ex with it; several → Q = Q0 − Ex with the first of them (the reference), like SolSim's pQCal, with each reaction's levels marked at Q0 − Ex. Q is exact when the reactions differ only by the beam Ex (16N and 16N[0.16]), approximate for other beam or target masses, and wrong for another light ejectile (the start says so).
 
 ### 4.2 Add a histogram
 
@@ -94,18 +98,17 @@ TH2F * hExZ = nullptr;
 
 void OnCreateHistograms(ClassMonitor & m){
   hGoodPerDet = m.Add(new TH1F("hGoodPerDet", "good hits per detector; detID; count", 60, 0, 60));
-  hExZ        = m.Add(new TH2F("hExZ", "Ex vs z, channel 0; z (mm); Ex (MeV)", 400, -600, 0, 300, -2, 10));
+  hExZ        = m.Add(new TH2F("hExZ", "Ex vs z, main cut; z (mm); Ex (MeV)", 400, -600, 0, 300, -2, 10));
 }
 void OnEvent(ClassMonitor & m){
   for( const MonHit & h : m.Hits() ){
-    if( !h.good ) continue;                                   // passed eCalCut and xGate, z valid
     hGoodPerDet->Fill(h.id);
-    if( !h.ex.empty() && !std::isnan(h.ex[0]) ) hExZ->Fill(h.z, h.ex[0]);
+    if( !h.inCut.empty() && h.inCut[0] && !std::isnan(h.ex) ) hExZ->Fill(h.z, h.ex);
   }
 }
 ```
 
-What a `MonHit` holds:
+`m.Hits()` holds only the good hits of the entry: they passed simpleOnly, skipDetID, eCalCut and xGate, and z is valid. A hit that failed a gate is not there; read it from `m.ArrayReader()`. What a `MonHit` holds:
 
 | member | meaning |
 |---|---|
@@ -113,16 +116,17 @@ What a `MonHit` holds:
 | `e`, `eCal` | raw e [ch]; calibrated e [MeV] (correction_e_&lt;tag&gt;.dat) |
 | `x`, `z` | corrected x (0–1), z [mm] |
 | `tE` | e timestamp [ns] |
-| `good` | passed the gates, so `z` is valid |
-| `pass[c]` | in channel c's recoil cut and time gate |
-| `ex[c]`, `thetaCM[c]` | Ex [MeV] and θCM [deg] under channel c (NaN if not computed) |
+| `ex`, `thetaCM` | Ex [MeV] and θCM [deg] with the array's reference reaction (NaN: no reaction reaches it) |
+| `q` | Q0 − ex [MeV], when the array is shown in Q (several reactions reach it), else NaN |
+| `inCut[k]` | a recoil pair in cut k is in the time gate ("none" cut: always) |
 
-The channel index `c` is the order of the reactions × beams in config.jsonc. The engine prints the list at the start ("Monitor: channels").
+The cut index `k` is the order of `recoilCuts` (`m.Cuts()[k].name`); `[0]` is the main cut. The engine prints the cuts, and Ex or Q per array, at the start.
 
 To get more than `m.Hits()`, use these from inside `OnEvent`:
 - `m.ArrayReader()`: every raw array hit, `Detectors()`, `Best()` (`ClassArray.h`);
-- `m.RecoilReader().Best(window)`: the recoil telescope pairs, each with `E()`, `DE()` (raw), `sector`, `T()` (`ClassRecoil.h`);
-- `m.ReactChannels()[c].name`: the reaction channel's name;
+- `m.RecoilReader().Pairs()`: the recoil telescope pairs of the entry, one per sector, the same ones the engine used (made once per entry), each with `E()`, `DE()` (raw), `sector`, `T()`; `Best(window)` makes them again with an E-dE time cut (`ClassRecoil.h`);
+- `m.Cuts()[k]`: the recoil cuts (`name`, `spec`, `color`, `Sector(s)` the TCutG of sector s);
+- `m.Arrays()[a]`: per array, `ref` / `reach` (indices into `m.ReactChannels()`), `useQ`, `q0`;
 - `m.Cfg()`: config.jsonc.
 
 ### 4.3 Use a branch the engine does not read
@@ -162,7 +166,8 @@ A worked example is in Monitor.C: the recoil rate vs time per recoil ID (`hRdtRa
 For `gMonitor->Find("name")` (or `m.Find` in a hook):
 - `_N` is the array's index in config.jsonc (`_0`, `_1`);
 - `ID` is the detector ID;
-- `_cK` is channel K.
+- `kK` is recoil cut K;
+- `Ex` or `Q`: whichever the array shows.
 
 | name | what |
 |---|---|
@@ -171,13 +176,13 @@ For `gMonitor->Find("name")` (or `m.Find` in a hook):
 | `hxf_xnID_N`, `he_xsID_N` | raw xf vs xn; e vs xf+xn |
 | `hxfCal_xnCalID_N`, `he_xsCalID_N` | the same, corrected |
 | `he_xID_N`, `heCalID_N` | e vs raw x; calibrated e |
-| `heCal_ID_N`, `heCal_z_N`, `heCal_zGC_N` | E vs ID; E vs z; E vs z recoil-gated |
+| `heCal_ID_N`, `heCal_z_N`, `heCal_zGC_N` | E vs ID; E vs z; E vs z in the main cut |
 | `htDiff_N`, `htDiffg_N` | t_recoil − t_e, all / in a recoil cut |
 | `hArrayMulti_N` | array multiplicity |
 | `hrdtI`, `hrdt_ID`, `hrdtMulti` | recoil single ID I; recoil vs ID; multiplicity |
 | `hrdt2DS`, `hrdt2DgS` | recoil dE vs E of sector S; the same in time with an array hit |
-| `hEx_cK`, `hEx_ThetaCM_cK` | Ex; Ex vs θCM of channel K |
-| `hExiID_cK`, `hEx_xCalID_cK` | Ex of one detector; Ex vs x |
+| `hEx_kK_N` (or `hQ_kK_N`) | Ex (or Q) in recoil cut K |
+| `hEx_ThetaCM_N`, `hExiID_N`, `hEx_xCalID_N` | main cut: Ex vs θCM; Ex of one detector; Ex vs x (`hQ…` in Q) |
 
 `TBrowser b` on `root_data/mon_runXXX.root` lists them all, yours included.
 
@@ -204,12 +209,12 @@ cd working && root -l 'Monitor.C+("42-60", "eTag=228Th")'
 | `cal(array)` | e vs x; corrected xf+xn; calibrated e per detector; E vs ID |
 | `ez(array)` | E vs z, all and recoil-gated |
 | `rdt(isLog)` | recoil dE vs E per sector (with the cuts drawn), gated, vs ID, singles |
-| `excite(channel)` | Ex, Ex vs θCM, Ex per detector, Ex vs x |
+| `excite(array)` | Ex (or Q) of every cut overlaid; main cut: vs θCM, per detector, vs x |
 | `Process()` | refill (e.g. after the gen file grew) |
 | `StopOnline()` | stop the online refill |
 | your functions | anything you defined in Monitor.C, e.g. `mine()` |
 
-Recoil cuts: `Solaris rdtcut 21 --channel "16N(d,p)17N"` (or the panel's "Recoil cuts" button) draws one cut per
-telescope, saves them to `working/rdtCuts.root` and sets `monitor.recoilCuts` in analysis.jsonc. By hand: draw one
-on an `rdt()` pad (View → Toolbar, the scissors), `TFile f("cuts.root", "UPDATE"); cutg->Write("cut_dp");`, and set
-`"recoilCuts": { "16N(d,p)17N": "cuts.root:cut_dp" }` in analysis.jsonc (or pick it in the panel).
+Recoil cuts: `Solaris rdtcut 21 --cut 17N` (or the panel's "Recoil cuts" button) draws one cut per
+telescope, saves them to `working/rdtCuts.root` and sets `monitor.recoilCuts["17N"]` in analysis.jsonc. By hand: draw one
+on an `rdt()` pad (View → Toolbar, the scissors), `TFile f("cuts.root", "UPDATE"); cutg->Write("tight");`, and add
+`"17N_tight": "cuts.root:tight"` to `recoilCuts` in analysis.jsonc (or in the panel).

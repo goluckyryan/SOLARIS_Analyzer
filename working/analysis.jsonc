@@ -21,7 +21,9 @@
       "rdtDE":    [500,    0, 1000], // recoil dE
       "thetaCM":  [200,    0,   50], // deg
       "coinTime": [400, -200,  200], // t_recoil - t_e [ns]
-      "ex":       [100,   -2,   10]  // Ex: [bin keV, min MeV, max MeV]
+      "ex":       [100,   -2,   10], // Ex: [bin keV, min MeV, max MeV]
+      "q":        "auto"             // Q = Q0 - Ex (several reactions reach an array): [bin keV, min, max],
+                                     //   or "auto": the levels' Q0 - Ex, padded, with the ex bin
     },
     "gates": {
       "timeGateOn": true,
@@ -33,10 +35,11 @@
       "simpleOnly": false       // only detectors with exactly 1 e, 1 xf, 1 xn
     },
     "beamAtMidTarget": true,    // beam energy at mid-target (needs `Solaris stopping` tables)
-    // recoil cut per channel of config.jsonc (`Solaris rdtcut`, or the panel). A key without the beam's
-    // [Ex] ("16N(d,p)17N") also covers "16N[0.16](d,p)17N". "file.root:name" = a TCutG (every sector) or a
+    // recoil cuts, name : cut (`Solaris rdtcut --cut NAME`, or the panel). Not tied to a reaction: every
+    // cut gets its own Ex (or Q) histogram, drawn overlaid, and is drawn on the dE-E plots; the FIRST is the
+    // main one (E-Z gated and the detailed Ex plots). "file.root:name" = a TCutG (every sector) or a
     // TObjArray of TCutG (one per sector; x = E, y = dE); "file.root" = its "cutList"; "none" = no recoil
-    // requirement. A channel without an entry gets no Ex.
+    // requirement. No cut = no Ex.
     "recoilCuts": {
       "16N(d,p)17N": "rdtCuts.root"
     }

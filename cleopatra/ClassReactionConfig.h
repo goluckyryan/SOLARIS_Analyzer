@@ -132,8 +132,8 @@ public:
   Isotope target;
   unsigned short targetA, targetZ;     
   bool isTargetScattering;  ///isTargetScattering
-  float targetDensity;      ///target_density_in_g/cm3
-  float targetThickness;    ///targetThickness_in_cm
+  double targetUgcm2 = 0;   ///config.jsonc target thickness_ugcm2: areal density, ug/cm2
+  double targetMgcm2() const { return targetUgcm2 * 1e-3; }   /// the same in mg/cm2 (stopping tables)
 
   std::vector<Recoil> recoil;
   std::vector<ExcitedEnergies> exList;
@@ -199,8 +199,7 @@ inline void ReactionConfig::Print(int ID, bool withEx) const{
   printf("            target : A = %3d, Z = %2d \n", targetA, targetZ);
   printf(" enable scattering : %s \n", isTargetScattering ? "Yes" : "No");
   if(isTargetScattering){
-    printf(" target density : %.f g/cm3\n", targetDensity);
-    printf("      thickness : %.f cm\n", targetThickness);
+    printf("         thickness : %.4g ug/cm2\n", targetUgcm2);
   }
   
   printf("================================= Number of recoil reactions : %zu\n", recoil.size());

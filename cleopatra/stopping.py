@@ -101,8 +101,7 @@ def make_tables(config, force=False, echo=print):
     mt = nucdata.MassTable()
     folder = config.parent
 
-    material = c.Material([[A, Z, n] for (name, A, Z, n) in cfg.material])
-    material.density(cfg.density_gcm3)
+    material = c.Material([[A, Z, n] for (name, A, Z, n) in cfg.material])   # per g/cm2: no density needed
     beam_total = cfg.beam_E_MeVu * max(bs.A for bs in cfg.beams)
     e_max_total = 1.5 * beam_total + 50          # covers the beam and any reaction product with margin
 
@@ -118,7 +117,7 @@ def make_tables(config, force=False, echo=print):
         version = getattr(c, "__version__", None) or (c.catima_info() if callable(getattr(c, "catima_info", None)) else "?")
         lines = [
             f"# SOLARIS stopping table: {name} (A={A}, Z={Z}) in {cfg.material_name}",
-            f"# material: {comp}, density {cfg.density_gcm3:g} g/cm3",
+            f"# material: {comp}",
             f"# generated {datetime.date.today().isoformat()} by `Solaris stopping` from {config.name} with pycatima "
             f"({str(version).strip()})",
             "# columns: E[MeV]  dE/dx[MeV/(mg/cm2)]  range[mg/cm2]  ang_power[rad^2/(mg/cm2)]  E_strag[MeV^2/(mg/cm2)]",

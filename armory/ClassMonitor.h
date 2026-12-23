@@ -17,7 +17,7 @@
 /// () and [] are kept): analysis=F (default analysis.jsonc; "analysis=" = none), eTag=T (the
 /// correction_e_T.dat; "none" = raw e), xfxnCorr=0|1 xfxneCorr=0|1 xScaleCorr=0|1 (use
 /// correction_xf_xn.dat / correction_xfxn_e.dat / correction_scaleX.dat), recoilCut=NAME=SPEC (one
-/// channel's recoil cut, repeatable; NAME= removes it), corrDir=D (default: here), config=F (default
+/// recoil cut, repeatable; NAME= removes it), corrDir=D (default: here), config=F (default
 /// config.jsonc), dir=D (where gen_runXXX.root are; default $SOLARISANADIR/root_data, else ../root_data),
 /// online, every=S (online check period, s), batch, nosave, entries=N (stop after N entries).
 /// Run tokens: N, N-M, last, or a path to a .root file.
@@ -29,14 +29,18 @@
 ///     comes from config.jsonc's firstDetID; E-z is per array.
 ///   recoil (ClassRecoil): every hit (raw values); the
 ///     telescopes as Best() pairs, E = ID 2s, dE = ID 2s+1; dE-E per sector.
-///   Ex / thetaCM: each array hit under EACH enabled config.jsonc channel (reaction x beam) whose side
-///     allows that array, when a telescope inside that channel's recoil cut is in the time gate
-///     (t_recoil - t_e, the dE time when there is one). recoilCuts are keyed by channel name; a key without
-///     the beam's [Ex] ("16N(d,p)17N") also covers "16N[0.16](d,p)17N". Cut value "file.root:name" (a TCutG
-///     for every sector, or a TObjArray of TCutG, one per sector; x = E, y = dE, as hrdt2D), "file.root"
-///     (object "cutList"), or "none" = no recoil requirement. A channel with no entry gets no Ex.
-///   beam: BeamX / BeamY / BeamE hooks return a measurement or NaN (= the config mean); the energy is
-///     taken at mid-target (beamAtMidTarget) from the beam's stopping table (`Solaris stopping`).
+///   recoil cuts: named, not tied to a reaction (analysis.jsonc monitor.recoilCuts, name : spec, in that
+///     order). Spec "file.root:name" (a TCutG for every sector, or a TObjArray of TCutG, one per sector;
+///     x = E, y = dE, as hrdt2D), "file.root" (object "cutList"), or "none" = no recoil requirement. A hit
+///     is in a cut when a telescope pair inside it is in the time gate (t_recoil - t_e, the dE time when
+///     there is one). The FIRST cut is the main one: E-Z gated and the detailed Ex plots use it.
+///   Ex / Q, per array: the enabled config.jsonc channels (reaction x beam) whose side reaches the array.
+///     One: Ex with it. Several: Q = Q0 - Ex with the first of them (the reference), as solSim's pQCal,
+///     the levels of each marked at Q0(c) - Ex. Every cut gets its own Ex (or Q) histogram per array,
+///     drawn overlaid.
+///   beam: config.jsonc beam x_mm, y_mm, E_MeVu, set once before the loop. When Mapping.h maps a
+///     BTracker (ClassBeamTracker, 2 MCPs) x, y, E come from it per entry (config when a track is not ok).
+///     The energy is taken at mid-target (beamAtMidTarget) from the beam's stopping table (`Solaris stopping`).
 ///
 /// Prompt functions after a run: raw(), cal(), rdt(), ez(), excite(), Plot(), and Process() to refill.
 
@@ -60,7 +64,7 @@
 #include "TH1.h"
 #include "TH2.h"
 #include "TKey.h"
-#include "TLegend.h"
+#include "TLatex.h"
 #include "TLine.h"
 #include "TMacro.h"
 #include "TObjArray.h"
@@ -73,6 +77,7 @@
 
 #include "ClassArray.h"
 #include "ClassRecoil.h"
+#include "ClassBeamTracker.h"
 #include "../cleopatra/ClassConfig.h"
 #include "../cleopatra/ClassTransfer.h"
 #include "../cleopatra/ClassTargetScattering.h"
@@ -103,6 +108,7 @@ struct MonSettings {
   std::array<double, 3> rdtDERange     = {500, 0, 8000};     /// recoil dE
   std::array<double, 3> thetaCMRange   = {200, 0, 50};       /// deg
   std::array<double, 3> exRange        = {100, -2, 10};      /// Ex: bin [keV], low, high [MeV]
+  std::array<double, 3> qRange         = {0, 0, 0};          /// Q: bin [keV], low, high [MeV]; bin 0 = auto (levels' Q, padded)
   std::array<double, 3> coinTimeRange  = {400, -200, 200};   /// t_recoil - t_e [ns]
 
   //--- which hits (Best() within SolBuilder's event window; rebuild with a smaller windowNs if crowded)
@@ -115,7 +121,7 @@ struct MonSettings {
   double xGate       = 0.9;                    /// keep |X - 0.5| <= xGate / 2
   double thetaCMGate = 10;                     /// deg; Ex filled above it
   std::vector<int> skipDetID;
-  std::vector<std::pair<std::string, std::string>> recoilCuts;  /// {channel name, "cuts.root:name" | "none"}
+  std::vector<std::pair<std::string, std::string>> recoilCuts;  /// {cut name, "cuts.root:name" | "none"}, in order; the first is the main cut
   bool beamAtMidTarget = true;
 
   //--- files (options override)
@@ -130,7 +136,6 @@ struct MonSettings {
   double onlineEverySec  = 30;
 
   //--- hooks (all optional)
-  std::function<double(ClassMonitor &)> beamX, beamY, beamE;   /// mm, mm, MeV/u before the target; NaN = config mean
   std::function<void(ClassMonitor &)> onCreateHistograms;   /// once: create extra histograms (m.Add(h) to save / reset them)
   std::function<void(ClassMonitor &)> onAttach;  /// after every (re)open of the chain: bind extra readers to m.Reader()
   std::function<void(ClassMonitor &)> onEvent;   /// every entry, after the engine filled its own
@@ -146,14 +151,15 @@ struct MonSpan {
   double Sec() const { return last > first ? (last - first) * 1e-9 : 0; }
 };
 
-/// one reconstructed array hit of the current entry (m.Hits(), for onEvent)
+/// one good array hit of the current entry (m.Hits(), for onEvent): passed simpleOnly, skipDetID,
+/// eCalCut and xGate, z valid. Failed hits are not kept (m.ArrayReader() has every hit).
 struct MonHit {
   int id = -1, geo = -1;          /// detector ID, config.jsonc array index
   double e = NAN, eCal = NAN, x = NAN, z = NAN;
   ULong64_t tE = 0;
-  bool good = false;              /// passed the eCal and X gates (z valid)
-  std::vector<char> pass;         /// per channel: recoil cut + time gate passed
-  std::vector<double> ex, thetaCM;/// per channel (NaN when not computed)
+  double ex = NAN, thetaCM = NAN; /// under the array's reference reaction (NaN: no reaction reaches the array)
+  double q = NAN;                 /// Q0(ref) - ex, when the array is shown in Q (several reactions reach it)
+  std::vector<char> inCut;        /// per recoil cut (m.Cuts()): a pair inside it is in the time gate; "none" = always
 };
 
 namespace monDetail {
@@ -184,10 +190,10 @@ namespace monDetail {
     }
     return out;
   }
-  inline std::string StripBeamEx(const std::string & name){   /// "16N[0.16](d,p)17N" -> "16N(d,p)17N"
-    size_t a = name.find('['), b = name.find(']');
-    if( a == std::string::npos || b == std::string::npos || b < a ) return name;
-    return name.substr(0, a) + name.substr(b + 1);
+  /// colour of recoil cut k (RDT and Ex/Q plots)
+  inline int CutColor(int k){
+    static const int c[8] = {kRed + 1, kBlue + 1, kGreen + 2, kMagenta + 1, kOrange + 7, kCyan + 2, kViolet + 1, kGray + 2};
+    return c[k % 8];
   }
   /// detectors of a Mapping.h group ("recoil": groupName, any case): its largest ID in the map + 1, as
   /// SolBuilder's NDet; 0 = the group has no mapped channel
@@ -221,24 +227,39 @@ public:
     std::vector<TH2F *> hxf_xn, he_xs, he_x, hxfCal_xnCal, he_xsCal;
     TH2F * heCal_ID = nullptr, * heCal_z = nullptr, * heCal_zGC = nullptr;
     TH1F * htDiff = nullptr, * htDiffg = nullptr;
+    //--- Ex or Q (SetUpReactChannels)
+    std::vector<int> reach;          /// reactChannels index of every enabled reaction reaching this array
+    int ref = -1;                    /// the one Ex is computed with (reach[0]); -1 = no reaction: no Ex
+    bool useQ = false;               /// several reach it: Q = q0 - Ex
+    double q0 = 0;                   /// ref's ground-state Q value [MeV]
+    int nBin = 1; double lo = 0, hi = 1;        /// the Ex or Q axis
+    std::vector<double> qLines;      /// useQ: Q0(c) - Ex of every level of every reaching reaction
+    TH2F * hExQ_ThetaCM = nullptr;   /// main cut
+    std::vector<TH1F *> hExQi;       /// main cut, per detector
+    std::vector<TH2F *> hExQ_x;
+    const char * Var() const { return useQ ? "Q" : "Ex"; }
   };
-  /// a config.jsonc channel (reaction x beam) the Monitor reconstructs Ex with
+  /// a config.jsonc channel (reaction x beam): Ex reference of an array, or one of its Q lines
   struct ReactChannel {
     int index = -1;                  /// in cfg.reaction.recoil
-    std::string name, cutSpec;
-    bool noCut = false;              /// "none": no recoil requirement
-    bool active = false;             /// has a cut (or "none") and an array it may hit
-    std::vector<TCutG *> cuts;       /// per sector (nullptr = that sector never passes); one entry = every sector
-    std::vector<char> arrayOK;       /// per config array: side allows it
+    std::string name;
+    bool active = false;             /// enabled and reaches an enabled array
+    bool isRef = false;              /// Ex is computed with it for some array: its beam is set per entry
     TransferReaction reaction;
-    double meanEMeVu = 0;            /// the config beam energy at the vertex used when BeamE is NaN
+    double q0 = 0;                   /// ground-state Q value, beam Ex included [MeV]
+    double meanEMeVu = 0;            /// the config beam energy at the vertex (no beam tracker, or no track)
     bool atMean = true;
     TargetScattering beamTable;
     bool hasTable = false;
-    TH1F * hEx = nullptr;
-    TH2F * hEx_ThetaCM = nullptr;
-    std::map<int, std::vector<TH1F *>> hExi;      /// per config array: per detector
-    std::map<int, std::vector<TH2F *>> hEx_xCal;
+  };
+  /// a named recoil cut (analysis.jsonc monitor.recoilCuts), independent of the reactions
+  struct RecoilCut {
+    std::string name, spec;
+    bool none = false;               /// "none": every hit is in it (no recoil requirement)
+    std::vector<TCutG *> cuts;       /// per sector (nullptr = that sector never passes); one entry = every sector
+    int color = 1;
+    std::vector<TH1F *> hExQ;        /// per arrayHists entry: Ex or Q (nullptr: no reaction reaches it)
+    TCutG * Sector(int s) const { return cuts.size() == 1 ? cuts[0] : (s >= 0 && s < (int) cuts.size() ? cuts[s] : nullptr); }
   };
 
   explicit ClassMonitor(const MonSettings & s) : monSettings(s) {}
@@ -246,7 +267,7 @@ public:
     if( timer ){ timer->TurnOff(); delete timer; }
     delete tick;
     for( TH1 * h : hists ) delete h;
-    for( auto & c : reactChannels ) for( TCutG * g : c.cuts ) delete g;
+    for( auto & c : recoilCuts ) for( TCutG * g : c.cuts ) delete g;
   }
 
   //=========================================================== set-up
@@ -259,7 +280,7 @@ public:
       size_t eq = o.find('=');
       std::string k = o.substr(0, eq), v = eq == std::string::npos ? "" : o.substr(eq + 1);
       if( k == "analysis" ) continue;
-      else if( k == "recoilCut" ){      /// recoilCut=NAME=SPEC sets one channel's cut; NAME= (empty) removes it
+      else if( k == "recoilCut" ){      /// recoilCut=NAME=SPEC adds or replaces a cut; NAME= (empty) removes it
         size_t e2 = v.rfind('=');
         if( e2 == std::string::npos || e2 == 0 ){ printf("\033[31m Monitor: recoilCut=NAME=SPEC, got \"%s\"\033[m\n", o.c_str()); return false; }
         SetRecoilCut(v.substr(0, e2), v.substr(e2 + 1));
@@ -296,11 +317,12 @@ public:
     detGeo = &cfg->detGeo;
     CreateHistograms();
     SetUpReactChannels();
+    SetUpCuts();
     if( monSettings.onCreateHistograms ) monSettings.onCreateHistograms(*this);
     return true;
   }
 
-  //=========================================================== processing
+  //^=========================================================== processing
   /// (re)open the chain, reset every histogram and fill. Safe to call again (online, or by hand).
   bool Process(){
     nFill++;
@@ -308,11 +330,14 @@ public:
     monHits.clear();
     arr.reset();  //array class
     rdt.reset();  //rdt class
+    btr.reset();  //beam tracker
 
     reader.reset(); 
     chain.reset();
     chain.reset(new TChain("gen_tree"));
     runIDs.clear();
+
+    //--- add the files to the chain, get their runIDs and timestamps
     minutes = 0;
     spans.clear();
     for( const std::string & f : files ){
@@ -342,27 +367,46 @@ public:
     printf("=================== Monitor: %d file(s), %lld entries | %s\n", chain->GetNtrees(), nEntries, title.c_str());
     if( nEntries <= 0 ){ printf("\033[31m Monitor: no entries\033[m\n"); return false; }
 
+    //--- bind the readers to the chain's gen_tree, then the ClassArray and ClassRecoil to the reader
     reader.reset(new TTreeReader(chain.get()));
     try{  // reader needs to be alive while the ClassArray and ClassRecoil are alive
       arr.reset(new ClassArray(*reader, "array"));
       rdt.reset(new ClassRecoil(*reader, "recoil"));
     }catch( const std::exception & e ){
       printf("\033[31m Monitor: %s\033[m\n", e.what());
-      arr.reset(); rdt.reset();
+      arr.reset(); rdt.reset(); btr.reset();
       return false;
     }
+    //--- beam tracker: Mapping.h maps a BTracker (ClassBeamTracker, 2 MCPs) x, y, E come from it per entry
+    if( monDetail::MappingNDet("btracker") > 0 ){
+      try{
+        btr.reset(new ClassBeamTracker(*reader, "btracker"));
+      }catch( const std::exception & e ){
+        printf("\033[31m Monitor: %s\033[m\n", e.what());
+        btr.reset();
+      }
+      if( btr && !btr->Present() ){
+        printf("\033[33m Monitor: Mapping.h maps a BTracker but the tree has no btracker branches: config beam\033[m\n");
+        btr.reset();
+      }
+    }
     if( !arr->Present() ) printf("\033[33m Monitor: no array branches in the tree\033[m\n");
-    if( !rdt->Present() ) printf("\033[33m Monitor: no recoil branches: no recoil gate (only \"none\" channels get Ex)\033[m\n");
+    if( !rdt->Present() ) printf("\033[33m Monitor: no recoil branches: only \"none\" cuts get Ex\033[m\n");
     arr->LoadCorrections(monSettings.corrDir, monSettings.eTag, false, monSettings.xfxnCorr, monSettings.xfxneCorr, monSettings.xScaleCorr);
 
     if( monSettings.onAttach ) monSettings.onAttach(*this);
 
     std::set<int> skip(monSettings.skipDetID.begin(), monSettings.skipDetID.end());
-    const int nChan = (int) reactChannels.size();
-    std::vector<char> sectorFilled;
+    const int nCut = (int) recoilCuts.size();
+    std::vector<char> pairInTime;
     
-    nBeam = {0, 0, 0}; 
-    nBeamMeas = {0, 0, 0};
+    //--- beam: config.jsonc, set once; a mapped beam tracker overrides it per entry
+    double bx = cfg->reaction.beamX, by = cfg->reaction.beamY;
+    for( auto & c : reactChannels ) if( c.isRef && !c.atMean ){ SetBeam(c, c.meanEMeVu); c.atMean = true; }
+    /// recoil used only when Mapping.h maps one (hrdtID) and the tree has it
+    const bool useRdt = rdt->Present() && hrdtID != nullptr;
+    nBeamTrack = 0;
+    nBeamTrackOK = 0;
     nEntry = 0;
 
     //^=============================================== looping events
@@ -374,23 +418,11 @@ public:
       nEntry++;
       monHits.clear();
 
-      //--- beam for this entry
-      double bx = monSettings.beamX ? monSettings.beamX(*this) : NAN;
-      double by = monSettings.beamY ? monSettings.beamY(*this) : NAN;
-      double bE = monSettings.beamE ? monSettings.beamE(*this) : NAN;
-      nBeam[0]++; nBeam[1]++; nBeam[2]++;
-      if( !std::isnan(bx) ) nBeamMeas[0]++; else bx = cfg->reaction.beamX;
-      if( !std::isnan(by) ) nBeamMeas[1]++; else by = cfg->reaction.beamY;
-      if( !std::isnan(bE) ) nBeamMeas[2]++;
-      for( auto & c : reactChannels ){
-        if( !c.active ) continue;
-        if( !std::isnan(bE) ){ SetBeam(c, MidTarget(c, bE)); c.atMean = false; }
-        else if( !c.atMean ){ SetBeam(c, c.meanEMeVu); c.atMean = true; }
-      }
+      //--- beam tracker: x, y, E of this entry (no tracker: the config beam set above stays)
+      if( btr ) TrackBeam(bx, by);
 
       //--- recoil
-      std::vector<RecoilPair> pairs;
-      if( rdt->Present() && hrdtID ){        /// hrdtID: Mapping.h maps a recoil
+      if( useRdt ){
         const int n = rdt->N();
         for( int i = 0; i < n; i++ ){
           const int id = rdt->ID(i);
@@ -399,11 +431,11 @@ public:
           if( id >= 0 && id < (int) hrdt.size() ) hrdt[id]->Fill(v);
         }
         hrdtMulti->Fill(n);
-        pairs = rdt->Best();
-        for( auto & p : pairs )
+        for( auto & p : rdt->Pairs() ){        /// Best() of the entry, kept in rdt
           if( p.HasE() && p.HasDE() && p.sector < (int) hrdt2D.size() ) hrdt2D[p.sector]->Fill(p.E(), p.DE());
+        }
       }
-      sectorFilled.assign(hrdt2Dg.size(), 0);
+      pairInTime.assign(useRdt ? rdt->Pairs().size() : 0, 0);   /// a pair in time with some good array hit
 
       //--- array
       std::vector<int> multi(arrayHists.size(), 0);
@@ -432,68 +464,75 @@ public:
           }
           A.he_x[k]->Fill(c.E(), c.X(nullptr));
           
+          //--- fill the MonHit for this detector, to be used by onEvent()
           MonHit h;
           h.id = id; 
           h.geo = g; 
           h.e = c.E(); 
           h.tE = c.TE();
-          h.pass.assign(nChan, 0); 
-          h.ex.assign(nChan, NAN); 
-          h.thetaCM.assign(nChan, NAN);
           h.eCal = c.ECal();
 
-          if( h.eCal < monSettings.eCalCut[0] || monSettings.eCalCut[1] < h.eCal ){ monHits.push_back(h); continue; }
+          //--- additional user gates on e, x, and  z
+          if( h.eCal < monSettings.eCalCut[0] || monSettings.eCalCut[1] < h.eCal ) continue;
           A.heCal[k]->Fill(h.eCal);
           h.x = c.X();
-          if( std::isnan(h.x) || std::fabs(h.x - 0.5) > monSettings.xGate / 2 ){ monHits.push_back(h); continue; }
+          if( std::isnan(h.x) || std::fabs(h.x - 0.5) > monSettings.xGate / 2 ) continue;
           h.z = c.Z(*detGeo);
-          if( std::isnan(h.z) ){ monHits.push_back(h); continue; }
-          h.good = true;
+          if( std::isnan(h.z) ) continue;
           A.heCal_ID->Fill(id, h.eCal);
           A.heCal_z->Fill(h.z, h.eCal);
 
-          //--- recoil coincidence, per channel
-          bool anyPass = false;
-          for( auto & p : pairs ){
-            const ULong64_t tr = p.HasDE() ? p.TDE() : p.TE();
-            const double dt = (double) tr - (double) h.tE;
-            A.htDiff->Fill(dt);
-            const bool inTime = !monSettings.isTimeGateOn || (monSettings.timeGate[0] <= dt && dt <= monSettings.timeGate[1]);
-            if( !inTime ) continue;
-            if( p.HasE() && p.HasDE() && p.sector < (int) sectorFilled.size() && !sectorFilled[p.sector] ){
-              hrdt2Dg[p.sector]->Fill(p.E(), p.DE());
-              sectorFilled[p.sector] = 1;
+          //--- recoil coincidence: which cuts have a pair in the time gate ("none" always)
+          h.inCut.assign(nCut, 0);
+          for( int ki = 0; ki < nCut; ki++ ) if( recoilCuts[ki].none ) h.inCut[ki] = 1;
+          if( useRdt ){
+            const std::vector<RecoilPair> & P = rdt->Pairs();
+            for( size_t ip = 0; ip < P.size(); ip++ ){
+              const RecoilPair & p = P[ip];
+              //--- t_recoil - t_e, the dE time when there is one
+              const ULong64_t tr = p.HasDE() ? p.TDE() : p.TE();
+              const double dt = (double) tr - (double) h.tE;
+              A.htDiff->Fill(dt);
+              const bool inTime = !monSettings.isTimeGateOn || (monSettings.timeGate[0] <= dt && dt <= monSettings.timeGate[1]);
+              if( !inTime ) continue;
+              pairInTime[ip] = 1;                /// hrdt2Dg: once per pair, however many hits are in time with it
+              bool inAny = false;
+              for( int ki = 0; ki < nCut; ki++ )
+                if( !recoilCuts[ki].none && InCut(recoilCuts[ki], p) ){ h.inCut[ki] = 1; inAny = true; }
+              if( inAny ) A.htDiffg->Fill(dt);
             }
-            bool inAny = false;
-            for( int ci = 0; ci < nChan; ci++ ){
-              ReactChannel & ch = reactChannels[ci];
-              if( !ch.active || ch.noCut || !ch.arrayOK[g] ) continue;
-              if( InCut(ch, p) ){ h.pass[ci] = 1; inAny = true; }
-            }
-            if( inAny ) A.htDiffg->Fill(dt);
           }
 
-          for( int ci = 0; ci < nChan; ci++ ){
-            ReactChannel & ch = reactChannels[ci];
-            if( ch.active && ch.noCut && ch.arrayOK[g] ) h.pass[ci] = 1;
-            if( !h.pass[ci] ) continue;
-            anyPass = true;
+          //--- Ex (or Q) with the array's reference reaction, once; each cut the hit is in gets it
+          if( A.ref >= 0 ){
             const Array & G = detGeo->array[g];
             const int row = (id - G.firstDetID) / G.colDet;
-            auto r = ch.reaction.CalExThetaCM(h.eCal, h.z, detGeo->Bfield, G.detPerpDist, row, G.rowDet, bx, by);
-            h.ex[ci] = r.first; h.thetaCM[ci] = r.second;
-            if( std::isnan(r.first) || !(r.second > monSettings.thetaCMGate) ) continue;
-            ch.hEx->Fill(r.first);
-            ch.hEx_ThetaCM->Fill(r.second, r.first);
-            ch.hExi[g][k]->Fill(r.first);
-            ch.hEx_xCal[g][k]->Fill(h.x, r.first);
+            auto r = reactChannels[A.ref].reaction.CalExThetaCM(h.eCal, h.z, detGeo->Bfield, G.detPerpDist, row, G.rowDet, bx, by);
+            h.ex = r.first;
+            h.thetaCM = r.second;
+            if( A.useQ ) h.q = A.q0 - h.ex;
+            const double v = A.useQ ? h.q : h.ex;
+            if( !std::isnan(v) && h.thetaCM > monSettings.thetaCMGate ){
+              const int ai = geoToHist[g];
+              for( int ki = 0; ki < nCut; ki++ ) if( h.inCut[ki] ) recoilCuts[ki].hExQ[ai]->Fill(v);
+              if( nCut > 0 && h.inCut[0] ){      /// the main cut: the detailed plots
+                A.hExQ_ThetaCM->Fill(h.thetaCM, v);
+                A.hExQi[k]->Fill(v);
+                A.hExQ_x[k]->Fill(h.x, v);
+              }
+            }
           }
-          
-          if( anyPass ) A.heCal_zGC->Fill(h.z, h.eCal);
+          if( nCut > 0 && h.inCut[0] ) A.heCal_zGC->Fill(h.z, h.eCal);
           monHits.push_back(h);
         }
       }
       for( size_t a = 0; a < arrayHists.size(); a++ ) arrayHists[a].hArrayMulti->Fill(multi[a]);
+      if( useRdt ){
+        const std::vector<RecoilPair> & P = rdt->Pairs();
+        for( size_t ip = 0; ip < P.size(); ip++ )
+          if( pairInTime[ip] && P[ip].HasE() && P[ip].HasDE() && P[ip].sector < (int) hrdt2Dg.size() )
+            hrdt2Dg[P[ip].sector]->Fill(P[ip].E(), P[ip].DE());
+      }
 
       if( monSettings.onEvent ) monSettings.onEvent(*this);
 
@@ -517,7 +556,7 @@ public:
       c->cd(1); A.heCal_z->Draw("colz");
       c->cd(2); A.heCal_zGC->Draw("colz");
       c->cd(3); A.htDiff->Draw(); A.htDiffg->Draw("same");
-      c->cd(4); DrawExOverlay(A.geo);
+      c->cd(4); DrawExQ(geoToHist[A.geo]);
     }
   }
   void Raw(bool isLog = false, int geo = -1){
@@ -559,20 +598,20 @@ public:
   void RDT(bool isLog = false){
     if( hrdt.empty() ){ printf(" no recoil histograms\n"); return; }
     const int nSec = (int) hrdt2D.size();
-    TCanvas * c = Canvas("cRDT", "Recoil dE vs E", 300, 0, 1200, 700);
+    TCanvas * c = Canvas("cRDT", "Recoil dE vs E", 300, 0, 1200, 1200);
     c->Divide((nSec + 1) / 2, 2);
     for( int s = 0; s < nSec; s++ ){
       c->cd(s + 1); if( isLog ) gPad->SetLogz();
       hrdt2D[s]->Draw("col");
-      for( auto & ch : reactChannels ){
-        if( !ch.active || ch.noCut ) continue;
-        TCutG * g = ch.cuts.size() == 1 ? ch.cuts[0] : (s < (int) ch.cuts.size() ? ch.cuts[s] : nullptr);
-        if( g ) g->Draw("same");
-      }
+      DrawCuts(s);
     }
-    TCanvas * cg = Canvas("cRDTg", "Recoil dE vs E, in time with an array hit", 350, 50, 1200, 700);
+    TCanvas * cg = Canvas("cRDTg", "Recoil dE vs E, in time with an array hit", 350, 50, 1200, 1200);
     cg->Divide((nSec + 1) / 2, 2);
-    for( int s = 0; s < nSec; s++ ){ cg->cd(s + 1); if( isLog ) gPad->SetLogz(); hrdt2Dg[s]->Draw("col"); }
+    for( int s = 0; s < nSec; s++ ){
+      cg->cd(s + 1); if( isLog ) gPad->SetLogz();
+      hrdt2Dg[s]->Draw("col");
+      DrawCuts(s);
+    }
     TCanvas * cid = Canvas("cRDTID", "Recoil vs ID", 400, 100, 600, 500);
     cid->cd(); if( isLog ) gPad->SetLogz(); hrdtID->Draw("colz");
     const int n = (int) hrdt.size();
@@ -580,20 +619,18 @@ public:
     cs->Divide(2, (n + 1) / 2);
     for( int i = 0; i < n; i++ ){ cs->cd(i + 1); if( isLog ) gPad->SetLogy(); hrdt[i]->Draw(); }
   }
-  void Excite(int channel = -1){
-    for( auto & ch : reactChannels ){
-      if( !ch.active || (channel >= 0 && ch.index != channel) ) continue;
-      TCanvas * c = Canvas(Form("cEx_c%d", ch.index), "Ex " + ch.name, 500, 100, 1000, 650);
+  /// per array: every cut's Ex (or Q) overlaid, then the main cut's Ex vs thetaCM, per detector, vs X
+  void Excite(int geo = -1){
+    for( size_t ai = 0; ai < arrayHists.size(); ai++ ){
+      ArrayHists & A = arrayHists[ai];
+      if( (geo >= 0 && A.geo != geo) || A.ref < 0 ) continue;
+      const std::string var = A.Var();
+      TCanvas * c = Canvas("cEx_" + A.name, var + " " + A.name, 500, 100, 1000, 650);
       c->Divide(2, 1);
-      c->cd(1); ch.hEx->Draw();
-      c->cd(2); ch.hEx_ThetaCM->Draw("colz");
-      for( auto & kv : ch.hExi ){
-        ArrayHists & A = arrayHists[geoToHist[kv.first]];
-        auto & hi = kv.second;
-        auto & hx = ch.hEx_xCal[kv.first];
-        Grid(A, Form("cExi_c%d_", ch.index), "Ex per detector " + ch.name + " ", [&](int k){ hi[k]->Draw(); });
-        Grid(A, Form("cExX_c%d_", ch.index), "Ex vs X " + ch.name + " ", [&](int k){ hx[k]->Draw("col"); });
-      }
+      c->cd(1); DrawExQ((int) ai);
+      c->cd(2); A.hExQ_ThetaCM->Draw("colz");
+      Grid(A, "cExi_", var + " per detector, main cut ", [&](int k){ A.hExQi[k]->Draw(); });
+      Grid(A, "cExX_", var + " vs X, main cut ", [&](int k){ A.hExQ_x[k]->Draw("col"); });
     }
   }
   void DrawAll(){ Plot(); Raw(); Cal(); EZ(); if( !hrdt.empty() ) RDT(); Excite(); if( monSettings.onDraw ) monSettings.onDraw(*this); }
@@ -631,7 +668,8 @@ public:
     if( const char * spec = gSystem->Getenv("SOLARIS_RUNSPEC") ) if( *spec ) m.AddLine((std::string("runSpec = ") + spec).c_str());  /// as typed (@group, !N), set by `Solaris monitor`
     m.AddLine(("eFile = " + (arr ? arr->EFile() : std::string())).c_str());
     m.AddLine(Form("xfxnCorr = %d, xfxneCorr = %d, xScaleCorr = %d", monSettings.xfxnCorr, monSettings.xfxneCorr, monSettings.xScaleCorr));
-    for( auto & c : reactChannels ) m.AddLine(("channel = " + c.name + " | cut " + (c.cutSpec.empty() ? "-" : c.cutSpec) + (c.active ? "" : " | no Ex")).c_str());
+    for( auto & k : recoilCuts ) m.AddLine(("cut = " + k.name + " | " + k.spec).c_str());
+    for( auto & A : arrayHists ) m.AddLine(("array = " + A.name + " | " + ArrayReactionText(A)).c_str());
     m.Write("monitor");
     printf(" Monitor: histograms saved to %s\n", out.c_str());
   }
@@ -732,7 +770,7 @@ public:
       if( m.contains("beamAtMidTarget") ) monSettings.beamAtMidTarget = flag(m["beamAtMidTarget"], ".beamAtMidTarget");
       if( m.contains("ranges") ){
         const json & r = m["ranges"];
-        keys(r, ".ranges", {"rawE", "eCal", "rdtE", "rdtDE", "thetaCM", "coinTime", "ex"});
+        keys(r, ".ranges", {"rawE", "eCal", "rdtE", "rdtDE", "thetaCM", "coinTime", "ex", "q"});
         if( r.contains("rawE") ) monSettings.rawEnergyRange = axis(r["rawE"], ".ranges.rawE", false);
         if( r.contains("eCal") ) monSettings.energyRange = axis(r["eCal"], ".ranges.eCal", false);
         if( r.contains("rdtE") ) monSettings.rdtERange = axis(r["rdtE"], ".ranges.rdtE", false);
@@ -740,6 +778,12 @@ public:
         if( r.contains("thetaCM") ) monSettings.thetaCMRange = axis(r["thetaCM"], ".ranges.thetaCM", false);
         if( r.contains("coinTime") ) monSettings.coinTimeRange = axis(r["coinTime"], ".ranges.coinTime", false);
         if( r.contains("ex") ) monSettings.exRange = axis(r["ex"], ".ranges.ex", true);
+        if( r.contains("q") ){
+          if( r["q"].is_string() ){
+            if( r["q"].get<std::string>() != "auto" ) fail(".ranges.q\" must be \"auto\" or [bin keV, min, max]");
+            monSettings.qRange = {0, 0, 0};
+          }else monSettings.qRange = axis(r["q"], ".ranges.q", true);
+        }
       }
       if( m.contains("gates") ){
         const json & g = m["gates"];
@@ -777,14 +821,18 @@ public:
     printf(" Monitor: settings from %s\n", file.c_str());
     return true;
   }
-  /// one channel's recoil cut (the recoilCut= option); spec "" removes it
+  /// one recoil cut (the recoilCut= option): added last, or replaces the one of that name in place; spec "" removes it
   void SetRecoilCut(const std::string & name, const std::string & spec){
     auto & v = monSettings.recoilCuts;
-    v.erase(std::remove_if(v.begin(), v.end(), [&](const std::pair<std::string, std::string> & kv){ return kv.first == name; }), v.end());
+    for( auto it = v.begin(); it != v.end(); ++it ) if( it->first == name ){
+      if( spec.empty() ) v.erase(it); else it->second = spec;
+      return;
+    }
     if( !spec.empty() ) v.push_back({name, spec});
   }
   const std::vector<MonHit> & Hits() const { return monHits; }
   std::vector<ReactChannel> & ReactChannels(){ return reactChannels; }
+  std::vector<RecoilCut> & Cuts(){ return recoilCuts; }   /// the order of MonHit::inCut; [0] = the main cut
   std::vector<ArrayHists> & Arrays(){ return arrayHists; }
   const std::vector<std::string> & Files() const { return files; }
   const std::string & Title() const { return title; }
@@ -828,6 +876,7 @@ private:
   std::unique_ptr<TTreeReader> reader;
   std::unique_ptr<ClassArray> arr;
   std::unique_ptr<ClassRecoil> rdt;
+  std::unique_ptr<ClassBeamTracker> btr;   /// only when Mapping.h maps a BTracker
 
   std::vector<TH1 *> hists;
   std::vector<ArrayHists> arrayHists;
@@ -837,8 +886,9 @@ private:
   std::vector<TH1F *> hrdt;
   std::vector<TH2F *> hrdt2D, hrdt2Dg;
   std::vector<ReactChannel> reactChannels;
+  std::vector<RecoilCut> recoilCuts;
   std::vector<MonHit> monHits;
-  std::array<Long64_t, 3> nBeam = {0, 0, 0}, nBeamMeas = {0, 0, 0};
+  Long64_t nBeamTrack = 0, nBeamTrackOK = 0;
 
   TTimer * timer = nullptr;
   MonitorTick * tick = nullptr;
@@ -962,14 +1012,12 @@ private:
     }
   }
 
-  //--- channels: reactions x beams, cuts, beam energy
+  //--- channels: reactions x beams; per array the reaching ones, the Ex reference, Ex or Q
   void SetUpReactChannels(){
     TDirectory::TContext ctx(nullptr);
     const ReactionConfig & RC = cfg->reaction;
     const std::string cfgDir = monDetail::DirOf(monSettings.configFile);
-    std::set<std::string> used;
-    const int nEx = std::max(1, (int) std::lround((monSettings.exRange[2] - monSettings.exRange[1]) / monSettings.exRange[0] * 1000));
-    printf("=================== Monitor: channels (config %s)\n", monSettings.configFile.c_str());
+    printf("=================== Monitor: reactions (config %s)\n", monSettings.configFile.c_str());
     reactChannels.resize(RC.recoil.size());
     for( size_t i = 0; i < RC.recoil.size(); i++ ){
       ReactChannel & c = reactChannels[i];
@@ -977,27 +1025,18 @@ private:
       c.index = (int) i;
       c.name = r.name;
       if( !r.enabled ) continue;
-      c.arrayOK.assign(detGeo->array.size(), 0);
-      bool anyArray = false;
-      for( size_t g = 0; g < detGeo->array.size(); g++ ){
-        const Array & G = detGeo->array[g];
-        const bool sideOK = r.side == "both" || (r.side == "upstream" && G.firstPos < 0) || (r.side == "downstream" && G.firstPos > 0);
-        c.arrayOK[g] = sideOK && geoToHist[g] >= 0;
-        anyArray |= (bool) c.arrayOK[g];
+      for( auto & A : arrayHists ){
+        const Array & G = detGeo->array[A.geo];
+        if( r.side == "both" || (r.side == "upstream" && G.firstPos < 0) || (r.side == "downstream" && G.firstPos > 0) ){
+          A.reach.push_back((int) i);
+          c.active = true;
+        }
       }
-      //--- the cut
-      const std::string bare = monDetail::StripBeamEx(c.name);
-      for( auto & kv : monSettings.recoilCuts ) if( kv.first == c.name ){ c.cutSpec = kv.second; used.insert(kv.first); }
-      if( c.cutSpec.empty() ) for( auto & kv : monSettings.recoilCuts ) if( kv.first == bare ){ c.cutSpec = kv.second; used.insert(kv.first); }
-      std::string why;
-      if( c.cutSpec == "none" ) c.noCut = true;
-      else if( !c.cutSpec.empty() && !LoadCut(c, why) ){ printf("\033[31m   %-24s cut %s: %s: no Ex\033[m\n", c.name.c_str(), c.cutSpec.c_str(), why.c_str()); continue; }
-      if( c.cutSpec.empty() ){ printf("\033[33m   %-24s no recoil cut (analysis.jsonc monitor.recoilCuts): no Ex spectrum\033[m\n", c.name.c_str()); continue; }
-      if( !anyArray ){ printf("\033[33m   %-24s side \"%s\" has no enabled array: no Ex\033[m\n", c.name.c_str(), r.side.c_str()); continue; }
-      c.active = true;
+      if( !c.active ){ printf("\033[33m   %-24s side \"%s\" has no enabled array\033[m\n", c.name.c_str(), r.side.c_str()); continue; }
 
-      //--- reaction and beam energy at the vertex
+      //--- reaction, Q0 and beam energy at the vertex
       c.reaction.SetReactionFromReactionConfigClass(RC, i);
+      c.q0 = c.reaction.GetQValue();
       double eu = RC.beamEnergy;
       std::string where = "target entrance";
       if( monSettings.beamAtMidTarget ){
@@ -1010,46 +1049,116 @@ private:
       }
       c.meanEMeVu = eu;
       SetBeam(c, eu);
-      printf("   %-24s cut %-22s beam %.4f MeV/u (%s)\n", c.name.c_str(), c.cutSpec.c_str(), eu, where.c_str());
+      printf("   %-24s Q0 %8.4f MeV, beam %.4f MeV/u (%s)\n", c.name.c_str(), c.q0, eu, where.c_str());
+    }
 
-      const std::string sfxs = Form("_c%zu", i); const char * sfx = sfxs.c_str();
-      c.hEx = New<TH1F>(Form("hEx%s", sfx), Form("Ex %s; Ex (MeV); count / %.0f keV", c.name.c_str(), monSettings.exRange[0]), nEx, monSettings.exRange[1], monSettings.exRange[2]);
-      c.hEx_ThetaCM = New<TH2F>(Form("hEx_ThetaCM%s", sfx), Form("Ex vs #theta_{CM} %s; #theta_{CM} (deg); Ex (MeV)", c.name.c_str()), (int) monSettings.thetaCMRange[0], monSettings.thetaCMRange[1], monSettings.thetaCMRange[2], nEx, monSettings.exRange[1], monSettings.exRange[2]);
-      for( size_t g = 0; g < detGeo->array.size(); g++ ){
-        if( !c.arrayOK[g] ) continue;
-        const Array & G = detGeo->array[g];
-        for( int k = 0; k < G.numDet; k++ ){
-          const int id = G.firstDetID + k;
-          c.hExi[g].push_back(New<TH1F>(Form("hExi%d%s", id, sfx), Form("Ex (ID=%d) %s; Ex (MeV); count", id, c.name.c_str()), nEx, monSettings.exRange[1], monSettings.exRange[2]));
-          c.hEx_xCal[g].push_back(New<TH2F>(Form("hEx_xCal%d%s", id, sfx), Form("Ex vs X (ID=%d) %s; X; Ex (MeV)", id, c.name.c_str()), 300, -0.1, 1.1, nEx, monSettings.exRange[1], monSettings.exRange[2]));
+    //--- per array: Ex with the only reaction, or Q with the first of several
+    const double exBin = monSettings.exRange[0];
+    for( auto & A : arrayHists ){
+      if( A.reach.empty() ){ printf("\033[33m   array %-10s no enabled reaction reaches it: no Ex\033[m\n", A.name.c_str()); continue; }
+      A.ref = A.reach[0];
+      A.useQ = A.reach.size() > 1;
+      ReactChannel & ref = reactChannels[A.ref];
+      ref.isRef = true;
+      A.q0 = ref.q0;
+      double lo = monSettings.exRange[1], hi = monSettings.exRange[2], bin = exBin;
+      if( A.useQ ){
+        std::vector<double> q;
+        for( int ci : A.reach ){
+          const auto & lv = RC.exList[ci].ExList;
+          if( lv.empty() ) q.push_back(reactChannels[ci].q0);
+          for( auto & l : lv ) q.push_back(reactChannels[ci].q0 - l.Ex);
+        }
+        A.qLines = q;
+        if( monSettings.qRange[0] > 0 ){ bin = monSettings.qRange[0]; lo = monSettings.qRange[1]; hi = monSettings.qRange[2]; }
+        else{
+          lo = *std::min_element(q.begin(), q.end()); hi = *std::max_element(q.begin(), q.end());
+          const double pad = hi - lo < 1 ? 1 : (hi - lo) * 0.15;   /// as solSim's pQCal
+          lo -= pad; hi += pad;
+        }
+        //--- Q from one reference is wrong for a reaction with another light ejectile (e and z read as the wrong particle)
+        for( int ci : A.reach ){
+          const Recoil & a = RC.recoil[A.ref], & b = RC.recoil[ci];
+          if( a.lightA != b.lightA || a.lightZ != b.lightZ )
+            printf("\033[31m   array %-10s %s has another light ejectile than the reference %s: its Q is wrong\033[m\n", A.name.c_str(), b.name.c_str(), a.name.c_str());
         }
       }
+      A.nBin = std::max(1, (int) std::lround((hi - lo) / bin * 1000));
+      A.lo = lo; A.hi = hi;
+      printf("   array %-10s %s\n", A.name.c_str(), ArrayReactionText(A).c_str());
+
+      //--- the main cut's detailed plots
+      const std::string sfxs = Form("_%d", A.geo); const char * sfx = sfxs.c_str();
+      const char * v = A.Var();
+      const std::array<double, 3> & T = monSettings.thetaCMRange;
+      A.hExQ_ThetaCM = New<TH2F>(Form("h%s_ThetaCM%s", v, sfx), Form("%s vs #theta_{CM}, main cut (%s); #theta_{CM} (deg); %s (MeV)", v, A.name.c_str(), v), (int) T[0], T[1], T[2], A.nBin, lo, hi);
+      for( int k = 0; k < A.numDet; k++ ){
+        const int id = A.firstDetID + k;
+        A.hExQi.push_back(New<TH1F>(Form("h%si%d%s", v, id, sfx), Form("%s (ID=%d), main cut; %s (MeV); count", v, id, v), A.nBin, lo, hi));
+        A.hExQ_x.push_back(New<TH2F>(Form("h%s_xCal%d%s", v, id, sfx), Form("%s vs X (ID=%d), main cut; X; %s (MeV)", v, id, v), 300, -0.1, 1.1, A.nBin, lo, hi));
+      }
     }
-    for( auto & kv : monSettings.recoilCuts )
-      if( !used.count(kv.first) ) printf("\033[33m   recoilCuts key \"%s\" matches no enabled channel\033[m\n", kv.first.c_str());
   }
-  bool LoadCut(ReactChannel & c, std::string & why){
-    std::string file = c.cutSpec, obj = "cutList";
+  std::string ArrayReactionText(const ArrayHists & A) const {
+    if( A.ref < 0 ) return "no reaction: no Ex";
+    if( !A.useQ ) return "Ex with " + reactChannels[A.ref].name;
+    std::string t = Form("Q = Q0 - Ex with %s (Q0 %.4f MeV); also", reactChannels[A.ref].name.c_str(), A.q0);
+    for( size_t i = 1; i < A.reach.size(); i++ ) t += " " + reactChannels[A.reach[i]].name;
+    return t;
+  }
+
+  //--- recoil cuts: named, in the analysis.jsonc order; one Ex (or Q) histogram per cut per array
+  void SetUpCuts(){
+    TDirectory::TContext ctx(nullptr);
+    printf("=================== Monitor: recoil cuts (analysis.jsonc monitor.recoilCuts)\n");
+    if( monSettings.recoilCuts.empty() ) printf("\033[33m   no recoil cut: no Ex (add one, or \"all\": \"none\")\033[m\n");
+    for( auto & kv : monSettings.recoilCuts ){
+      RecoilCut k;
+      k.name = kv.first;
+      k.spec = kv.second;
+      std::string why;
+      if( k.spec == "none" ) k.none = true;
+      else if( !LoadCut(k, why) ){ printf("\033[31m   %-16s %s: %s: not used\033[m\n", k.name.c_str(), k.spec.c_str(), why.c_str()); continue; }
+      const int ki = (int) recoilCuts.size();
+      k.color = monDetail::CutColor(ki);
+      for( TCutG * g : k.cuts ) if( g ){ g->SetLineColor(k.color); g->SetLineWidth(2); }
+      for( auto & A : arrayHists ){
+        TH1F * h = nullptr;
+        if( A.ref >= 0 ){
+          const char * v = A.Var();
+          h = New<TH1F>(Form("h%s_k%d_%d", v, ki, A.geo), Form("%s, cut %s (%s); %s (MeV); count / %.0f keV", v, k.name.c_str(), A.name.c_str(), v, (A.hi - A.lo) / A.nBin * 1000), A.nBin, A.lo, A.hi);
+          h->SetLineColor(k.color);
+          h->SetStats(0);
+        }
+        k.hExQ.push_back(h);
+      }
+      printf("   %-16s %s%s\n", k.name.c_str(), k.spec.c_str(), ki == 0 ? "   (main: E-Z gated, detailed Ex plots)" : "");
+      recoilCuts.push_back(k);
+    }
+    for( auto & A : arrayHists )
+      A.heCal_zGC->SetTitle(Form("E vs Z, %s (%s); Z (mm); E (MeV)", recoilCuts.empty() ? "no recoil cut" : ("cut " + recoilCuts[0].name).c_str(), A.name.c_str()));
+  }
+  bool LoadCut(RecoilCut & k, std::string & why){
+    std::string file = k.spec, obj = "cutList";
     size_t colon = file.rfind(':');
     if( colon != std::string::npos && file.find(".root") < colon ){ obj = file.substr(colon + 1); file = file.substr(0, colon); }
     std::unique_ptr<TFile> f(TFile::Open(file.c_str()));
     if( !f || f->IsZombie() ){ why = "cannot open " + file; return false; }
     TObject * o = f->Get(obj.c_str());
     if( !o ){ why = "no object \"" + obj + "\" in " + file; return false; }
-    if( TCutG * g = dynamic_cast<TCutG *>(o) ){ c.cuts.push_back((TCutG *) g->Clone()); }
+    if( TCutG * g = dynamic_cast<TCutG *>(o) ){ k.cuts.push_back((TCutG *) g->Clone()); }
     else if( TObjArray * a = dynamic_cast<TObjArray *>(o) ){
       for( int i = 0; i < a->GetEntriesFast(); i++ ){
         TCutG * g = dynamic_cast<TCutG *>(a->At(i));
-        c.cuts.push_back(g ? (TCutG *) g->Clone() : nullptr);
+        k.cuts.push_back(g ? (TCutG *) g->Clone() : nullptr);
       }
-      if( c.cuts.size() == 1 ) c.cuts.push_back(nullptr);   /// a 1-entry list is sector 0 only, not "every sector"
+      if( k.cuts.size() == 1 ) k.cuts.push_back(nullptr);   /// a 1-entry list is sector 0 only, not "every sector"
     }else{ why = "\"" + obj + "\" is a " + o->ClassName() + ", not a TCutG or TObjArray"; return false; }
-    for( TCutG * g : c.cuts ) if( g ) g->SetLineColor(kRed + (int) (&c - &reactChannels[0]) % 4);
     return true;
   }
-  bool InCut(const ReactChannel & c, const RecoilPair & p) const {
+  bool InCut(const RecoilCut & k, const RecoilPair & p) const {
     if( !p.HasE() || !p.HasDE() ) return false;
-    TCutG * g = c.cuts.size() == 1 ? c.cuts[0] : (p.sector < (int) c.cuts.size() ? c.cuts[p.sector] : nullptr);
+    TCutG * g = k.Sector(p.sector);
     return g && g->IsInside(p.E(), p.DE());
   }
   /// beam energy [MeV/u] at mid-target from the energy at the entrance; unchanged without a table
@@ -1057,7 +1166,7 @@ private:
     if( !c.hasTable ) return entranceMeVu;
     const ReactionConfig & RC = cfg->reaction;
     const double A = RC.recoil[c.index].beamA;
-    const double halfMg = RC.targetDensity * RC.targetThickness * 1000. / 2.;
+    const double halfMg = RC.targetMgcm2() / 2.;
     const double R = c.beamTable.Range(entranceMeVu * A) - halfMg;
     return R > 0 ? c.beamTable.EnergyFromRange(R) / A : 0;
   }
@@ -1065,11 +1174,34 @@ private:
     c.reaction.SetIncidentEnergyAngle(eu, 0, 0);
     c.reaction.CalReactionConstant();
   }
+  /// beam of this entry from the tracker: x, y and E (per channel's beam mass, then mid-target);
+  /// config beam when the track is not ok
+  void TrackBeam(double & bx, double & by){
+    nBeamTrack++;
+    const BeamTrack b = btr->Track();
+    if( b.ok ){
+      nBeamTrackOK++;
+      bx = b.x;
+      by = b.y;
+      for( auto & c : reactChannels ){
+        if( !c.isRef ) continue;
+        const double eu = b.EMeVu(c.reaction.GetMass_A(), cfg->reaction.recoil[c.index].beamA);
+        if( std::isnan(eu) ) continue;
+        SetBeam(c, MidTarget(c, eu));
+        c.atMean = false;
+      }
+    }else{
+      bx = cfg->reaction.beamX;
+      by = cfg->reaction.beamY;
+      for( auto & c : reactChannels ) if( c.isRef && !c.atMean ){ SetBeam(c, c.meanEMeVu); c.atMean = true; }
+    }
+  }
   void ReportBeam(){
-    const char * nm[3] = {"x", "y", "E"};
-    for( int i = 0; i < 3; i++ ){
-      if( nBeamMeas[i] == 0 ) printf("   beam %s: config mean for every entry\n", nm[i]);
-      else printf("   beam %s: measured in %lld entries, config mean for %lld\n", nm[i], nBeamMeas[i], nBeam[i] - nBeamMeas[i]);
+    if( !btr ){
+      printf("   beam: config.jsonc for every entry (x %.2f mm, y %.2f mm, E %.4f MeV/u)\n",
+             cfg->reaction.beamX, cfg->reaction.beamY, cfg->reaction.beamEnergy);
+    }else{
+      printf("   beam: tracker in %lld entries, config.jsonc for %lld\n", nBeamTrackOK, nBeamTrack - nBeamTrackOK);
     }
   }
   //--- drawing helpers
@@ -1095,20 +1227,46 @@ private:
     TLine * l = new TLine(monSettings.rawEnergyRange[1], monSettings.rawEnergyRange[1], monSettings.rawEnergyRange[2], monSettings.rawEnergyRange[2]);
     l->SetLineColor(kRed); l->SetBit(TObject::kCanDelete); l->Draw("same");
   }
-  void DrawExOverlay(int geo){
-    TLegend * leg = new TLegend(0.6, 0.75, 0.9, 0.9);
-    leg->SetBit(TObject::kCanDelete);
-    bool first = true;
-    int col = 1;
-    for( auto & ch : reactChannels ){
-      if( !ch.active || !ch.arrayOK[geo] ) continue;
-      ch.hEx->SetLineColor(col == 3 ? 6 : col);
-      ch.hEx->Draw(first ? "" : "same");
-      leg->AddEntry(ch.hEx, ch.name.c_str(), "l");
-      first = false; col++;
+  /// every cut's Ex (or Q) of array ai overlaid, labelled in the cut colours; Q: dotted lines at the levels
+  void DrawExQ(int ai){
+    if( ai < 0 || ai >= (int) arrayHists.size() ) return;
+    ArrayHists & A = arrayHists[ai];
+    std::vector<TH1F *> hs;
+    double top = 0;
+    for( auto & k : recoilCuts ) if( k.hExQ[ai] ){ hs.push_back(k.hExQ[ai]); top = std::max(top, k.hExQ[ai]->GetMaximum()); }
+    if( hs.empty() ){
+      TLatex * t = new TLatex(0.2, 0.5, A.ref < 0 ? "no reaction reaches this array" : "no recoil cut");
+      t->SetNDC(); t->SetBit(TObject::kCanDelete); t->Draw();
+      return;
     }
-    if( first ){ delete leg; printf(" no Ex for array %d (no recoil cut?)\n", geo); }
-    else leg->Draw();
+    const double width = (A.hi - A.lo) / A.nBin * 1000;
+    gPad->DrawFrame(A.lo, 0, A.hi, top * 1.25 + 1,
+                    Form("%s, every recoil cut (%s); %s (MeV); count / %.0f keV", A.Var(), A.name.c_str(), A.Var(), width));
+    for( TH1F * h : hs ) h->Draw("hist same");
+    if( A.useQ ){
+      for( double q : A.qLines ){
+        if( q < A.lo || q > A.hi ) continue;
+        TLine * l = new TLine(q, 0, q, top * 1.25 + 1);
+        l->SetLineStyle(3); l->SetLineColor(kGray + 2); l->SetBit(TObject::kCanDelete); l->Draw();
+      }
+    }
+    int line = 0;
+    for( auto & k : recoilCuts ){
+      if( !k.hExQ[ai] ) continue;
+      TLatex * t = new TLatex(0.60, 0.85 - 0.055 * line++, Form("%s (%.0f)", k.name.c_str(), k.hExQ[ai]->GetEntries()));
+      t->SetNDC(); t->SetTextSize(0.04); t->SetTextColor(k.color); t->SetBit(TObject::kCanDelete); t->Draw();
+    }
+  }
+  /// every cut covering sector s, in its colour, labelled
+  void DrawCuts(int s){
+    int line = 0;
+    for( auto & k : recoilCuts ){
+      TCutG * g = k.none ? nullptr : k.Sector(s);
+      if( !g ) continue;
+      g->Draw("same");
+      TLatex * t = new TLatex(0.15, 0.85 - 0.055 * line++, k.name.c_str());
+      t->SetNDC(); t->SetTextSize(0.045); t->SetTextColor(k.color); t->SetBit(TObject::kCanDelete); t->Draw();
+    }
   }
 };
 
@@ -1139,7 +1297,7 @@ inline ClassMonitor * StartMonitor(const std::string & runs, const std::string &
   printf("   cal(array = -1)                  calibrated\n");
   printf("   rdt(isLog = false)               recoil dE-E\n");
   printf("   ez(array = -1)                   E vs Z\n");
-  printf("   excite(channel = -1)             Ex, per channel\n");
+  printf("   excite(array = -1)               Ex (or Q), every cut overlaid\n");
   printf("   Plot()  Process()  StopOnline()\n");
   printf("   %s\n", gMonitor->Title().c_str());
   printf("------------------------------------------------------\033[0m\n");
@@ -1150,8 +1308,8 @@ inline void raw(bool isLog = false, int array = -1){ if( gMonitor ) gMonitor->Ra
 inline void cal(int array = -1){ if( gMonitor ) gMonitor->Cal(array); }
 inline void rdt(bool isLog = false){ if( gMonitor ) gMonitor->RDT(isLog); }
 inline void ez(int array = -1){ if( gMonitor ) gMonitor->EZ(array); }
-inline void excite(int channel = -1){ if( gMonitor ) gMonitor->Excite(channel); }
-inline void excited(int channel = -1){ excite(channel); }
+inline void excite(int array = -1){ if( gMonitor ) gMonitor->Excite(array); }
+inline void excited(int array = -1){ excite(array); }
 inline void Plot(){ if( gMonitor ) gMonitor->Plot(); }
 inline void Process(){ if( gMonitor && gMonitor->Process() ){ gMonitor->UpdateCanvases(); gMonitor->Save(); } }
 inline void StopOnline(){ if( gMonitor ) gMonitor->StopOnline(); }

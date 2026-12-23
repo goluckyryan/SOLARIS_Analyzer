@@ -90,11 +90,11 @@ usage: {C}Solaris <command> [options]{N}        {C}Solaris help <command>{N}   f
   {C}cali xf{N} RUN... [--e-tag T|none] [--min-e E] [--batch [--save [xfxn|xfxne|x ...]]]
                                             xf-xn, xf+xn = e, x-scale on any runs; both: review at the
                                             ROOT prompt, redo / skip a detector, save()
-  {C}rdtcut{N} RUN... [--channel NAME] [-o FILE] [--name N]
+  {C}rdtcut{N} RUN... [--cut NAME] [-o FILE] [--name N]
                                             draw the recoil dE-E cuts (one per telescope) on the runs ->
-                                            working/rdtCuts.root; --channel: set in analysis.jsonc recoilCuts
-  {C}runs{N} [RUN...]                              the run table (files, size, minutes, state, groups, DAQ
-                                            comment) and the run groups, in the terminal
+                                            working/rdtCuts.root; --cut: its name in analysis.jsonc recoilCuts
+  {C}runs{N} [RUN...] [--no-daq]                   the run table (files, size, minutes, state, groups, DAQ
+                                            comment; runs on the DAQ not downloaded) and the run groups
   {C}analysis{N}                                  the analysis panel (PyQt6): pick runs, build options,
                                             corrections; Build / Process / Batch / Online run the commands above;
                                             ROOT's prompt in a tab; choices saved in working/analysis.jsonc
@@ -109,7 +109,7 @@ Files default to ./<name>, then $SOLARISANADIR/working/<name>.
   {E}Solaris monitor @prod ^45{N}                  {D}# the run group "prod..." without run 45{N}
   {E}Solaris cali e 12-14{N}                      {D}# 228Th runs: e gain, review, save(){N}
   {E}Solaris cali xf @prod{N}                     {D}# xf-xn, xf+xn = e, x-scale from production runs{N}
-  {E}Solaris rdtcut 21 --channel "16N(d,p)17N"{N}   {D}# recoil cuts -> rdtCuts.root:cut_16N_d_p_17N, used by the Monitor{N}
+  {E}Solaris rdtcut 21 --cut 17N{N}               {D}# recoil cuts -> rdtCuts.root:cut_17N, cut "17N" of the Monitor{N}
   {E}Solaris run last --monitor --batch{N}        {D}# the DAQ's end-of-run script: PNGs + mon_runXXX.root{N}
 """
 
@@ -398,7 +398,7 @@ def cmd_monitor(args):
         return 1
     for c in args.recoil_cut or ():
         if "=" not in c or c.startswith("=") or '"' in c:
-            print(f'{RED}ERR{NC} --recoil-cut NAME=SPEC, e.g. "16N(d,p)17N=rdtCuts.root:cut_dp" (got {c!r})')
+            print(f'{RED}ERR{NC} --recoil-cut NAME=SPEC, e.g. "17N=rdtCuts.root:cut_17N" (got {c!r})')
             return 1
     if args.force and args.no_build:
         print(f"{RED}ERR{NC} --force and --no-build: pick one")
@@ -579,8 +579,8 @@ def cmd_rdtcut(args):
            "-o", args.output]
     if args.name:
         cmd += ["--name", args.name]
-    if args.channel:
-        cmd += ["--channel", args.channel]
+    if args.cut:
+        cmd += ["--cut", args.cut]
     if args.entries:
         cmd += ["--entries", str(args.entries)]
     if args.logz:
@@ -622,11 +622,18 @@ def cmd_runs(args):
         want = set(pipeline.parse_runs(args.runs, _last_run(repo), conf["runGroups"])) if args.runs else None
         exe = repo / "armory" / "SolBuilder"
         b = conf["build"]
+        daq = None if args.no_daq else pipeline.daq_status(repo)
         rows = pipeline.run_table(repo, exe if exe.is_file() else Path("/nonexistent"), pipeline.experiment(repo),
-                                  b["windowNs"], b["trace"])
+                                  b["windowNs"], b["trace"], remote=daq["runs"] if daq else None)
     except (pipeline.PipelineError, anaconf.Error, jsonc.Error) as e:
         print(f"{RED}ERR{NC} {e}")
         return 1
+    if daq is not None:
+        if daq["state"] == "ok":
+            print(f"DAQ {daq['host']}:{daq['remote']}: {len(daq['runs'])} run(s), listed {daq['time']}"
+                  + (f"  ({daq['why']})" if daq["why"] else ""))
+        else:
+            print(f"DAQ: {YELLOW if daq['state'] == 'down' else ''}{daq['why']}{NC}")
     groups = conf["runGroups"]
     member = {}
     for g in groups:
@@ -635,13 +642,14 @@ def cmd_runs(args):
     names = {"built": "built", "outdated": "out of date", "notbuilt": "not built", "nosol": "root only"}
     if not exe.is_file():
         names = {k: "?" for k in names}
+    names.update(ondaq="on DAQ", incomplete="incomplete")
     shown = [r for r in rows if want is None or r["run"] in want]
     print(f"{'run':>4} {'files':>5} {'size':>8} {'min':>6}  {'start':19}  {'state':11}  groups / DAQ comment")
     for r in shown:
         n = r["run"]
         extra = "; ".join(x for x in ("[" + ", ".join(member[n]) + "]" if n in member else "", r["comment"]) if x)
         mins = f"{r['minutes']:.1f}" if r["minutes"] is not None else ""
-        col = {"built": GREEN, "outdated": YELLOW}.get(r["state"], "")
+        col = {"built": GREEN, "outdated": YELLOW, "incomplete": RED}.get(r["state"], "")
         print(f"{n:>4} {r['files']:>5} {pipeline.human(r['bytes']) if r['files'] else '':>8} {mins:>6}  "
               f"{r['start']:19}  {col}{names.get(r['state'], r['state']):11}{NC}  {extra}")
     if want is not None:
@@ -895,9 +903,10 @@ def build_parser():
     p.add_argument("--xfxne", action=argparse.BooleanOptionalAction, help="xf+xn = e correction, correction_xfxn_e.dat")
     p.add_argument("--xscale", action=argparse.BooleanOptionalAction, help="x-scale correction, correction_scaleX.dat")
     p.add_argument("--recoil-cut", action="append", metavar="NAME=SPEC",
-                   help="the recoil cut of one config.jsonc channel, instead of analysis.jsonc monitor.recoilCuts "
-                        "(repeatable): SPEC = file.root:name, file.root (its cutList), none (no recoil requirement), "
-                        "or empty (NAME=: no cut, no Ex). E.g. --recoil-cut \"16N(d,p)17N=rdtCuts.root:cut_dp\"")
+                   help="a named recoil cut over analysis.jsonc monitor.recoilCuts (repeatable): replaces the cut "
+                        "of that name in place, else added last. SPEC = file.root:name, file.root (its cutList), "
+                        "none (no recoil requirement), or empty (NAME=: remove that cut). Every cut gets its own "
+                        "Ex (or Q). E.g. --recoil-cut 17N_tight=rdtCuts.root:cut_tight --recoil-cut all=none")
     p.add_argument("--force", action="store_true", help="rebuild the runs even when up to date (--online: once, at the start)")
     p.add_argument("--batch", action="store_true", help="no screen: canvases to PNG, histograms to mon_*.root, then exit")
     p.add_argument("--online", action="store_true", help="follow the run being recorded (one run)")
@@ -955,13 +964,13 @@ def build_parser():
                                    "window (armory/rdtcut.py, ported from digios RDTCutCreator.py) in working/: one "
                                    "cut per dE-E telescope, on the E-dE pairs exactly as the Monitor makes them "
                                    "(ClassRecoil::Best, raw values). Saved as a TObjArray of TCutG, one per "
-                                   "sector, under --name in the -o file (other objects in it kept). With --channel, "
-                                   "analysis.jsonc monitor.recoilCuts[channel] is set to it, so the Monitor uses it.")
+                                   "sector, under --name in the -o file (other objects in it kept). With --cut NAME, "
+                                   "analysis.jsonc monitor.recoilCuts[NAME] is set to it, so the Monitor uses it.")
     p.add_argument("runs", nargs="+", metavar="RUN", help="run numbers, ranges, 'last' or @group")
-    p.add_argument("--channel", metavar="NAME", help="the config.jsonc channel (e.g. \"16N(d,p)17N\"; without the beam's "
-                                                     "[Ex] = every beam): set in analysis.jsonc monitor.recoilCuts")
+    p.add_argument("--cut", metavar="NAME", help="the cut's name (any, e.g. 17N; not tied to a reaction): set in "
+                                                 "analysis.jsonc monitor.recoilCuts")
     p.add_argument("-o", "--output", default="rdtCuts.root", help="cut file in working/ (default rdtCuts.root)")
-    p.add_argument("--name", default="", help="object name in the file (default cut_<channel>, else cutList)")
+    p.add_argument("--name", default="", help="object name in the file (default cut_<cut>, else cutList)")
     p.add_argument("--logz", action="store_true", help="log color scale")
     p.add_argument("--entries", type=int, metavar="N", help="the first N entries only")
     p.add_argument("--force", action="store_true", help="rebuild the runs even when up to date")
@@ -974,8 +983,12 @@ def build_parser():
                        description="Every run of data_raw / root_data: .sol files, size, minutes and start "
                                    "(RunTimeStamp.dat), build state (against analysis.jsonc's window and trace), the "
                                    "run groups it is in and the DAQ comment; then "
-                                   "the run groups. RUN...: only those (42, 40-45, @group, !45).")
+                                   "the run groups. RUN...: only those (42, 40-45, @group, !45). With a daqHost in "
+                                   "daq.jsonc the DAQ is listed too (its expInfo.jsonc and RunTimeStamp.* pulled "
+                                   "into data_raw): \"on DAQ\" = not downloaded yet, \"incomplete\" = the local "
+                                   "copy is short.")
     p.add_argument("runs", nargs="*", metavar="RUN", help="only these runs (default: all)")
+    p.add_argument("--no-daq", action="store_true", help="local files only: do not list the DAQ")
     p.set_defaults(func=cmd_runs)
     parsers["runs"] = p
 

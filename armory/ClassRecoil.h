@@ -12,6 +12,7 @@
 ///     for( int i = 0; i < rdt.N(); i++ ) ... rdt.ID(i), rdt.E(i), rdt.T(i)     /// every hit
 ///     for( auto & p : rdt.Telescopes(100) ) ... p.sector, p.E(), p.DE()        /// every E x dE pair in 100 ns
 ///     for( auto & p : rdt.Best(100) ) ...                                      /// one pair per sector
+///     for( auto & p : rdt.Pairs() ) ...                                        /// Best(), kept for the entry
 ///   }
 ///
 /// Telescopes(window): per sector, every E hit x every dE hit within window [ns] of it. A side with no hit
@@ -19,6 +20,8 @@
 /// dE (no E at all) gives one pair per dE hit. window < 0 (default) = no time cut.
 /// Best(window): per sector, the pair with both sides if any, then the smallest |t_dE - t_E|, then the
 /// largest E.
+/// Pairs(): Best() with no time cut, made once per entry on the first call and kept until the next entry,
+/// so every user of the entry (the Monitor, OnEvent hooks) shares it at no extra cost.
 ///
 /// The recoil values are raw (no gain match).
 
@@ -99,7 +102,19 @@ public:
     return out;
   }
 
+  /// Best() of the current entry (no time cut), made on the first call of the entry
+  const std::vector<RecoilPair> & Pairs(){
+    Update();
+    if( !pairsReady ){ bestPairs = Best(); pairsReady = true; }
+    return bestPairs;
+  }
+
+protected:
+  void OnNewEntry() override { pairsReady = false; }
+
 private:
+  std::vector<RecoilPair> bestPairs;   /// Pairs() of the current entry
+  bool pairsReady = false;
   friend struct RecoilPair;
 };
 

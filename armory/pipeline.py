@@ -4,6 +4,9 @@ download: rsync a run's .sol files, expInfo.jsonc and RunTimeStamp.* from the DA
 local data_raw. Nothing is copied when daq.jsonc has no daqHost, or when data_raw already is the DAQ's
 folder (the clone on the DAQ machine). The DAQ is tried with ssh key login only (BatchMode, never a
 password prompt) and a 3 s connect timeout; unreachable means "use the local files".
+daq_status: the DAQ's runs (rsync --list-only: files and bytes per run, nothing copied) and, when it answers,
+its expInfo.jsonc and RunTimeStamp.* pulled into data_raw (small: start, stop, comment, latest run), so the
+run table shows the runs not downloaded yet ("on DAQ") and the ones whose local copy is short ("incomplete").
 $SOLARIS_SSH replaces "ssh" (tests). Standard library only.
 """
 import os
@@ -124,6 +127,76 @@ def download(repo, runs, log=print, exp_name=None):
         raise PipelineError(f"rsync failed (exit {p.returncode}): {p.stderr.strip()[-400:]}")
     have = local_runs(raw, exp_name)
     return "copied", {r: len(have.get(r, [])) for r in runs}
+
+
+LIST_TIMEOUT_S = 60
+_LIST_LINE = re.compile(r"^-\S*\s+([\d,.]+)\s+\S+\s+\S+\s+(.+)$")
+
+
+def remote_list(host, remote, exp_name):
+    """(runs, error): runs = {run: [files, bytes]} of <exp>_<run>_*.sol in the DAQ folder (rsync --list-only,
+    nothing copied); error = "" or why it failed (ssh's last line, or no such folder)."""
+    cmd = ["rsync", "-r", "--list-only", "-e", shlex.join(ssh_cmd()), "--include", f"{exp_name}_*.sol",
+           "--exclude", "*", f"{host}:{remote}"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=LIST_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {}, f"{host}: no answer in {LIST_TIMEOUT_S} s"
+    except OSError as e:
+        return {}, f"rsync: {e}"
+    if p.returncode != 0:
+        err = [l for l in p.stderr.strip().split("\n") if l.strip()]
+        if p.returncode == 255:
+            return {}, f"{host}: not reachable ({err[0] if err else 'ssh exit 255'})"
+        return {}, f"{host}:{remote}: " + (err[0] if err else f"rsync exit {p.returncode}")
+    pat = re.compile(re.escape(exp_name) + r"_(\d+)_\d+_\d+_\d+\.sol$")
+    runs = {}
+    for line in p.stdout.splitlines():
+        m = _LIST_LINE.match(line)
+        if not m:
+            continue
+        f = pat.match(m.group(2).split("/")[-1])
+        if f:
+            v = runs.setdefault(int(f.group(1)), [0, 0])
+            v[0] += 1
+            v[1] += int(m.group(1).replace(",", "").replace(".", ""))
+    return runs, ""
+
+
+def pull_metadata(host, remote, raw):
+    """expInfo.jsonc and RunTimeStamp.* from the DAQ into data_raw (newer only); "" or the error"""
+    cmd = ["rsync", "-rtu", "-e", shlex.join(ssh_cmd()), "--include", expinfo.FILE_NAME,
+           "--include", "RunTimeStamp.*", "--exclude", "*", f"{host}:{remote}", str(raw) + "/"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=LIST_TIMEOUT_S)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return f"metadata: {e}"
+    return "" if p.returncode == 0 else f"metadata: rsync exit {p.returncode}"
+
+
+def daq_status(repo, exp_name=None, pull=True):
+    """The DAQ as the run table sees it: {"state", "host", "remote", "why", "runs", "time"}.
+    state: "ok" (listed; runs = {run: [files, bytes]}), "down" (not reachable / failed: why), "nohost"
+    (no daq.jsonc or no daqHost: the data are local), "local" (this is the DAQ machine). With pull, "ok" also
+    brings expInfo.jsonc and RunTimeStamp.* into data_raw."""
+    import time
+    repo = Path(repo)
+    exp_name = exp_name or experiment(repo)
+    host, remote, why = source(repo, exp_name)
+    out = {"state": "", "host": host, "remote": remote, "why": why or "", "runs": {},
+           "time": time.strftime("%H:%M:%S")}
+    if host is None:
+        out["state"] = "local" if remote else "nohost"
+        return out
+    runs, err = remote_list(host, remote, exp_name)
+    if err:
+        out.update(state="down", why=err)
+        return out
+    out.update(state="ok", runs=runs)
+    raw = repo / "data_raw"
+    if pull and raw.is_dir():
+        out["why"] = pull_metadata(host, remote, raw)
+    return out
 
 
 def builder_state(repo):
@@ -334,10 +407,13 @@ def _minutes(start, stop):
         return None
 
 
-def run_table(repo, exe, exp_name, window, trace):
+def run_table(repo, exe, exp_name, window, trace, remote=None):
     """One row per run with .sol files or a gen file: {"run", "files", "bytes", "start", "comment",
     "minutes", "state", "why"}; state = "built" (up to date), "outdated" (why), "notbuilt", "nosol" (only the
-    root file). minutes from RunTimeStamp.dat, else the built file's time span."""
+    root file). minutes from RunTimeStamp.dat, else the built file's time span.
+    remote = daq_status()["runs"] ({run: [files, bytes]} on the DAQ): also "ondaq" (no local .sol: files and
+    bytes are the DAQ's) and "incomplete" (fewer or smaller local files than on the DAQ: the run being
+    recorded, or a copy cut short)."""
     repo = Path(repo)
     sols = local_runs(repo / "data_raw", exp_name)
     gens = {}
@@ -349,7 +425,8 @@ def run_table(repo, exe, exp_name, window, trace):
                 gens[int(m.group(1))] = f
     times = run_times(repo)
     rows = []
-    for r in sorted(set(sols) | set(gens)):
+    remote = remote or {}
+    for r in sorted(set(sols) | set(gens) | set(remote)):
         files = sols.get(r, [])
         t = times.get(r, {})
         row = {"run": r, "files": len(files), "bytes": du(files), "start": t.get("start", ""),
@@ -364,6 +441,14 @@ def run_table(repo, exe, exp_name, window, trace):
             else:
                 ok, why = up_to_date(exe, gens[r], files, window, trace)
                 row["state"], row["why"] = ("built", "") if ok else ("outdated", why)
+        if r in remote:
+            n, size = remote[r]
+            if not files:
+                row.update(files=n, bytes=size, state="ondaq",
+                           why="on the DAQ only: Download (or Build, Process, ...) copies it")
+            elif n > len(files) or size > row["bytes"]:
+                row.update(state="incomplete", why=f"local {len(files)} file(s) {human(row['bytes'])}, "
+                                                   f"DAQ {n} file(s) {human(size)}: Download copies the rest")
         rows.append(row)
     return rows
 

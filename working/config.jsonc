@@ -43,8 +43,7 @@
   //------------------------------------------------------------------ target
   "target": {
     "isotope": "d",
-    "density_gcm3": 0.913,
-    "thickness_cm": 2.2e-4,
+    "thickness_ugcm2": 201,                  // areal density [ug/cm2], as on the target label
     "scattering": false,                     // energy loss / straggling in the target (simulation)
     "compound": [["12C", 1], ["d", 2]],      // the target material (here CD2), mass-table names
     "stopping": "pycatima"                   // stopping tables for "scattering":
@@ -129,8 +128,9 @@
   //------------------------------------------------------------------ reactions
   //  Every reaction is measured with all the detectors above, and runs with every beam: one
   //  channel per (reaction, beam). The heavy recoil is computed per channel: heavy = beam + target
-  //  - light; the "levels" rows are used for every channel. The recoil cut that selects a reaction in real data is set in
-  //  Monitor.C, not here.
+  //  - light; the "levels" rows are used for every channel. Real data (the Monitor): an array reached by
+  //  one enabled reaction shows Ex with it; by several, Q = Q0 - Ex with the first of them. The recoil
+  //  cuts are named in analysis.jsonc monitor.recoilCuts, not tied to a reaction.
   "reactions": [
     {
       "light": "p",                          // the light particle

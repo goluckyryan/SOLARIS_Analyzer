@@ -281,11 +281,9 @@ def load_text(text, source, allow_empty_levels=False, mass_table=None):
     t = top.sub("target")
     c.targetA, c.targetZ = _lookup(mt, t.str("isotope"), t, "isotope")
     c.target_name = mt.name(c.targetA, c.targetZ)
-    c.density_gcm3 = t.num("density_gcm3")
-    c.thickness_cm = t.num("thickness_cm")
+    c.thickness_ugcm2 = t.num("thickness_ugcm2")     # areal density: all the code needs (no density, no length)
     c.scattering = t.bool("scattering", False)
-    _require(c.density_gcm3 > 0, t, "density_gcm3", "must be > 0")
-    _require(c.thickness_cm >= 0, t, "thickness_cm", "must be >= 0")
+    _require(c.thickness_ugcm2 >= 0, t, "thickness_ugcm2", "must be >= 0")
 
     # the target material: [[name, count], ...] (default: the pure target isotope); names the stopping tables
     c.material = []                           # (name, A, Z, count)
