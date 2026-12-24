@@ -575,8 +575,13 @@ def cmd_rdtcut(args):
     except (pipeline.PipelineError, anaconf.Error, jsonc.Error) as e:
         print(f"{RED}ERR{NC} {e}")
         return 1
-    cmd = [sys.executable, str(repo / "armory" / "rdtcut.py"), *[str(pipeline.gen_path(repo, r)) for r in good],
-           "-o", args.output]
+    cmd = [sys.executable, str(repo / "armory" / "rdtcut.py"), *[str(pipeline.gen_path(repo, r)) for r in good]]
+    if args.output:
+        cmd += ["-o", args.output]
+    if args.edit:
+        cmd += ["--edit", args.edit]
+    if args.save_to:
+        cmd += ["--save-to", args.save_to]
     if args.name:
         cmd += ["--name", args.name]
     if args.cut:
@@ -585,6 +590,10 @@ def cmd_rdtcut(args):
         cmd += ["--entries", str(args.entries)]
     if args.logz:
         cmd.append("--logz")
+    if args.with_array:
+        cmd.append("--with-array")
+    if args.no_array:
+        cmd.append("--no-array")
     print(f"{D}$ cd {repo / 'working'} && {_shown(cmd)}{N}")
     env = dict(os.environ, SOLARISANADIR=str(repo))
     return subprocess.run(cmd, cwd=repo / "working", env=env).returncode
@@ -959,7 +968,7 @@ def build_parser():
         q.add_argument("--no-download", action="store_true", help="use the local .sol files only")
         q.set_defaults(func=cmd_cali)
 
-    p = sub.add_parser("rdtcut", help="draw the recoil dE-E cuts on runs -> working/rdtCuts.root (analysis.jsonc recoilCuts)",
+    p = sub.add_parser("rdtcut", help="draw or edit the recoil dE-E cuts on runs (working/rdtCuts.root, analysis.jsonc recoilCuts)",
                        description="Builds the runs that are missing or out of date (as `Solaris run`), then the cut "
                                    "window (armory/rdtcut.py, ported from digios RDTCutCreator.py) in working/: one "
                                    "cut per dE-E telescope, on the E-dE pairs exactly as the Monitor makes them "
@@ -967,11 +976,17 @@ def build_parser():
                                    "sector, under --name in the -o file (other objects in it kept). With --cut NAME, "
                                    "analysis.jsonc monitor.recoilCuts[NAME] is set to it, so the Monitor uses it.")
     p.add_argument("runs", nargs="+", metavar="RUN", help="run numbers, ranges, 'last' or @group")
-    p.add_argument("--cut", metavar="NAME", help="the cut's name (any, e.g. 17N; not tied to a reaction): set in "
-                                                 "analysis.jsonc monitor.recoilCuts")
-    p.add_argument("-o", "--output", default="rdtCuts.root", help="cut file in working/ (default rdtCuts.root)")
+    p.add_argument("--cut", metavar="NAME", help="the cut's name (any, e.g. 17N; not tied to a reaction): the cut "
+                                                 "analysis.jsonc recoilCuts[NAME] points to is edited (a new name: a "
+                                                 "new cut), and set there when saved")
+    p.add_argument("-o", "--output", default=None, help="cut file in working/ (default: the cut's own file, "
+                                                        "else rdtCuts.root)")
+    p.add_argument("--edit", metavar="FILE[:OBJ]", help="open this cut object (in working/; OBJ default cutList)")
+    p.add_argument("--save-to", metavar="FILE[:OBJ]", help="Save writes this object instead (the opened one stays)")
     p.add_argument("--name", default="", help="object name in the file (default cut_<cut>, else cutList)")
     p.add_argument("--logz", action="store_true", help="log color scale")
+    p.add_argument("--with-array", action="store_true", help="start with only the pairs in time with an array hit")
+    p.add_argument("--no-array", action="store_true", help="no array test (faster; no \"with array\" checkbox)")
     p.add_argument("--entries", type=int, metavar="N", help="the first N entries only")
     p.add_argument("--force", action="store_true", help="rebuild the runs even when up to date")
     p.add_argument("--no-build", action="store_true", help="use the gen_runXXX.root files as they are")

@@ -41,7 +41,8 @@
     // TObjArray of TCutG (one per sector; x = E, y = dE); "file.root" = its "cutList"; "none" = no recoil
     // requirement. No cut = no Ex.
     "recoilCuts": {
-      "16N(d,p)17N": "rdtCuts.root"
+      "17N": "rdtCuts.root",
+      "16N": "rdtCuts_2.root:cut_16N"
     }
   },
   "panel": {

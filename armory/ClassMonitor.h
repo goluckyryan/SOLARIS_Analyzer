@@ -529,9 +529,11 @@ public:
       for( size_t a = 0; a < arrayHists.size(); a++ ) arrayHists[a].hArrayMulti->Fill(multi[a]);
       if( useRdt ){
         const std::vector<RecoilPair> & P = rdt->Pairs();
-        for( size_t ip = 0; ip < P.size(); ip++ )
-          if( pairInTime[ip] && P[ip].HasE() && P[ip].HasDE() && P[ip].sector < (int) hrdt2Dg.size() )
-            hrdt2Dg[P[ip].sector]->Fill(P[ip].E(), P[ip].DE());
+        for( size_t ip = 0; ip < P.size(); ip++ ){
+          if( !P[ip].HasE() || !P[ip].HasDE() ) continue;
+          if( pairInTime[ip] && P[ip].sector < (int) hrdt2Dg.size() ) hrdt2Dg[P[ip].sector]->Fill(P[ip].E(), P[ip].DE());
+          if( pairSink ) pairSink(P[ip], pairInTime[ip]);
+        }
       }
 
       if( monSettings.onEvent ) monSettings.onEvent(*this);
@@ -851,6 +853,9 @@ public:
   int Ticks() const { return tick ? tick->ticks : 0; }   /// online timer calls
   bool Online() const { return online; }
   bool Batch() const { return batch; }
+  /// every full E-dE pair of each entry, with "in time with a good array hit" (the hrdt2Dg test); for
+  /// RecoilCutData.h (rdtcut's "with array"), set before Process()
+  std::function<void(const RecoilPair &, bool)> pairSink;
   /// a hook's histogram: reset with the others before each fill, saved to mon_*.root
   template<typename H> H * Add(H * h){ h->SetDirectory(nullptr); hists.push_back(h); return h; }
   TH1 * Find(const std::string & name) const {

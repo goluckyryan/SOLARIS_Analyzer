@@ -1,4 +1,4 @@
-/// Monitor for this experiment: the hooks only (extra histograms, filling, beam per entry). The engine
+/// Monitor for this experiment: the hooks only (extra histograms, filling, drawing). The engine
 /// (histograms, filling, canvases) is armory/ClassMonitor.h, common to every experiment branch. The
 /// settings (ranges, gates, recoil cuts, correction tags) are in analysis.jsonc "monitor" (also set by the
 /// panel; `Solaris rdtcut` writes the recoil cuts there).
@@ -20,11 +20,8 @@
 #include "../armory/ClassMonitor.h"
 
 //^############################################ Hooks (optional)
-/// Beam per entry: a calibrated measurement, or NaN = the config mean (each falls back on its own).
 /// m.Reader() / m.ArrayReader() / m.RecoilReader() give the entry; bind extra branches in OnAttach.
-double BeamX(ClassMonitor & m){ return NAN; }   /// mm
-double BeamY(ClassMonitor & m){ return NAN; }   /// mm
-double BeamE(ClassMonitor & m){ return NAN; }   /// MeV/u before the target
+/// The beam is not a hook: config.jsonc beam, or the beam tracker when Mapping.h maps a BTracker.
 
 /// extra histograms: create with m.Add(new TH1F(...)) (reset and saved with the others), fill in OnEvent.
 
@@ -49,7 +46,7 @@ void OnAttach(ClassMonitor & m){                 /// every (re)open: online the 
 }
 
 void OnEvent(ClassMonitor & m){
-  // for( const MonHit & h : m.Hits() ) if( h.good ) ...   /// h.id, h.eCal, h.x, h.z, h.ex[channel]
+  // for( const MonHit & h : m.Hits() ) ...   /// good hits only: h.id, h.eCal, h.x, h.z, h.ex, h.q, h.inCut[cut]
   ClassRecoil & r = m.RecoilReader();
   if( !r.Present() ) return;
   for( int i = 0; i < r.N(); i++ ){
@@ -106,9 +103,6 @@ void OnDraw(ClassMonitor & m){ rdtRate(); }     /// batch: into the PNGs
 
 void Monitor(TString runs = "", TString options = ""){
   MonSettings s;          /// filled from analysis.jsonc by StartMonitor
-  s.beamX = BeamX; 
-  s.beamY = BeamY; 
-  s.beamE = BeamE;
   s.onCreateHistograms = OnCreateHistograms; 
   s.onAttach = OnAttach; 
   s.onEvent = OnEvent; 

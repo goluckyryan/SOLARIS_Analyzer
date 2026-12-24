@@ -10,7 +10,7 @@ The panel only sets things up and runs commands; the physics stays in C++/ROOT:
     downloaded yet, "incomplete" = the local copy is short. Download copies the runs picked
     (`Solaris download RUNS`); Build / Process / ... download what they need anyway.
   - Build: SolBuilder window, trace mode, threads, jobs, no download, force build  ->  `Solaris run RUNS ...`
-    (force build also goes with Process / Batch / Online: those build what is missing or out of date first)
+    (force build also goes with Process / Batch: those build what is missing or out of date first)
   - Calibration (5.2), two sessions on the runs picked: "e gain" on alpha-source runs (source, peak
     threshold) -> `Solaris cali e RUNS ...`; "xf-xn, xf+xn=e, x-scale" on any runs -> `Solaris cali xf RUNS
     --e-tag <Monitor's e corr.>`. A session runs in the ROOT tab (review buttons show the calibrated
@@ -18,8 +18,8 @@ The panel only sets things up and runs commands; the physics stays in C++/ROOT:
     Monitor group then uses); with "batch (PNG)": PNGs in root_data/cali_<e|xf>_runXXX, nothing written.
   - Monitor: the corrections (e gain match tag or none, xf-xn, xf+xn = e, x-scale)
     ->  `Solaris monitor RUNS ...` (ROOT canvases),
-    `--batch` (PNGs + mon_*.root), `--online` (follow the run being recorded; with "follow latest" the
-    session moves to a new run when the DAQ starts one).
+    `--batch` (PNGs + mon_*.root). (The Online row, `--online` with "follow latest", is commented out for
+    now: grep "[online off]"; `Solaris monitor --online` still works in a terminal.)
   - Run groups (7d): a table under the runs: name, runs (42, 40-45, !45), # runs and minutes, comment; a click
     picks the group (Runs field "@name"); the run table shows each run's groups.
   - Every button runs a `Solaris` command; the log shows the exact command line, so anything here can be
@@ -32,6 +32,7 @@ import re
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -192,7 +193,7 @@ def correction_tags(work, stem):
 
 
 def cut_objects(work):
-    """the recoil cut specs in working/*.root: "file.root:name" for each TCutG and TObjArray (the
+    """the recoil cut specs in working/*.root: "file.root:name" for each TCutG and TObjArray of TCutG (the
     TObjArray "cutList": "file.root")"""
     try:
         import uproot
@@ -201,17 +202,28 @@ def cut_objects(work):
     out = []
     for f in sorted(Path(work).glob("*.root")):
         try:
-            with uproot.open(f) as r:
-                names = r.classnames(recursive=False)
+            r = uproot.open(f)
+            names = r.classnames(recursive=False)
         except Exception:                            # noqa: BLE001  not a ROOT file we can read: skipped
             continue
-        for key, cls in names.items():
-            name = key.split(";")[0]
-            if cls in ("TCutG", "TObjArray"):
-                spec = f.name if name == "cutList" and cls == "TObjArray" else f"{f.name}:{name}"
-                if spec not in out:
-                    out.append(spec)
+        with r:
+            for key, cls in names.items():
+                name = key.split(";")[0]
+                if cls == "TObjArray" and not _holds_cutg(r, key):
+                    continue                         # other data (DWBA.root's TGraphs, transfer.root's TF1s)
+                if cls in ("TCutG", "TObjArray"):
+                    spec = f.name if name == "cutList" and cls == "TObjArray" else f"{f.name}:{name}"
+                    if spec not in out:
+                        out.append(spec)
     return out
+
+
+def _holds_cutg(r, key):
+    """a TObjArray of TCutG (a recoil cut list), from an open uproot file"""
+    try:
+        return any(x is not None and "TCutG" in type(x).__name__ for x in r[key])
+    except Exception:                                # noqa: BLE001  unreadable: not offered
+        return False
 
 
 def same_cut(a, b):
@@ -301,7 +313,7 @@ class CommandLog(QtWidgets.QWidget):
             text = self.input.text()
             self.input.clear()
         if not self.running():
-            self.append("[nothing running: Process, Online or Calibrate first]\n")
+            self.append("[nothing running: Process or Calibrate first]\n")
             return
         self.append(f"root > {text}\n")
         self.proc.write((text + "\n").encode())
@@ -456,6 +468,289 @@ class TableWorker(QtCore.QThread):
 
 
 #================================================================ daq.jsonc
+def cut_object_name(name):
+    """the object a new cut NAME is saved as: 17N -> cut_17N (as rdtcut.cut_name, which imports matplotlib)"""
+    return "cut_" + (re.sub(r"[^A-Za-z0-9.]+", "_", name).strip("_").replace(".", "p") or "x")
+
+
+class NewCutDialog(QtWidgets.QDialog):
+    """+ New recoil cut: the name, the file in working/ (its object cut_<name>), the runs to draw on"""
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.panel = panel
+        self.setWindowTitle("New recoil cut")
+        self.setMinimumWidth(460)
+        lay = QtWidgets.QFormLayout(self)
+        self.nameEdit = QtWidgets.QLineEdit(placeholderText="any, e.g. 17N_tight")
+        self.fileBox = QtWidgets.QComboBox()
+        self.fileBox.setEditable(True)
+        self._specs = set(cut_objects(panel.work))
+        self._cutFiles = {sp.split(":")[0] for sp in self._specs}       # files holding cuts (not DWBA.root, ...)
+        self.fileBox.addItems(sorted(self._cutFiles | {"rdtCuts.root"}))
+        self.fileBox.setCurrentText("rdtCuts.root")
+        self.fileBox.setToolTip("the files in working/ that hold recoil cuts, or type a new name (made when saved)")
+        self.savedAs = QtWidgets.QLabel()
+        self.savedAs.setStyleSheet("color: gray")
+        self.runsEdit = QtWidgets.QLineEdit(panel.runsEdit.text(), placeholderText="42-45, @group")
+        self.runsEdit.setToolTip("the runs to draw on (built first when missing or out of date)")
+        self.msg = QtWidgets.QLabel()
+        self.msg.setWordWrap(True)
+        lay.addRow("Name", self.nameEdit)
+        lay.addRow("File", self.fileBox)
+        lay.addRow("", self.savedAs)
+        lay.addRow("Runs", self.runsEdit)
+        lay.addRow("", self.msg)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok
+                                        | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        self.okBtn = bb.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        for w in (self.nameEdit, self.runsEdit):
+            w.textChanged.connect(self._update)
+        self.fileBox.currentTextChanged.connect(self._update)
+        self._update()
+
+    def name(self):
+        return self.nameEdit.text().strip()
+
+    def file(self):
+        return self.fileBox.currentText().strip()
+
+    def runs(self):
+        return self.runsEdit.text().strip()
+
+    def problem(self):
+        """why it cannot go on, or "" """
+        n = self.name()
+        if not n:
+            return "give the cut a name"
+        if '"' in n:
+            return "a name without quotes"
+        if n in self.panel.recoilCuts:
+            return f"\"{n}\" is a cut already: select its row and press Edit…"
+        f = self.file()
+        if not f.endswith(".root") or ":" in f or '"' in f or len(f) <= 5:
+            return "the file: a name ending in .root (no : or quotes)"
+        if not self.runs():
+            return "give the runs to draw on"
+        return ""
+
+    def _update(self, *a):
+        obj = cut_object_name(self.name() or "name")
+        f = self.file()
+        spec = f"{f}:{obj}"
+        self.savedAs.setText(f"→ saved as {spec}")
+        why = self.problem()
+        note = ""
+        if not why and spec in self._specs:
+            note = f"{spec} exists: it is opened for editing (Save keeps the old one as {obj}_prev)"
+        elif not why and not (Path(self.panel.work) / f).is_file():
+            note = f"working/{f} is made when the cut is saved"
+        elif not why and f not in self._cutFiles:
+            note = f"<span style='color:#e65100'>working/{f} holds no cuts (other data?): the cut is added to it</span>"
+        self.msg.setText(f"<span style='color:#c62828'>{why}</span>" if why else note)
+        self.okBtn.setEnabled(not why)
+        self.okBtn.setText("Draw…")
+
+
+def spec_file(spec):
+    """the file of a recoilCuts value ("x.root:obj" or "x.root" -> "x.root"), None for none"""
+    if not spec or ".root" not in spec:
+        return None
+    k = spec.rfind(":")
+    return spec[:k] if k > spec.find(".root") else spec
+
+
+class EditCutDialog(QtWidgets.QDialog):
+    """Edit… a recoil cut: rename it, move it to another file (its object copied there), Rename file… (every cut
+    in that file follows), Edit vertices… (the cut window; on the new file when it was changed). A none or
+    missing cut: Draw… instead (a new one in the file chosen). result: "apply" or "vertices"."""
+
+    def __init__(self, panel, name):
+        super().__init__(panel)
+        self.panel, self.cut = panel, name
+        self.spec = panel.recoilCuts[name]
+        self.found = self.spec != "none" and panel.cut_found(self.spec)
+        self.result_action = None
+        self.setWindowTitle(f"Edit recoil cut \"{name}\"")
+        self.setMinimumWidth(520)
+        lay = QtWidgets.QFormLayout(self)
+        self.nameEdit = QtWidgets.QLineEdit(name)
+        self.nameEdit.setToolTip("rename this cut (its object stays the same)")
+        cutLabel = QtWidgets.QLabel(panel.cut_text(self.spec) + ("" if self.found or self.spec == "none"
+                                                                 else "   (not found)"))
+        cutLabel.setStyleSheet("" if self.found or self.spec == "none" else "color: #c62828")
+        self.fileBox = QtWidgets.QComboBox()
+        self.fileBox.setEditable(True)
+        specs = set(cut_objects(panel.work))
+        self._specs = specs
+        files = {sp.split(":")[0] for sp in specs} | {"rdtCuts.root"}
+        cur = spec_file(self.spec)
+        if cur:
+            files.add(cur)
+        self.fileBox.addItems(sorted(files))
+        self.fileBox.setCurrentText(cur or "rdtCuts.root")
+        self.fileBox.setToolTip("another file: this cut is copied there (the original stays); type a new name to make one")
+        self.renameFileBtn = QtWidgets.QPushButton("Rename file…")
+        self.renameFileBtn.setToolTip("rename the file itself: every cut in it follows")
+        self.renameFileBtn.setEnabled(bool(cur) and (Path(panel.work) / cur).is_file())
+        self.renameFileBtn.clicked.connect(self.rename_file)
+        fr = QtWidgets.QHBoxLayout()
+        fr.addWidget(self.fileBox, 1)
+        fr.addWidget(self.renameFileBtn)
+        self.target = QtWidgets.QLabel()
+        self.target.setStyleSheet("color: gray")
+        self.target.setWordWrap(True)
+        self.runsEdit = QtWidgets.QLineEdit(panel.runsEdit.text(), placeholderText="42-45, @group")
+        self.runsEdit.setToolTip("the runs to draw on (only for the cut window)")
+        self.msg = QtWidgets.QLabel()
+        self.msg.setWordWrap(True)
+        lay.addRow("Name", self.nameEdit)
+        lay.addRow("Cut", cutLabel)
+        lay.addRow("File", fr)
+        lay.addRow("", self.target)
+        lay.addRow("Runs", self.runsEdit)
+        lay.addRow("", self.msg)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        self.applyBtn = bb.addButton("Apply", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+        self.applyBtn.setToolTip("rename / move now, no drawing")
+        self.vertBtn = bb.addButton("Edit vertices…" if self.found else "Draw…",
+                                    QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        self.vertBtn.setToolTip("the cut window on this cut (saved to the file above)" if self.found else
+                                "nothing to start from: draw a new cut, saved to the file above")
+        self.applyBtn.clicked.connect(lambda: self._done("apply"))
+        self.vertBtn.clicked.connect(lambda: self._done("vertices"))
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        for w in (self.nameEdit, self.runsEdit):
+            w.textChanged.connect(self._update)
+        self.fileBox.currentTextChanged.connect(self._update)
+        self._update()
+
+    def name(self):
+        return self.nameEdit.text().strip()
+
+    def file(self):
+        return self.fileBox.currentText().strip()
+
+    def runs(self):
+        return self.runsEdit.text().strip()
+
+    def moved(self):
+        """the file was changed (a found cut: copied there)"""
+        return self.file() != (spec_file(self.spec) or "")
+
+    def new_spec(self):
+        """where the cut is after Apply: the same object, or (moved) <file>:cut_<name> (when that object exists
+        already, it is used as it is)"""
+        if not self.moved():
+            return self.spec
+        return f"{self.file()}:{cut_object_name(self.name() or self.cut)}"
+
+    def problem(self, vertices=False):
+        n = self.name()
+        if not n:
+            return "give the cut a name"
+        if '"' in n:
+            return "a name without quotes"
+        if n != self.cut and n in self.panel.recoilCuts:
+            return f"\"{n}\" is another cut already"
+        f = self.file()
+        if not f.endswith(".root") or ":" in f or '"' in f or len(f) <= 5:
+            return "the file: a name ending in .root (no : or quotes)"
+        if vertices and not self.runs():
+            return "give the runs to draw on"
+        if not vertices and self.moved() and not self.found and self.new_spec() not in self._specs:
+            return "nothing to copy (no cut yet): Draw… makes one in that file"
+        return ""
+
+    def _update(self, *a):
+        why = self.problem()
+        ns = self.new_spec()
+        if self.moved() and self.found:
+            t = (f"→ uses {ns} (already there)" if ns in self._specs else
+                 f"→ copied to {ns}; {self.panel.cut_text(self.spec)} stays")
+        elif self.moved():
+            t = f"→ {ns}" + ("" if ns in self._specs else " (made by Draw…)")
+        else:
+            t = ""
+        self.target.setText(t)
+        self.msg.setText(f"<span style='color:#c62828'>{why}</span>" if why else "")
+        self.applyBtn.setEnabled(not why and (self.name() != self.cut or self.moved()))
+        self.vertBtn.setEnabled(not self.problem(vertices=True))
+
+    def _done(self, action):
+        why = self.problem(vertices=action == "vertices")
+        if why:
+            self.msg.setText(f"<span style='color:#c62828'>{why}</span>")
+            return
+        self.result_action = action
+        self.accept()
+
+    def rename_file(self):
+        old = spec_file(self.spec)
+        if self.panel.rename_cut_file_dialog(old):
+            self.spec = self.panel.recoilCuts.get(self.cut, self.spec)
+            new = spec_file(self.spec)
+            self.fileBox.blockSignals(True)
+            i = self.fileBox.findText(old)
+            if i >= 0:
+                self.fileBox.removeItem(i)
+            self.fileBox.addItem(new)
+            self.fileBox.setCurrentText(new)
+            self.fileBox.blockSignals(False)
+            self._specs = set(cut_objects(self.panel.work))
+            self._update()
+
+
+class RenameFileDialog(QtWidgets.QDialog):
+    """Rename a cut file in working/: every cut in it follows (analysis.jsonc, one save)"""
+
+    def __init__(self, panel, old):
+        super().__init__(panel)
+        self.panel, self.old = panel, old
+        self.setWindowTitle(f"Rename working/{old}")
+        lay = QtWidgets.QFormLayout(self)
+        self.edit = QtWidgets.QLineEdit(old)
+        users = [n for n, sp in panel.recoilCuts.items() if spec_file(sp) == old]
+        lay.addRow("to", self.edit)
+        lay.addRow("used by", QtWidgets.QLabel(", ".join(users) + ("  (all updated)" if users else "") or "no cut"))
+        note = QtWidgets.QLabel("Another experiment branch whose analysis.jsonc names the old file will show it "
+                                "as not found (red; the Monitor skips it).")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray")
+        lay.addRow("", note)
+        self.msg = QtWidgets.QLabel()
+        lay.addRow("", self.msg)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        self.okBtn = bb.addButton("Rename", QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+        self.okBtn.clicked.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        self.edit.textChanged.connect(self._update)
+        self._update()
+
+    def new(self):
+        return self.edit.text().strip()
+
+    def problem(self):
+        n = self.new()
+        if n == self.old:
+            return "a new name"
+        if not n.endswith(".root") or "/" in n or ":" in n or '"' in n or len(n) <= 5:
+            return "a file name ending in .root (no / : or quotes)"
+        if (Path(self.panel.work) / n).exists():
+            return f"working/{n} exists already"
+        return ""
+
+    def _update(self, *a):
+        why = self.problem()
+        self.msg.setText(f"<span style='color:#c62828'>{why}</span>" if why else "")
+        self.okBtn.setEnabled(not why)
+
+
 class DaqDialog(QtWidgets.QDialog):
     """daqHost and daqRawDataPath of daq.jsonc. Test lists the DAQ with the values typed (nothing copied);
     Save writes only the two values (daqconf.save: comments kept)."""
@@ -697,7 +992,7 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.noDownload = QtWidgets.QCheckBox("no download")
         self.noDownload.setToolTip("use the local .sol files only")
         self.force = QtWidgets.QCheckBox("force build")
-        self.force.setToolTip("rebuild even when up to date: Build, Process, Batch and Online (not saved)")
+        self.force.setToolTip("rebuild even when up to date: Build, Process and Batch (not saved)")
         self.buildBtn = QtWidgets.QPushButton("Build")
         self.buildBtn.setToolTip("build the runs that are missing or out of date (all of them with force build)")
         self.buildBtn.clicked.connect(self.do_build)
@@ -874,28 +1169,31 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.cutTable.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.cutTable.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
                                       | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed)
-        self.cutTable.setToolTip("Cut: a TCutG or TObjArray of TCutG (one per sector) in working/*.root; "
-                                 "none = no recoil requirement. No cut = no Ex")
+        self.cutTable.setToolTip("Cut: the TCutG or TObjArray of TCutG (one per sector) the cut uses; none = no recoil "
+                                 "requirement. + New / Edit… make and change cuts; right-click a row for more")
         self.cutTable.itemChanged.connect(self._cut_renamed)
+        self.cutTable.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.cutTable.customContextMenuRequested.connect(self._cut_menu)
         self.cutTable.itemSelectionChanged.connect(self._cut_buttons)
+        self.cutTable.cellDoubleClicked.connect(lambda r, c: c == 1 and self.edit_cut(self._cut_at(r)))
         ml.addWidget(self.cutTable, 6, 0, 1, 4)
         ml.setRowStretch(6, 1)
         cr = QtWidgets.QHBoxLayout()
         self.addCutBtn = QtWidgets.QPushButton("+ New")
-        self.addCutBtn.setToolTip("a new recoil cut, last (asks its name)")
+        self.addCutBtn.setToolTip("a new recoil cut: name, file and runs, then the cut window")
         self.delCutBtn = QtWidgets.QPushButton("Delete")
         self.delCutBtn.setToolTip("remove the selected cut")
         self.upCutBtn = QtWidgets.QPushButton("▲")
         self.upCutBtn.setToolTip("move up (to the top = the main cut)")
         self.downCutBtn = QtWidgets.QPushButton("▼")
-        self.rdtCutBtn = QtWidgets.QPushButton("Draw…")
-        self.rdtCutBtn.setToolTip("draw the recoil dE-E cuts (one per telescope) on the runs picked -> working/rdtCuts.root, "
-                                  "set as the selected cut (Solaris rdtcut --cut NAME)")
+        self.rdtCutBtn = QtWidgets.QPushButton("Edit…")
+        self.rdtCutBtn.setToolTip("the selected cut: rename it, move it to another file, rename its file, edit its "
+                                  "vertices (double-click its Cut cell too)")
         self.addCutBtn.clicked.connect(lambda: self.add_cut())
         self.delCutBtn.clicked.connect(self.remove_cut)
         self.upCutBtn.clicked.connect(lambda: self.move_cut(-1))
         self.downCutBtn.clicked.connect(lambda: self.move_cut(1))
-        self.rdtCutBtn.clicked.connect(self.do_rdtcut)
+        self.rdtCutBtn.clicked.connect(lambda: self.edit_cut(self.selected_cut()))
         for b in (self.addCutBtn, self.delCutBtn, self.upCutBtn, self.downCutBtn):
             cr.addWidget(b)
         cr.addStretch(1)
@@ -915,19 +1213,20 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         mb.addWidget(self.batchBtn)
         mb.addWidget(self.editBtn)
         ml.addLayout(mb, r, 0, 1, 4)
-        ob = QtWidgets.QHBoxLayout()
-        self.every = QtWidgets.QDoubleSpinBox(minimum=1, maximum=3600, decimals=0, suffix=" s")
-        self.every.setToolTip("online: download + rebuild period")
-        self.follow = QtWidgets.QCheckBox("follow latest")
-        self.follow.setToolTip("the run being recorded (expInfo.jsonc); a new run restarts the session on it")
-        self.onlineBtn = QtWidgets.QPushButton("Online ▶")
-        self.onlineBtn.setCheckable(True)
-        self.onlineBtn.clicked.connect(self.toggle_online)
-        ob.addWidget(QtWidgets.QLabel("Online every"))
-        ob.addWidget(self.every)
-        ob.addWidget(self.follow)
-        ob.addWidget(self.onlineBtn, 1)
-        ml.addLayout(ob, r + 1, 0, 1, 4)
+        # [online off] the Online row: every N s, follow latest, Online ▶ (Solaris monitor --online)
+        # ob = QtWidgets.QHBoxLayout()
+        # self.every = QtWidgets.QDoubleSpinBox(minimum=1, maximum=3600, decimals=0, suffix=" s")
+        # self.every.setToolTip("online: download + rebuild period")
+        # self.follow = QtWidgets.QCheckBox("follow latest")
+        # self.follow.setToolTip("the run being recorded (expInfo.jsonc); a new run restarts the session on it")
+        # self.onlineBtn = QtWidgets.QPushButton("Online ▶")
+        # self.onlineBtn.setCheckable(True)
+        # self.onlineBtn.clicked.connect(self.toggle_online)
+        # ob.addWidget(QtWidgets.QLabel("Online every"))
+        # ob.addWidget(self.every)
+        # ob.addWidget(self.follow)
+        # ob.addWidget(self.onlineBtn, 1)
+        # ml.addLayout(ob, r + 1, 0, 1, 4)
         self.monitorPage = page(mBox, stretch=False)
         self.sideTabs.addTab(self.monitorPage, "Monitor")
 
@@ -981,13 +1280,14 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.rootLog.done.connect(self._root_done)
         self.rootLog.line.connect(self._root_line)
 
-        for w in (self.window, self.threads, self.jobs, self.every):
+        for w in (self.window, self.threads, self.jobs):            # [online off] self.every
             w.valueChanged.connect(self._changed)
         for w in (self.trace, self.eTag, self.caliSource):
             w.currentIndexChanged.connect(self._changed)
         self.caliThr.valueChanged.connect(self._changed)
         self.caliBatch.toggled.connect(lambda *_: self._update_buttons())
-        self.follow.toggled.connect(self._changed)
+        # [online off]
+        # self.follow.toggled.connect(self._changed)
         for cb in self.fixedCorr.values():
             cb.toggled.connect(self._changed)
         self.runsEdit.textChanged.connect(self._changed)
@@ -1021,8 +1321,9 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.trace.setCurrentText(b["trace"])
         self.threads.setValue(int(b["threads"]))
         self.jobs.setValue(int(b["jobs"]))
-        self.every.setValue(float(m["onlineEverySec"]))
-        self.follow.setChecked(bool(p["followLatest"]))
+        # [online off]
+        # self.every.setValue(float(m["onlineEverySec"]))
+        # self.follow.setChecked(bool(p["followLatest"]))
         self.runsEdit.setText(p["runs"])
         c = self.conf["cali"]
         self.caliSource.setCurrentIndex(max(0, self.caliSource.findData(c["source"])))
@@ -1160,8 +1461,8 @@ class AnalysisPanel(QtWidgets.QMainWindow):
                 e.setValue(v)
 
     def _fill_cut_widgets(self, select=None):
-        """the cut table: one row per cut, in order (the first, the main one, in bold); Cut = a combo of
-        none and the cut objects of working/*.root"""
+        """the cut table: one row per cut, in order (the first, the main one, in bold); Cut = the object it
+        uses, read only (+ New / Edit… make and change cuts; right-click: none, the previous version, another)"""
         self._cutSpecs = cut_objects(self.work)
         cur = select if select is not None else self.selected_cut()
         t = self.cutTable
@@ -1175,17 +1476,16 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             it.setFont(f)
             it.setToolTip("the main cut: E-Z gated, detailed Ex plots" if i == 0 else "double-click to rename")
             t.setItem(i, 0, it)
-            box = QtWidgets.QComboBox()
-            box.addItem("none (no recoil requirement)", "none")
-            for sp in self._cutSpecs:
-                box.addItem(sp, sp)
-            k = next((j for j in range(box.count()) if same_cut(box.itemData(j), spec)), -1)
-            if k < 0:
-                box.addItem(f"{spec}  (not found)", spec)
-                k = box.count() - 1
-            box.setCurrentIndex(k)
-            box.currentIndexChanged.connect(lambda _i, n=name, b=box: self._cut_changed(n, b.currentData()))
-            t.setCellWidget(i, 1, box)
+            c = QtWidgets.QTableWidgetItem(self.cut_text(spec))
+            c.setFlags(c.flags() & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+            c.setData(QtCore.Qt.ItemDataRole.UserRole, spec)
+            found = spec == "none" or self.cut_found(spec)
+            if not found:
+                c.setForeground(QtGui.QColor("#c62828"))
+            c.setToolTip(("not found in working/: the Monitor skips this cut. " if not found else "")
+                         + "double-click: Edit… (rename, file, vertices); right-click: none, the previous "
+                         "version, another cut")
+            t.setItem(i, 1, c)
         names = list(self.recoilCuts)
         if cur in names:
             t.selectRow(names.index(cur))
@@ -1201,10 +1501,71 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         it = self.cutTable.item(rows[0].row(), 0)
         return it.data(QtCore.Qt.ItemDataRole.UserRole) if it else None
 
-    def cut_spec_box(self, name):
-        """the Cut combo of a cut's row (tests)"""
+    def cut_found(self, spec):
+        return any(same_cut(sp, spec) for sp in self._cutSpecs)
+
+    @staticmethod
+    def cut_text(spec):
+        """a recoilCuts value as shown: "x.root:cutList" as "x.root", none spelled out"""
+        if spec == "none":
+            return "none (no recoil requirement)"
+        return spec[:-len(":cutList")] if spec.endswith(":cutList") else spec
+
+    @staticmethod
+    def prev_spec(spec):
+        """the spec of a cut's previous version (rdtcut's Save keeps it as <object>_prev), or None"""
+        if ".root" not in spec:
+            return None
+        k = spec.rfind(":")
+        f, obj = (spec[:k], spec[k + 1:]) if k > spec.find(".root") else (spec, "cutList")
+        return None if obj.endswith("_prev") else f"{f}:{obj}_prev"
+
+    def cut_text_of(self, name):
+        """the Cut cell of a cut's row (tests)"""
         names = list(self.recoilCuts)
-        return self.cutTable.cellWidget(names.index(name), 1) if name in names else None
+        it = self.cutTable.item(names.index(name), 1) if name in names else None
+        return it.text() if it else None
+
+    def set_cut_spec(self, name, spec):
+        """the cut NAME uses spec (the right-click choices)"""
+        self._cut_changed(name, spec)
+
+    def _cut_menu(self, pos):
+        """right-click a cut: Edit… / none / the previous version / another cut / Delete"""
+        row = self.cutTable.rowAt(pos.y())
+        names = list(self.recoilCuts)
+        if not 0 <= row < len(names):
+            return
+        self.cutTable.selectRow(row)
+        name = names[row]
+        spec = self.recoilCuts[name]
+        m = QtWidgets.QMenu(self)
+        m.addAction("Edit…", lambda: self.edit_cut(name))
+        f = spec_file(spec)
+        if f and (Path(self.work) / f).is_file():
+            m.addAction(f"Rename file {f}…", lambda: self.rename_cut_file_dialog(f))
+        m.addSeparator()
+        a = m.addAction("none (no recoil requirement)", lambda: self.set_cut_spec(name, "none"))
+        a.setEnabled(spec != "none")
+        prev = self.prev_spec(spec)
+        if prev and self.cut_found(prev):
+            m.addAction(f"previous version ({self.cut_text(prev)})", lambda: self.set_cut_spec(name, prev))
+        m.addAction("another cut…", lambda: self.choose_cut(name))
+        m.addSeparator()
+        m.addAction("Delete", self.remove_cut)
+        m.exec(self.cutTable.viewport().mapToGlobal(pos))
+
+    def choose_cut(self, name):
+        """the cut NAME uses: one of the cut objects of working/*.root"""
+        items = [self.cut_text(sp) for sp in self._cutSpecs]
+        if not items:
+            QtWidgets.QMessageBox.information(self, "Recoil cut", "no cut objects in working/*.root")
+            return
+        cur = self.cut_text(self.recoilCuts.get(name, ""))
+        item, ok = QtWidgets.QInputDialog.getItem(self, "Recoil cut", f"\"{name}\" uses:", items,
+                                                  items.index(cur) if cur in items else 0, False)
+        if ok:
+            self.set_cut_spec(name, self._cutSpecs[items.index(item)])
 
     def _cut_buttons(self):
         name = self.selected_cut()
@@ -1213,11 +1574,106 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.delCutBtn.setEnabled(i >= 0)
         self.upCutBtn.setEnabled(i > 0)
         self.downCutBtn.setEnabled(0 <= i < len(names) - 1)
+        self.rdtCutBtn.setEnabled(i >= 0)
+
+    def _cut_at(self, row):
+        it = self.cutTable.item(row, 0)
+        return it.data(QtCore.Qt.ItemDataRole.UserRole) if it else None
+
+    def edit_cut(self, name, dialog=None):
+        """Edit… the cut NAME (the dialog; dialog: one already filled in, tests). Apply: the new name (the
+        order kept) and, the file changed, the cut there (copied unless that object exists); Edit vertices…:
+        that first, then the cut window (Save to the new file); none / missing: Draw… a new one there"""
+        if name not in self.recoilCuts:
+            return None
+        d = dialog or EditCutDialog(self, name)
+        if dialog is None and d.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return None
+        action, new, spec = d.result_action, d.name(), self.recoilCuts[name]
+        if not d.found and action == "vertices":       # nothing to start from: a new cut in the file chosen
+            if new != name:
+                self.rename_cut(name, new)
+            return "draw" if self.draw_new_cut(new, d.file(), d.runs()) else None
+        target = d.new_spec()
+        if d.moved() and not any(same_cut(target, sp) for sp in cut_objects(self.work)):
+            if not self.copy_cut(spec, target):
+                return None
+        if new != name:
+            self.rename_cut(name, new)
+        if d.moved():
+            self.recoilCuts[new] = target
+        self._fill_cut_widgets(select=new)
+        self._changed()
+        if action != "vertices":
+            return "apply"
+        runs = self.runs_arg(d.runs())
+        if runs is None:
+            return "apply"
+        if self.buildLog.running():
+            self.buildLog.append("[a command is running in the Build log: wait for it]\n")
+            return "apply"
+        self.save_settings()
+        self.tabs.setCurrentWidget(self.buildLog)
+        self.buildLog.start(solaris_cmd("rdtcut", *runs, "--cut", new))
+        self._update_buttons()
+        return "vertices"
+
+    def rename_cut(self, old, new):
+        """the cut OLD is called NEW (its place and object kept)"""
+        self.recoilCuts = {(new if k == old else k): v for k, v in self.recoilCuts.items()}
+
+    def copy_cut(self, src, dst):
+        """the cut object of spec src copied to spec dst (rdtcut --copy: an object there is kept as _prev)"""
+        r = subprocess.run([sys.executable, str(Path(__file__).with_name("rdtcut.py")), "--copy", src, "--to", dst],
+                           cwd=self.work, capture_output=True, text=True)
+        out = (r.stdout + r.stderr).strip()
+        self.buildLog.append(f"$ rdtcut --copy {src} --to {dst}\n" + (out + "\n" if out else ""))
+        if r.returncode != 0 or not any(same_cut(dst, sp) for sp in cut_objects(self.work)):
+            QtWidgets.QMessageBox.warning(self, "Recoil cut", f"could not copy {src} to {dst}:\n{out[-600:]}")
+            return False
+        return True
+
+    def rename_cut_file_dialog(self, old):
+        d = RenameFileDialog(self, old)
+        if d.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return False
+        why = self.rename_cut_file(old, d.new())
+        if why:
+            QtWidgets.QMessageBox.warning(self, "Rename file", why)
+        return not why
+
+    def rename_cut_file(self, old, new):
+        """working/OLD renamed NEW, every cut in it follows (one analysis.jsonc save; it failing, the file gets
+        its old name back). "" done, else why not"""
+        work = Path(self.work)
+        if self.buildLog.running():
+            return "a command is running in the Build log (the cut window?): wait for it"
+        if not new.endswith(".root") or "/" in new or ":" in new or '"' in new or len(new) <= 5:
+            return f"\"{new}\": a file name ending in .root (no / : or quotes)"
+        if not (work / old).is_file():
+            return f"working/{old} does not exist"
+        if (work / new).exists():
+            return f"working/{new} exists already"
+        before = dict(self.recoilCuts)
+        try:
+            os.rename(work / old, work / new)
+        except OSError as e:
+            return f"cannot rename: {e}"
+        self.recoilCuts = {k: (new + v[len(old):] if spec_file(v) == old else v) for k, v in self.recoilCuts.items()}
+        if not self.save_settings():
+            os.rename(work / new, work / old)
+            self.recoilCuts = before
+            self._fill_cut_widgets()
+            return "analysis.jsonc could not be saved: the file keeps its name (see the Build log)"
+        self.buildLog.append(f"[working/{old} renamed {new}]\n")
+        self._fill_cut_widgets()
+        return ""
 
     def _cut_changed(self, name, spec):
         if not name or not spec or name not in self.recoilCuts or same_cut(self.recoilCuts[name], spec):
             return
         self.recoilCuts[name] = spec                 # in place: the order is kept
+        self._fill_cut_widgets(select=name)          # its Cut cell, Draw… / Edit…
         self._changed()
 
     def _cut_renamed(self, it):
@@ -1234,20 +1690,36 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self._fill_cut_widgets(select=new)
         self._changed()
 
-    def add_cut(self, name=None):
-        """a new cut, last; name None = ask. Its cut: the first object of working/*.root, else none"""
+    def add_cut(self, name=None, spec="none"):
+        """name None: the New dialog (name, file, runs): Draw… starts the cut window on a new object, and the
+        cut joins the table when the window saves it (analysis.jsonc, reloaded here). name given: the row
+        name: spec, last (no window)"""
         if name is None:
-            name, ok = QtWidgets.QInputDialog.getText(self, "New recoil cut", "name (any, e.g. 17N_tight):")
-            if not ok:
-                return
+            d = NewCutDialog(self)
+            if d.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+                self.draw_new_cut(d.name(), d.file(), d.runs())
+            return
         name = name.strip()
         if not name or '"' in name or name in self.recoilCuts:
             QtWidgets.QMessageBox.warning(self, "Recoil cut", f"\"{name}\": needs a new name, without quotes")
             return
-        specs = cut_objects(self.work)
-        self.recoilCuts[name] = specs[0] if specs else "none"
+        self.recoilCuts[name] = spec
         self._fill_cut_widgets(select=name)
         self._changed()
+
+    def draw_new_cut(self, name, file, runs_text):
+        """the cut window on a new cut NAME in working/FILE (object cut_NAME): Solaris rdtcut RUNS --cut NAME
+        -o FILE; its Save sets analysis.jsonc recoilCuts[NAME]. False: not started (message in the log)"""
+        runs = self.runs_arg(runs_text)
+        if runs is None or self.buildLog.running():
+            if self.buildLog.running():
+                self.buildLog.append("[a command is running in the Build log: wait for it]\n")
+            return False
+        self.save_settings()
+        self.tabs.setCurrentWidget(self.buildLog)
+        self.buildLog.start(solaris_cmd("rdtcut", *runs, "--cut", name, "-o", file))
+        self._update_buttons()
+        return True
 
     def remove_cut(self):
         name = self.selected_cut()
@@ -1295,11 +1767,11 @@ class AnalysisPanel(QtWidgets.QMainWindow):
                       "threads": self.threads.value(), "jobs": self.jobs.value()},
             "monitor": {"eTag": self.eTag.currentData() or "none",
                         **{k: cb.isChecked() for k, cb in self.fixedCorr.items()},
-                        "onlineEverySec": float(self.every.value()),
+                        "onlineEverySec": float(self.conf["monitor"]["onlineEverySec"]),   # [online off] as read (was self.every)
                         **self.hist_conf(),
                         "recoilCuts": dict(self.recoilCuts)},
             "cali": {"source": self.caliSource.currentData(), "threshold": float(self.caliThr.value())},
-            "panel": {"runs": self.runsEdit.text().strip(), "followLatest": self.follow.isChecked()},
+            "panel": {"runs": self.runsEdit.text().strip(), "followLatest": bool(self.conf["panel"]["followLatest"])},   # [online off] as read (was self.follow)
             "runGroups": [dict(g) for g in self.groups],
         }
 
@@ -1564,9 +2036,9 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.table.setSelectionMode(mode)
         self.table.blockSignals(False)
 
-    def runs_arg(self):
-        """the runs as command arguments, or None (message in the log)"""
-        text = self.runsEdit.text().strip()
+    def runs_arg(self, text=None):
+        """the runs (the Runs field, or text) as command arguments, or None (message in the log)"""
+        text = (self.runsEdit.text() if text is None else text).strip()
         if not text:
             self.buildLog.append("[pick runs: rows of the table, or type 42-60,64]\n")
             return None
@@ -1927,60 +2399,64 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self._update_corr_files()
         self._changed()
 
-    def online_args(self):
-        if self.follow.isChecked():
-            runs = []                                     # = last
-        else:
-            runs = self.runs_arg()
-            if runs is None:
-                return None
-            if len(pipeline.parse_runs(runs)) != 1:
-                self.buildLog.append("[online follows one run: pick one, or tick 'follow latest run']\n")
-                return None
-        return solaris_cmd("monitor", *runs, "--online", "--every", f"{self.every.value():g}", *self._monitor_opts())
+    # [online off] Online ▶ and follow latest
+    # def online_args(self):
+    #     if self.follow.isChecked():
+    #         runs = []                                     # = last
+    #     else:
+    #         runs = self.runs_arg()
+    #         if runs is None:
+    #             return None
+    #         if len(pipeline.parse_runs(runs)) != 1:
+    #             self.buildLog.append("[online follows one run: pick one, or tick 'follow latest run']\n")
+    #             return None
+    #     return solaris_cmd("monitor", *runs, "--online", "--every", f"{self.every.value():g}", *self._monitor_opts())
 
-    def toggle_online(self, on):
-        if on:
-            if self.rootLog.running():
-                self.buildLog.append("[a ROOT session is open: Stop it first]\n")
-                self.onlineBtn.setChecked(False)
-                return
-            args = self.online_args()
-            if args is None:
-                self.onlineBtn.setChecked(False)
-                return
-            self.save_settings()
-            self.tabs.setCurrentWidget(self.rootLog)
-            self._onlineActive = True
-            self._rootKind = "online"
-            self.rootLog.start(args)
-        else:
-            self._onlineActive = False
-            self._followRestart = None
-            self.rootLog.stop()
-        self._update_buttons()
+    # def toggle_online(self, on):
+    #     if on:
+    #         if self.rootLog.running():
+    #             self.buildLog.append("[a ROOT session is open: Stop it first]\n")
+    #             self.onlineBtn.setChecked(False)
+    #             return
+    #         args = self.online_args()
+    #         if args is None:
+    #             self.onlineBtn.setChecked(False)
+    #             return
+    #         self.save_settings()
+    #         self.tabs.setCurrentWidget(self.rootLog)
+    #         self._onlineActive = True
+    #         self._rootKind = "online"
+    #         self.rootLog.start(args)
+    #     else:
+    #         self._onlineActive = False
+    #         self._followRestart = None
+    #         self.rootLog.stop()
+    #     self._update_buttons()
 
     def _root_line(self, line):
         w = CALI_WROTE.search(line)
         if w and getattr(self, "_rootKind", None) == "cali":
             self._cali_wrote(w.group(1))
-        m = NEW_RUN.search(line)
-        if m and getattr(self, "_onlineActive", False) and self.follow.isChecked():
-            self._followRestart = int(m.group(1))
-            self.rootLog.append(f"\n[follow latest: moving to run {self._followRestart:03d}]\n")
-            self.rootLog.stop()
+        # [online off] follow latest: a new run restarts the session on it
+        # m = NEW_RUN.search(line)
+        # if m and getattr(self, "_onlineActive", False) and self.follow.isChecked():
+        #     self._followRestart = int(m.group(1))
+        #     self.rootLog.append(f"\n[follow latest: moving to run {self._followRestart:03d}]\n")
+        #     self.rootLog.stop()
 
     def _root_done(self, code):
-        if self._followRestart is not None and getattr(self, "_onlineActive", False):
-            self._followRestart = None
-            args = self.online_args()
-            if args is not None:
-                QtCore.QTimer.singleShot(500, lambda: self.rootLog.start(args))
-                return
+        # [online off] follow latest: the restart
+        # if self._followRestart is not None and getattr(self, "_onlineActive", False):
+        #     self._followRestart = None
+        #     args = self.online_args()
+        #     if args is not None:
+        #         QtCore.QTimer.singleShot(500, lambda: self.rootLog.start(args))
+        #         return
         self._onlineActive = False
         self._rootKind = None
         self._cali_steps(None)
-        self.onlineBtn.setChecked(False)
+        # [online off]
+        # self.onlineBtn.setChecked(False)
         self._update_buttons()
         self.refresh()
 
@@ -2017,7 +2493,6 @@ class AnalysisPanel(QtWidgets.QMainWindow):
         self.buildBtn.setEnabled(not b)
         self.downloadBtn.setEnabled(not b)
         self.batchBtn.setEnabled(not b)
-        self.rdtCutBtn.setEnabled(not b)
         self.processBtn.setEnabled(not r)
         for w in (self.caliEBtn, self.caliXfBtn):
             w.setEnabled(not (b if self.caliBatch.isChecked() else r))
@@ -2028,9 +2503,10 @@ class AnalysisPanel(QtWidgets.QMainWindow):
             for d in (self.caliShow, self.caliSave):
                 for key, w in d.items():
                     w.setEnabled(key in keys and self.cali_session())
-        if not r and self.onlineBtn.isChecked() and not getattr(self, "_onlineActive", False):
-            self.onlineBtn.setChecked(False)
-        self.onlineBtn.setText("Online ■" if self.onlineBtn.isChecked() else "Online ▶")
+        # [online off]
+        # if not r and self.onlineBtn.isChecked() and not getattr(self, "_onlineActive", False):
+        #     self.onlineBtn.setChecked(False)
+        # self.onlineBtn.setText("Online ■" if self.onlineBtn.isChecked() else "Online ▶")
 
     def closeEvent(self, ev):
         self.save_settings()
